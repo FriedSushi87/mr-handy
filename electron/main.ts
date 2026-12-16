@@ -1,0 +1,668 @@
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  screen,
+  shell,
+  Tray,
+} from 'electron';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { runDirectDesktopAgent, shutdownDesktopAgent } from './services/desktopAgent';
+import { ApprovalDecision, GeminiLiveManager } from './services/geminiLiveManager';
+import { GlobalWindowsPtt } from './services/globalPtt';
+import { askDeepThinker, generateCustomImage, searchLiveWeb } from './services/mediaAndSearch';
+import {
+  prewarmOfflineSpeech,
+  stopOfflineSpeech,
+  transcribeOfflinePcm16k,
+} from './services/offlineSpeech';
+import {
+  capturePrimaryScreen,
+  handoffToAntigravity,
+  listAvailableDisplays,
+  queryLocalLmStudio,
+  readClipboardSnapshot,
+  testGeminiApiKey,
+} from './services/router';
+import {
+  installHandyViaWinget,
+  installWindowsMcp,
+  launchLocalExecutable,
+  scanEnvironment,
+  startLmStudioServer,
+} from './services/scanner';
+import { PersistedChatEntry, SettingsStore } from './services/settingsStore';
+
+type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let settingsStore: SettingsStore;
+let liveManager: GeminiLiveManager;
+let globalPtt: GlobalWindowsPtt;
+let currentViewMode: WindowViewMode = 'orb';
+const recentErrors: string[] = [];
+
+function recordError(msg: string) {
+  recentErrors.push(`[${new Date().toISOString()}] ${msg}`);
+  if (recentErrors.length > 25) recentErrors.shift();
+}
+
+function getViewSize(mode: WindowViewMode): { width: number; height: number } {
+  const raw = settingsStore.getRaw();
+  if (mode === 'orb') {
+    if (raw.avatarSize === 'small') return { width: 224, height: 212 };
+    if (raw.avatarSize === 'large') return { width: 292, height: 282 };
+    return { width: 260, height: 250 };
+  }
+  if (mode === 'media') return { width: 470, height: 430 };
+  if (mode === 'wizard') return { width: 670, height: 730 };
+  return {
+    width: Math.max(410, raw.panelWidth || 520),
+    height: Math.max(500, raw.panelHeight || 690),
+  };
+}
+
+function getNativeHwndNumber(): number {
+  if (!mainWindow || mainWindow.isDestroyed()) return 0;
+  try {
+    const buf = mainWindow.getNativeWindowHandle();
+    if (buf.length >= 8) return Number(buf.readBigInt64LE(0));
+    if (buf.length >= 4) return buf.readInt32LE(0);
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+function createTrayIcon(): Electron.NativeImage {
+  const icoPath = path.join(app.getAppPath(), 'build', 'icon.ico');
+  const pngPath = path.join(app.getAppPath(), 'build', 'icon.png');
+  if (fs.existsSync(pngPath)) {
+    return nativeImage.createFromPath(pngPath).resize({ width: 32, height: 32 });
+  }
+  if (fs.existsSync(icoPath)) {
+    return nativeImage.createFromPath(icoPath);
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+    <circle cx="16" cy="14" r="9" fill="#9fb6c8" stroke="#22303c" stroke-width="2"/>
+    <circle cx="16" cy="9" r="3" fill="#38e5a1"/>
+    <path d="M13 23 L16 30 L19 23 Z" fill="#ffb84d"/>
+  </svg>`;
+  return nativeImage.createFromDataURL(
+    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
+  );
+}
+
+function clampWindowToWorkArea(x: number, y: number, width: number, height: number) {
+  const display = screen.getDisplayNearestPoint({ x, y });
+  const area = display.workArea;
+  const clampedX = Math.max(area.x, Math.min(x, area.x + area.width - width));
+  const clampedY = Math.max(area.y, Math.min(y, area.y + area.height - height));
+  return { x: Math.round(clampedX), y: Math.round(clampedY) };
+}
+
+function setWindowViewMode(mode: WindowViewMode) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  currentViewMode = mode;
+  const target = getViewSize(mode);
+  const bounds = mainWindow.getBounds();
+
+  const display = screen.getDisplayNearestPoint({ x: bounds.x, y: bounds.y });
+  const area = display.workArea;
+
+  let nextX = bounds.x;
+  let nextY = bounds.y;
+
+  if (mode === 'wizard') {
+    nextX = Math.round(area.x + (area.width - target.width) / 2);
+    nextY = Math.round(area.y + (area.height - target.height) / 2);
+  } else {
+    const clamped = clampWindowToWorkArea(bounds.x, bounds.y, target.width, target.height);
+    nextX = clamped.x;
+    nextY = clamped.y;
+  }
+
+  mainWindow.setBounds({ x: nextX, y: nextY, width: target.width, height: target.height }, false);
+}
+
+function startGlobalPttWatcher(requested?: string): { ok: boolean; shortcut: string } {
+  const acc = (requested || settingsStore.getRaw().pttHotkey || 'CommandOrControl+Space').trim();
+  const ok = globalPtt.start(acc, getNativeHwndNumber());
+  return { ok, shortcut: acc };
+}
+
+function applyStartupSetting(enabled: boolean) {
+  try {
+    app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
+  } catch {
+    // ignore in non-packaged dev mode if unsupported
+  }
+}
+
+function createWindow() {
+  const raw = settingsStore.getRaw();
+  const initialMode: WindowViewMode = raw.setupCompleted ? 'orb' : 'wizard';
+  currentViewMode = initialMode;
+  const size = getViewSize(initialMode);
+
+  const primary = screen.getPrimaryDisplay().workArea;
+  const defaultX =
+    initialMode === 'wizard'
+      ? Math.round(primary.x + (primary.width - size.width) / 2)
+      : raw.orbX ?? Math.round(primary.x + primary.width - size.width - 28);
+  const defaultY =
+    initialMode === 'wizard'
+      ? Math.round(primary.y + (primary.height - size.height) / 2)
+      : raw.orbY ?? Math.round(primary.y + primary.height - size.height - 28);
+
+  const icoPath = path.join(app.getAppPath(), 'build', 'icon.ico');
+
+  mainWindow = new BrowserWindow({
+    width: size.width,
+    height: size.height,
+    x: defaultX,
+    y: defaultY,
+    title: '',
+    icon: fs.existsSync(icoPath) ? icoPath : undefined,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: false,
+    thickFrame: false,
+    roundedCorners: false,
+    maximizable: false,
+    minimizable: false,
+    autoHideMenuBar: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  mainWindow.setMenu(null);
+  mainWindow.setAlwaysOnTop(true, 'floating');
+  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  mainWindow.once('ready-to-show', () => {
+    startGlobalPttWatcher();
+  });
+
+  const rendererPath = path.join(app.getAppPath(), 'renderer', 'index.html');
+  void mainWindow.loadFile(rendererPath);
+
+  mainWindow.on('moved', () => {
+    if (!mainWindow || currentViewMode !== 'orb') return;
+    const b = mainWindow.getBounds();
+    settingsStore.update({ orbX: b.x, orbY: b.y });
+  });
+
+  mainWindow.on('closed', () => {
+    liveManager.disconnect();
+    globalPtt.stop();
+    stopOfflineSpeech();
+    shutdownDesktopAgent();
+    mainWindow = null;
+  });
+}
+
+function setupTray() {
+  tray = new Tray(createTrayIcon());
+  tray.setToolTip('Mr. Handy — Floating AI Desktop Butler');
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Show Mr. Handy',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      },
+    },
+    {
+      label: 'Open Chat & Visuals',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.webContents.send('aura:open-view', 'panel');
+      },
+    },
+    {
+      label: 'Settings & Setup',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.webContents.send('aura:open-view', 'wizard');
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Hide to Tray',
+      click: () => mainWindow?.hide(),
+    },
+    {
+      label: 'Quit Mr. Handy',
+      click: () => app.quit(),
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on('click', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isVisible()) mainWindow.focus();
+    else mainWindow.show();
+  });
+}
+
+function sendToRenderer(channel: string, payload?: unknown) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function wireLiveEvents() {
+  liveManager.on('state', (s) => sendToRenderer('aura:state', s));
+  liveManager.on('status', (m) => sendToRenderer('aura:status', m));
+  liveManager.on('error', (e) => {
+    recordError(String(e));
+    sendToRenderer('aura:error', e);
+  });
+  liveManager.on('disconnected', (info) => sendToRenderer('aura:disconnected', info));
+  liveManager.on('settings-updated', (s) => sendToRenderer('aura:settings-updated', s));
+  liveManager.on('task-completed-offline', (p) => sendToRenderer('aura:task-completed-offline', p));
+  liveManager.on('metric', (m) => sendToRenderer('aura:metric', m));
+  liveManager.on('audio-out', (pcm) => sendToRenderer('aura:audio-out', pcm));
+  liveManager.on('interrupted', () => sendToRenderer('aura:interrupted'));
+  liveManager.on('chat', (entry) => sendToRenderer('aura:chat', entry));
+  liveManager.on('transcript-interim', (entry) => sendToRenderer('aura:transcript-interim', entry));
+  liveManager.on('visual', (payload) => sendToRenderer('aura:visual', payload));
+  liveManager.on('approval-request', (req) => sendToRenderer('aura:approval-request', req));
+
+  globalPtt.on('ptt-down', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show();
+      sendToRenderer('aura:ptt-down');
+    }
+  });
+  globalPtt.on('ptt-up', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      sendToRenderer('aura:ptt-up');
+    }
+  });
+}
+
+function registerIpc() {
+  ipcMain.handle('window:set-view-mode', (_e, mode: WindowViewMode) => {
+    setWindowViewMode(mode);
+    return { mode };
+  });
+
+  ipcMain.on('window:move-by', (_e, { dx, dy }: { dx: number; dy: number }) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const b = mainWindow.getBounds();
+    mainWindow.setBounds(
+      { x: Math.round(b.x + dx), y: Math.round(b.y + dy), width: b.width, height: b.height },
+      false
+    );
+  });
+
+  ipcMain.on('window:resize-by', (_e, { dw, dh }: { dw: number; dh: number }) => {
+    if (!mainWindow || mainWindow.isDestroyed() || currentViewMode === 'orb') return;
+    const b = mainWindow.getBounds();
+    const minW = currentViewMode === 'media' ? 340 : 400;
+    const minH = currentViewMode === 'media' ? 280 : 460;
+    const nextW = Math.max(minW, Math.min(1400, Math.round(b.width + dw)));
+    const nextH = Math.max(minH, Math.min(1100, Math.round(b.height + dh)));
+    mainWindow.setBounds({ x: b.x, y: b.y, width: nextW, height: nextH }, false);
+  });
+
+  ipcMain.on('window:commit-size', () => {
+    if (!mainWindow || mainWindow.isDestroyed() || currentViewMode !== 'panel') return;
+    const b = mainWindow.getBounds();
+    settingsStore.update({ panelWidth: b.width, panelHeight: b.height });
+  });
+
+  ipcMain.handle('window:hide', () => mainWindow?.hide());
+  ipcMain.handle('app:quit', () => app.quit());
+
+  // Settings, Hotkeys, Displays, History, Diagnostics & System Scan
+  ipcMain.handle('settings:get', () => settingsStore.getPublic());
+  ipcMain.handle('settings:update', (_e, patch: Record<string, unknown>) => {
+    const updated = settingsStore.update(patch);
+    if (typeof patch.pttHotkey === 'string') {
+      startGlobalPttWatcher(patch.pttHotkey);
+    }
+    if (typeof patch.launchAtStartup === 'boolean') {
+      applyStartupSetting(patch.launchAtStartup);
+    }
+    if (typeof patch.avatarSize === 'string' && currentViewMode === 'orb') {
+      setWindowViewMode('orb');
+    }
+    return updated;
+  });
+
+  ipcMain.handle('system:get-hotkey-status', () => globalPtt.getStatus());
+  ipcMain.handle('system:list-displays', () => listAvailableDisplays());
+
+  ipcMain.handle('system:pick-folder', async (_e, defaultPath?: string) => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose Default Folder for Mr. Handy Saved Images',
+      defaultPath: defaultPath || settingsStore.getRaw().imageSaveDir,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('system:scan', () => {
+    const s = settingsStore.getRaw();
+    return scanEnvironment(s.lmStudioBaseUrl, s.ollamaBaseUrl);
+  });
+
+  ipcMain.handle('system:test-gemini-key', (_e, apiKey?: string) => {
+    const keyToTest = apiKey?.trim() || settingsStore.getGeminiApiKey();
+    return testGeminiApiKey(keyToTest);
+  });
+
+  ipcMain.handle('system:open-external', async (_e, url: string) => {
+    if (!/^https?:\/\//i.test(url)) return false;
+    await shell.openExternal(url);
+    return true;
+  });
+
+  ipcMain.handle('system:show-in-folder', (_e, filePath: string) => {
+    if (!filePath) return false;
+    shell.showItemInFolder(filePath);
+    return true;
+  });
+
+  ipcMain.handle('system:launch-exe', (_e, exePath: string) => launchLocalExecutable(exePath));
+  ipcMain.handle('system:start-lmstudio-server', () => startLmStudioServer());
+  ipcMain.handle('system:install-handy', () => installHandyViaWinget());
+  ipcMain.handle('system:install-windows-mcp', () => installWindowsMcp());
+
+  ipcMain.handle('system:copy-debug-report', async (_e, extra: Record<string, unknown>) => {
+    const pub = settingsStore.getPublic();
+    const scan = await scanEnvironment(pub.lmStudioBaseUrl, pub.ollamaBaseUrl);
+    const report = {
+      app: 'Mr. Handy',
+      version: app.getVersion(),
+      platform: `${os.platform()} ${os.release()} (${os.arch()})`,
+      electron: process.versions.electron,
+      hotkey: globalPtt.getStatus(),
+      settings: {
+        mode: pub.mode,
+        voiceInputMode: pub.voiceInputMode,
+        avatarStyle: pub.avatarStyle,
+        avatarSize: pub.avatarSize,
+        geminiVoice: pub.geminiVoice,
+        geminiAccent: pub.geminiAccent,
+        desktopAgentModel: pub.desktopAgentModel,
+        monitorMode: pub.monitorMode,
+        hasGeminiApiKey: pub.hasGeminiApiKey,
+        lmStudioModel: pub.lmStudioModel,
+      },
+      environment: scan,
+      displays: listAvailableDisplays(),
+      rendererState: extra || {},
+      recentErrors,
+    };
+    clipboard.writeText(JSON.stringify(report, null, 2));
+    return { ok: true };
+  });
+
+  // Persistent Chat History
+  ipcMain.handle('history:load', () => settingsStore.loadHistory());
+  ipcMain.handle('history:save', (_e, entries: PersistedChatEntry[]) => {
+    settingsStore.saveHistory(entries);
+    return { ok: true };
+  });
+  ipcMain.handle('history:clear', () => {
+    settingsStore.clearHistory();
+    return { ok: true };
+  });
+
+  ipcMain.handle('clipboard:read', () => readClipboardSnapshot());
+
+  // Gemini 4 Live session controls
+  ipcMain.handle('live:connect', async () => {
+    await liveManager.connect();
+    return { connected: true };
+  });
+  ipcMain.handle('live:disconnect', () => {
+    liveManager.disconnect();
+    return { connected: false };
+  });
+  ipcMain.on('live:activity-start', () => liveManager.sendActivityStart());
+  ipcMain.on('live:activity-end', () => liveManager.sendActivityEnd());
+  ipcMain.on('live:audio-in', (_e, base64Pcm16k: string) => liveManager.sendAudioChunk(base64Pcm16k));
+  ipcMain.on('live:audio-end', () => liveManager.sendAudioStreamEnd());
+
+  ipcMain.handle('ai:deep-think', async (_e, question: string) => {
+    const apiKey = settingsStore.getGeminiApiKey();
+    if (!apiKey) throw new Error('Gemini Studio API key is required for Deep Thinker.');
+    const raw = settingsStore.getRaw();
+    const res = await askDeepThinker({
+      apiKey,
+      question,
+      model: raw.deepThinkerModel || 'gemini-4-carbon',
+    });
+    sendToRenderer('aura:metric', { type: 'deep-think', amount: 1 });
+    return res;
+  });
+  ipcMain.handle('live:text', async (_e, text: string) => {
+    if (!liveManager.isConnected()) await liveManager.connect();
+    liveManager.sendText(text);
+    return { ok: true };
+  });
+  ipcMain.handle('live:send-screen-frame', async () => {
+    if (!liveManager.isConnected()) return { ok: false };
+    const shot = await capturePrimaryScreen(1024, 576, settingsStore.getRaw().monitorMode);
+    liveManager.sendVideoFrame(shot.base64Jpeg);
+    return { ok: true, width: shot.width, height: shot.height };
+  });
+  ipcMain.handle(
+    'live:resolve-approval',
+    (_e, { id, decision }: { id: string; decision: ApprovalDecision }) => {
+      liveManager.resolveApproval(id, decision);
+      return { ok: true };
+    }
+  );
+
+  ipcMain.handle('offline:transcribe-pcm', (_e, base64Pcm16k: string) =>
+    transcribeOfflinePcm16k(base64Pcm16k)
+  );
+
+  ipcMain.handle('screen:capture-preview', () =>
+    capturePrimaryScreen(1280, 720, settingsStore.getRaw().monitorMode)
+  );
+
+  ipcMain.handle(
+    'media:generate-image',
+    async (_e, payload: { prompt: string; aspectRatio?: string }) => {
+      const apiKey = settingsStore.getGeminiApiKey();
+      if (!apiKey) throw new Error('Gemini Studio API key is required for Nano Banana image generation.');
+      const raw = settingsStore.getRaw();
+      const res = await generateCustomImage({
+        apiKey,
+        prompt: payload.prompt,
+        aspectRatio: payload.aspectRatio,
+        preferHighPrecision: raw.preferHighPrecisionImage,
+        saveDir: raw.imageSaveDir,
+      });
+      sendToRenderer('aura:metric', { type: 'image', amount: 1 });
+      return res;
+    }
+  );
+
+  ipcMain.handle('web:search', async (_e, query: string) => {
+    const apiKey = settingsStore.getGeminiApiKey();
+    if (!apiKey) throw new Error('Gemini Studio API key is required for Live Web Search.');
+    const res = await searchLiveWeb({ apiKey, query });
+    sendToRenderer('aura:metric', { type: 'search', amount: 1 });
+    return res;
+  });
+
+  ipcMain.handle(
+    'antigravity:handoff',
+    async (_e, payload: { task: string; complexity?: 'fast' | 'advanced' }) => {
+      const settings = settingsStore.getRaw();
+      const apiKey = settingsStore.getGeminiApiKey();
+      const complexity = payload.complexity || 'fast';
+
+      if (apiKey) {
+        try {
+          const out = await runDirectDesktopAgent({
+            apiKey,
+            task: payload.task,
+            complexity,
+            preferredModel: settings.desktopAgentModel,
+            onProgress: (stepMsg) => {
+              sendToRenderer('aura:status', stepMsg);
+              sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+            },
+          });
+          sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
+          return out;
+        } catch (err) {
+          recordError(String((err as Error)?.message || err));
+          const fallback = await handoffToAntigravity({
+            task: payload.task,
+            complexity,
+            command: settings.antigravityCommand,
+          });
+          return {
+            ...fallback,
+            summary: `${fallback.summary}\n(Direct Windows-MCP error: ${String((err as Error)?.message || err)})`,
+          };
+        }
+      }
+
+      return handoffToAntigravity({
+        task: payload.task,
+        complexity,
+        command: settings.antigravityCommand,
+      });
+    }
+  );
+
+  ipcMain.handle(
+    'offline:ask',
+    async (
+      _e,
+      payload: {
+        prompt: string;
+        includeScreen?: boolean;
+        history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      }
+    ) => {
+      const settings = settingsStore.getRaw();
+      const apiKey = settingsStore.getGeminiApiKey();
+      const prompt = String(payload.prompt || '').trim();
+      const lower = prompt.toLowerCase();
+
+      const wantsPcControl =
+        /\b(antigravity|take control|click on|control my screen|open steam|maximize|edit my file|run a script|install )\b/.test(
+          lower
+        );
+      if (wantsPcControl && apiKey) {
+        const complexity = /\b(build|refactor|debug|architect|project|app)\b/.test(lower)
+          ? 'advanced'
+          : 'fast';
+        const res = await runDirectDesktopAgent({
+          apiKey,
+          task: prompt,
+          complexity,
+          preferredModel: settings.desktopAgentModel,
+          onProgress: (stepMsg) => {
+            sendToRenderer('aura:status', stepMsg);
+            sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+          },
+        });
+        sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
+        return {
+          text: res.summary,
+          source: res.tierUsed,
+          routedTo: 'antigravity',
+          imageDataUrl: res.lastScreenshotDataUrl,
+        };
+      }
+
+      let effectivePrompt = prompt;
+      if (/\b(clipboard|what i copied|copied text)\b/.test(lower)) {
+        const clip = readClipboardSnapshot();
+        if (clip.text) {
+          effectivePrompt = `${prompt}\n\n[User Clipboard Content]:\n${clip.text}`;
+        }
+      }
+
+      const autoLook =
+        Boolean(payload.includeScreen) ||
+        /\b(look at my screen|on my screen|check my screen|see my screen|read this error|what is on my screen)\b/.test(
+          lower
+        );
+
+      let shotDataUrl: string | undefined;
+      let imageBase64: string | undefined;
+      if (autoLook) {
+        const shot = await capturePrimaryScreen(768, 432, settings.monitorMode);
+        imageBase64 = shot.base64Jpeg;
+        shotDataUrl = shot.dataUrl;
+      }
+
+      const reply = await queryLocalLmStudio({
+        prompt: effectivePrompt,
+        systemPrompt: settings.customPersona,
+        imageBase64,
+        baseUrl: settings.lmStudioBaseUrl,
+        model: settings.lmStudioModel,
+        history: payload.history,
+      });
+
+      sendToRenderer('aura:metric', { type: 'qwen', amount: 1 });
+
+      return {
+        text: reply.text,
+        source: `Local ${reply.model} ($0)`,
+        routedTo: 'lmstudio',
+        imageDataUrl: shotDataUrl,
+      };
+    }
+  );
+}
+
+app.whenReady().then(() => {
+  settingsStore = new SettingsStore();
+  applyStartupSetting(settingsStore.getRaw().launchAtStartup);
+  liveManager = new GeminiLiveManager(settingsStore);
+  globalPtt = new GlobalWindowsPtt();
+  wireLiveEvents();
+  registerIpc();
+  createWindow();
+  setupTray();
+  prewarmOfflineSpeech();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('will-quit', () => {
+  globalPtt?.stop();
+  stopOfflineSpeech();
+  shutdownDesktopAgent();
+});
+
+app.on('window-all-closed', () => {
+  liveManager?.disconnect();
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

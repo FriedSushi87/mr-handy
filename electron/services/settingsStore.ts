@@ -1,0 +1,255 @@
+import { app, safeStorage } from 'electron';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export type AssistantMode = 'gemini-live' | 'offline-local';
+export type AntigravityApproval = 'ask' | 'auto';
+export type VoiceInputMode = 'ptt' | 'handsfree';
+export type ThemePreset = 'nebula' | 'emerald' | 'solar' | 'crimson' | 'slate';
+export type DesktopAgentModel = 'gemini-4-neon' | 'gemini-4-hydrogen';
+export type DeepThinkerModel = 'gemini-4-carbon' | 'gemini-4-neon';
+export type PauseTolerance = 'quick' | 'normal' | 'patient';
+export type AvatarStyle = 'mr-handy' | 'glass-orb';
+export type AvatarSize = 'small' | 'medium' | 'large';
+
+export interface AuraSettings {
+  setupCompleted: boolean;
+  mode: AssistantMode;
+  voiceInputMode: VoiceInputMode;
+  pauseTolerance: PauseTolerance;
+  pttHotkey: string;
+  avatarStyle: AvatarStyle;
+  avatarSize: AvatarSize;
+  theme: ThemePreset;
+  panelOpacity: number;
+  imageSaveDir: string;
+  mediaAutoCollapseSec: number;
+  geminiApiKeyEncrypted?: string;
+  geminiVoice: string;
+  geminiAccent: string; // 'en-GB' | 'en-US' | 'en-AU' | 'auto'
+  customPersona: string;
+  geminiThinkingLevel: 'minimal' | 'low' | 'medium';
+  preferHighPrecisionImage: boolean;
+  desktopAgentModel: DesktopAgentModel;
+  deepThinkerModel: DeepThinkerModel;
+  micDeviceId: string;
+  monitorMode: string; // 'cursor' | 'primary' | displayId
+  launchAtStartup: boolean;
+  saveChatHistory: boolean;
+  lmStudioBaseUrl: string;
+  lmStudioModel: string;
+  ollamaBaseUrl: string;
+  antigravityCommand: string;
+  antigravityApproval: AntigravityApproval;
+  offlineVoiceName: string;
+  vadSensitivity: number;
+  orbX?: number;
+  orbY?: number;
+  panelWidth?: number;
+  panelHeight?: number;
+}
+
+export interface PublicSettings extends Omit<AuraSettings, 'geminiApiKeyEncrypted'> {
+  hasGeminiApiKey: boolean;
+  geminiApiKeyMasked: string;
+}
+
+export interface PersistedChatEntry {
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  source?: string;
+  links?: Array<{ title: string; url: string }>;
+  timestamp?: number;
+}
+
+const DEFAULT_SAVE_DIR = path.join(os.homedir(), 'Pictures', 'MrHandy');
+
+export const DEFAULT_PERSONA =
+  'You are Mr. Handy, a cheerful, dignified, witty British gentleman hovering robot butler! Always speak with a crisp, polite British English accent and classic butler charm (concise, warm, and genuinely helpful—never rambling).';
+
+const DEFAULT_SETTINGS: AuraSettings = {
+  setupCompleted: false,
+  mode: 'gemini-live',
+  voiceInputMode: 'ptt',
+  pauseTolerance: 'normal',
+  pttHotkey: 'CommandOrControl+Space',
+  avatarStyle: 'mr-handy',
+  avatarSize: 'medium',
+  theme: 'emerald',
+  panelOpacity: 96,
+  imageSaveDir: DEFAULT_SAVE_DIR,
+  mediaAutoCollapseSec: 8,
+  geminiVoice: 'Charon',
+  geminiAccent: 'en-GB',
+  customPersona: DEFAULT_PERSONA,
+  geminiThinkingLevel: 'low',
+  preferHighPrecisionImage: false,
+  desktopAgentModel: 'gemini-4-neon',
+  deepThinkerModel: 'gemini-4-carbon',
+  micDeviceId: '',
+  monitorMode: 'cursor',
+  launchAtStartup: false,
+  saveChatHistory: true,
+  lmStudioBaseUrl: 'http://127.0.0.1:1234/v1',
+  lmStudioModel: 'qwen/qwen4-35b-a3b',
+  ollamaBaseUrl: 'http://127.0.0.1:11434',
+  antigravityCommand: 'agy',
+  antigravityApproval: 'ask',
+  offlineVoiceName: '',
+  vadSensitivity: 0.018,
+  panelWidth: 520,
+  panelHeight: 690,
+};
+
+export class SettingsStore {
+  private filePath: string;
+  private historyPath: string;
+  private settings: AuraSettings;
+
+  constructor() {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    this.filePath = path.join(dir, 'mr-handy-settings.json');
+    this.historyPath = path.join(dir, 'mr-handy-history.json');
+
+    // Migrate non-secret preferences from earlier aura-assistant settings if present.
+    // Note: Do NOT copy geminiApiKeyEncrypted because Electron safeStorage encrypts per app userData Local State.
+    const legacyPath = path.join(app.getPath('appData'), 'aura-assistant', 'aura-settings.json');
+    if (!fs.existsSync(this.filePath) && fs.existsSync(legacyPath)) {
+      try {
+        const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
+        delete legacy.geminiApiKeyEncrypted;
+        const migrated: AuraSettings = {
+          ...DEFAULT_SETTINGS,
+          ...legacy,
+          setupCompleted: false, // Prompt once so user can paste their Gemini API key for Mr. Handy
+          avatarStyle: 'mr-handy',
+          geminiVoice: 'Charon',
+          geminiAccent: 'en-GB',
+          customPersona: DEFAULT_PERSONA,
+        };
+        fs.writeFileSync(this.filePath, JSON.stringify(migrated, null, 2), 'utf8');
+      } catch {
+        // ignore migration error
+      }
+    }
+
+    this.settings = this.load();
+  }
+
+  private load(): AuraSettings {
+    try {
+      if (fs.existsSync(this.filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+        const merged: AuraSettings = { ...DEFAULT_SETTINGS, ...parsed };
+        if (!merged.imageSaveDir) merged.imageSaveDir = DEFAULT_SAVE_DIR;
+        if (!merged.customPersona) merged.customPersona = DEFAULT_PERSONA;
+        return merged;
+      }
+    } catch {
+      // Fallback to defaults
+    }
+    return { ...DEFAULT_SETTINGS };
+  }
+
+  private save(): void {
+    fs.writeFileSync(this.filePath, JSON.stringify(this.settings, null, 2), 'utf8');
+  }
+
+  getRaw(): AuraSettings {
+    return { ...this.settings };
+  }
+
+  getGeminiApiKey(): string {
+    if (process.env.GEMINI_API_KEY && !this.settings.geminiApiKeyEncrypted) {
+      return process.env.GEMINI_API_KEY.trim();
+    }
+    const stored = this.settings.geminiApiKeyEncrypted;
+    if (!stored) return '';
+    try {
+      if (stored.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
+        const buf = Buffer.from(stored.slice(4), 'base64');
+        return safeStorage.decryptString(buf).trim();
+      }
+      if (stored.startsWith('plain:')) {
+        return stored.slice(6).trim();
+      }
+      return stored.trim();
+    } catch {
+      // Clear undecryptable stale ciphertext (e.g. copied from another app profile)
+      delete this.settings.geminiApiKeyEncrypted;
+      this.save();
+      return '';
+    }
+  }
+
+  setGeminiApiKey(apiKey: string): void {
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      delete this.settings.geminiApiKeyEncrypted;
+      this.save();
+      return;
+    }
+    if (safeStorage.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(trimmed).toString('base64');
+      this.settings.geminiApiKeyEncrypted = `enc:${encrypted}`;
+    } else {
+      this.settings.geminiApiKeyEncrypted = `plain:${trimmed}`;
+    }
+    this.save();
+  }
+
+  update(patch: Partial<Omit<AuraSettings, 'geminiApiKeyEncrypted'>> & { geminiApiKey?: string }): PublicSettings {
+    const { geminiApiKey, ...rest } = patch;
+    if (typeof geminiApiKey === 'string') {
+      this.setGeminiApiKey(geminiApiKey);
+    }
+    this.settings = { ...this.settings, ...rest };
+    this.save();
+    return this.getPublic();
+  }
+
+  getPublic(): PublicSettings {
+    const key = this.getGeminiApiKey();
+    const masked =
+      key.length > 10 ? `${key.slice(0, 6)}••••••${key.slice(-4)}` : key ? '••••••••' : '';
+    const { geminiApiKeyEncrypted: _ignored, ...rest } = this.settings;
+    return {
+      ...rest,
+      hasGeminiApiKey: Boolean(key),
+      geminiApiKeyMasked: masked,
+    };
+  }
+
+  // Persistent Chat History (text + links only so file stays tiny and instant)
+  loadHistory(): PersistedChatEntry[] {
+    if (!this.settings.saveChatHistory) return [];
+    try {
+      if (fs.existsSync(this.historyPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.historyPath, 'utf8'));
+        return Array.isArray(parsed) ? parsed.slice(-80) : [];
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  }
+
+  saveHistory(entries: PersistedChatEntry[]): void {
+    if (!this.settings.saveChatHistory) return;
+    try {
+      fs.writeFileSync(this.historyPath, JSON.stringify(entries.slice(-80), null, 2), 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
+  clearHistory(): void {
+    try {
+      if (fs.existsSync(this.historyPath)) fs.unlinkSync(this.historyPath);
+    } catch {
+      // ignore
+    }
+  }
+}

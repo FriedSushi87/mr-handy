@@ -1,0 +1,611 @@
+/**
+ * Mr. Handy Animated Floating Robot & Fluid Glass Orb Renderer (60fps HTML5 Canvas)
+ * - Activity animations:
+ *     thinking  -> orbiting violet/gold thought orbs + rotating gear ring
+ *     searching -> sweeping translucent cyan radar cone from left scanner arm
+ *     painting  -> swirling rainbow/golden prism sparkles around robot
+ *     acting    -> energetic gesturing arms + warm amber orbital ring
+ * - 3 Fun Interactive Butler Emotes (`triggerFunEmote()`):
+ *     0: Joyful 360° barrel-roll spin + thruster sparkle burst
+ *     1: Polite British gentleman bow + arm flourish + friendly center-eye wink
+ *     2: Excited plasma hover-hop + brisk happy pincer wave + star glints
+ */
+(function () {
+  const THEME_IDLE = {
+    nebula: { c1: [86, 178, 255], c2: [128, 92, 255], c3: [64, 224, 245], glow: [96, 158, 255] },
+    emerald: { c1: [40, 226, 168], c2: [24, 154, 198], c3: [120, 255, 214], glow: [48, 220, 175] },
+    solar: { c1: [255, 178, 72], c2: [255, 96, 128], c3: [255, 224, 130], glow: [255, 160, 88] },
+    crimson: { c1: [255, 90, 154], c2: [168, 56, 228], c3: [255, 166, 204], glow: [244, 96, 168] },
+    slate: { c1: [168, 192, 226], c2: [104, 124, 164], c3: [224, 236, 255], glow: [158, 184, 222] },
+  };
+
+  const PALETTES = {
+    idle: { c1: [40, 226, 168], c2: [24, 154, 198], c3: [120, 255, 214], glow: [48, 220, 175] },
+    connecting: { c1: [120, 195, 255], c2: [150, 120, 255], c3: [180, 235, 255], glow: [130, 190, 255] },
+    listening: { c1: [42, 250, 176], c2: [38, 195, 255], c3: [138, 255, 220], glow: [48, 245, 190] },
+    thinking: { c1: [176, 108, 255], c2: [255, 118, 208], c3: [215, 180, 255], glow: [186, 112, 255] },
+    searching: { c1: [38, 228, 255], c2: [52, 132, 255], c3: [170, 252, 255], glow: [56, 225, 255] },
+    painting: { c1: [255, 196, 78], c2: [232, 102, 255], c3: [255, 238, 150], glow: [255, 178, 110] },
+    speaking: { c1: [72, 186, 255], c2: [212, 108, 255], c3: [102, 244, 255], glow: [120, 170, 255] },
+    looking: { c1: [45, 245, 255], c2: [52, 145, 255], c3: [210, 255, 255], glow: [60, 240, 255] },
+    acting: { c1: [255, 184, 72], c2: [255, 102, 128], c3: [255, 232, 138], glow: [255, 164, 82] },
+    offline: { c1: [52, 218, 178], c2: [32, 142, 168], c3: [130, 255, 218], glow: [56, 210, 176] },
+    error: { c1: [255, 92, 122], c2: [204, 52, 92], c3: [255, 168, 150], glow: [255, 86, 116] },
+  };
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function lerpColor(cur, target, t) {
+    cur[0] = lerp(cur[0], target[0], t);
+    cur[1] = lerp(cur[1], target[1], t);
+    cur[2] = lerp(cur[2], target[2], t);
+  }
+
+  function rgba(c, a) {
+    return `rgba(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])}, ${a})`;
+  }
+
+  class FluidGlassOrb {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.state = 'idle';
+      this.style = 'mr-handy';
+      this.targetAudio = 0;
+      this.smoothAudio = 0;
+      this.time = 0;
+      this.emote = null; // { kind: 'spin'|'bow'|'wave', startMs, durationMs }
+      this.lastEmoteIdx = -1;
+      this.cur = {
+        c1: [...PALETTES.idle.c1],
+        c2: [...PALETTES.idle.c2],
+        c3: [...PALETTES.idle.c3],
+        glow: [...PALETTES.idle.glow],
+      };
+      this.rafId = null;
+      this.start();
+    }
+
+    setState(state) {
+      this.state = PALETTES[state] ? state : 'idle';
+    }
+
+    setStyle(style) {
+      this.style = style === 'glass-orb' ? 'glass-orb' : 'mr-handy';
+    }
+
+    setTheme(themeName) {
+      const t = THEME_IDLE[themeName] || THEME_IDLE.emerald;
+      PALETTES.idle = { c1: [...t.c1], c2: [...t.c2], c3: [...t.c3], glow: [...t.glow] };
+    }
+
+    setAudioLevel(level) {
+      this.targetAudio = Math.max(0, Math.min(1, Number(level) || 0));
+    }
+
+    /**
+     * Triggers 1 of 3 fun interactive butler animations (cycles randomly without repeating twice in a row)
+     */
+    triggerFunEmote() {
+      const kinds = ['spin', 'bow', 'wave'];
+      let idx = Math.floor(Math.random() * kinds.length);
+      if (idx === this.lastEmoteIdx) idx = (idx + 1) % kinds.length;
+      this.lastEmoteIdx = idx;
+      this.emote = {
+        kind: kinds[idx],
+        startMs: performance.now(),
+        durationMs: 1100,
+      };
+      return kinds[idx];
+    }
+
+    getEmoteProgress() {
+      if (!this.emote) return null;
+      const t = (performance.now() - this.emote.startMs) / this.emote.durationMs;
+      if (t >= 1) {
+        this.emote = null;
+        return null;
+      }
+      return { kind: this.emote.kind, t };
+    }
+
+    start() {
+      const tick = () => {
+        this.render();
+        this.rafId = requestAnimationFrame(tick);
+      };
+      this.rafId = requestAnimationFrame(tick);
+    }
+
+    render() {
+      const palette = PALETTES[this.state] || PALETTES.idle;
+      lerpColor(this.cur.c1, palette.c1, 0.08);
+      lerpColor(this.cur.c2, palette.c2, 0.08);
+      lerpColor(this.cur.c3, palette.c3, 0.08);
+      lerpColor(this.cur.glow, palette.glow, 0.08);
+
+      const rate = this.targetAudio > this.smoothAudio ? 0.34 : 0.14;
+      this.smoothAudio = lerp(this.smoothAudio, this.targetAudio, rate);
+
+      const speed =
+        this.state === 'thinking' || this.state === 'acting' || this.state === 'searching' || this.state === 'painting'
+          ? 0.068
+          : this.state === 'speaking' || this.state === 'listening'
+          ? 0.045 + this.smoothAudio * 0.08
+          : 0.028;
+      this.time += speed;
+
+      if (this.style === 'glass-orb') {
+        this.renderGlassOrb();
+      } else {
+        this.renderMrHandy();
+      }
+    }
+
+    // ==================== ANIMATED 3-ARMED MR. HANDY BUTLER ROBOT ====================
+    renderMrHandy() {
+      const ctx = this.ctx;
+      const w = this.canvas.width;
+      const h = this.canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const scale = w / 240;
+      const emote = this.getEmoteProgress();
+
+      let emoteRot = 0;
+      let emoteOffsetY = 0;
+      let emoteScale = 1;
+      let emoteArmBoost = 0;
+      let winkCenter = false;
+
+      if (emote) {
+        const s = Math.sin(emote.t * Math.PI);
+        if (emote.kind === 'spin') {
+          // Joyful 360° barrel roll with ease-in-out
+          const eased = emote.t < 0.5 ? 2 * emote.t * emote.t : 1 - Math.pow(-2 * emote.t + 2, 2) / 2;
+          emoteRot = eased * Math.PI * 2;
+          emoteOffsetY = -s * 12;
+          emoteScale = 1 + s * 0.06;
+        } else if (emote.kind === 'bow') {
+          // Polite British gentleman bow + arm flourish + wink
+          emoteRot = s * 0.24;
+          emoteOffsetY = s * 10;
+          emoteArmBoost = s * 18;
+          winkCenter = emote.t > 0.2 && emote.t < 0.78;
+        } else if (emote.kind === 'wave') {
+          // Excited plasma hover-hop + happy rapid pincer wave
+          emoteOffsetY = -Math.abs(Math.sin(emote.t * Math.PI * 2)) * 16;
+          emoteRot = Math.sin(emote.t * Math.PI * 4) * 0.08;
+          emoteArmBoost = Math.sin(emote.t * Math.PI * 6) * 20;
+        }
+      }
+
+      const bob = Math.sin(this.time * 1.45) * 4.5 + this.smoothAudio * -4 + emoteOffsetY;
+      const sway = Math.sin(this.time * 0.9) * 0.03 + emoteRot;
+
+      ctx.save();
+      ctx.scale(scale, scale);
+      ctx.translate(120, 108 + bob);
+      ctx.scale(emoteScale, emoteScale);
+      ctx.rotate(sway);
+
+      const energy = this.smoothAudio;
+      const busy =
+        this.state === 'acting' ||
+        this.state === 'thinking' ||
+        this.state === 'searching' ||
+        this.state === 'painting'
+          ? 1
+          : 0;
+
+      // 1. Soft state aura halo
+      const haloR = 96 + energy * 18 + (emote ? 12 : 0);
+      const halo = ctx.createRadialGradient(0, 0, 22, 0, 0, haloR);
+      halo.addColorStop(0, rgba(this.cur.glow, 0.4 + energy * 0.3));
+      halo.addColorStop(0.55, rgba(this.cur.c2, 0.15 + energy * 0.1));
+      halo.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(0, 0, haloR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ==================== DISTINCT ACTIVITY ANIMATIONS ====================
+      // A. THINKING (Deep Carbon/Neon/Qwen): rotating dotted halo + 3 orbiting thought orbs!
+      if (this.state === 'thinking') {
+        ctx.save();
+        ctx.rotate(this.time * 0.8);
+        ctx.setLineDash([5, 8]);
+        ctx.strokeStyle = rgba(this.cur.c3, 0.62);
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(0, 0, 88, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (let i = 0; i < 3; i++) {
+          const a = this.time * 1.9 + (i * Math.PI * 2) / 3;
+          const ox = Math.cos(a) * 88;
+          const oy = Math.sin(a) * 88;
+          ctx.fillStyle = i === 0 ? '#ffe58f' : rgba(this.cur.c3, 0.95);
+          ctx.beginPath();
+          ctx.arc(ox, oy, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // B. PAINTING (Nano Banana Image Gen): swirling rainbow/gold prism sparkles!
+      if (this.state === 'painting') {
+        const colors = ['#ffd86b', '#ff70c8', '#56f0ff', '#9c7cff', '#64ffb8'];
+        for (let i = 0; i < 7; i++) {
+          const a = this.time * 2.4 + (i * Math.PI * 2) / 7;
+          const dist = 78 + Math.sin(this.time * 3 + i) * 12;
+          const sx = Math.cos(a) * dist;
+          const sy = Math.sin(a) * dist;
+          const sz = 4 + Math.sin(this.time * 5 + i) * 2.2;
+          ctx.fillStyle = colors[i % colors.length];
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(1.5, sz), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // C. LISTENING / LOOKING / ACTING: organic wave ring
+      if (energy > 0.04 || this.state === 'listening' || this.state === 'looking' || this.state === 'acting') {
+        ctx.save();
+        ctx.beginPath();
+        const rBase = 84 + energy * 10;
+        for (let i = 0; i <= 72; i++) {
+          const a = (i / 72) * Math.PI * 2;
+          const wave = Math.sin(a * 6 + this.time * 3.5) * (2.2 + energy * 7);
+          const rr = rBase + wave;
+          const px = Math.cos(a) * rr;
+          const py = Math.sin(a) * rr;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = rgba(this.cur.c3, Math.min(0.82, 0.4 + energy * 0.7));
+        ctx.lineWidth = 2.4 + energy * 1.8;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 2. Animated Plasma Hover Thruster Flame
+      const flicker = Math.sin(this.time * 9.5) * 4 + Math.cos(this.time * 15) * 2.5;
+      const emoteJet = emote ? 16 : 0;
+      const flameLen = 36 + energy * 24 + busy * 10 + emoteJet + flicker;
+      const flameGrad = ctx.createLinearGradient(0, 52, 0, 52 + flameLen);
+      flameGrad.addColorStop(0, '#ffffff');
+      flameGrad.addColorStop(0.28, '#ffd97a');
+      flameGrad.addColorStop(0.65, this.state === 'listening' ? '#38f5b8' : '#ff9428');
+      flameGrad.addColorStop(1, 'rgba(56, 212, 255, 0)');
+
+      ctx.fillStyle = flameGrad;
+      ctx.beginPath();
+      ctx.moveTo(-11, 52);
+      ctx.quadraticCurveTo(-13, 52 + flameLen * 0.55, 0, 52 + flameLen);
+      ctx.quadraticCurveTo(13, 52 + flameLen * 0.55, 11, 52);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.beginPath();
+      ctx.moveTo(-5.5, 52);
+      ctx.quadraticCurveTo(0, 52 + flameLen * 0.65, 5.5, 52);
+      ctx.closePath();
+      ctx.fill();
+
+      // Thruster Nozzle
+      ctx.fillStyle = '#334154';
+      ctx.strokeStyle = '#111824';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(-16, 40);
+      ctx.lineTo(16, 40);
+      ctx.lineTo(12, 54);
+      ctx.lineTo(-12, 54);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 3. Three Articulated Utility Arms
+      const armWave = Math.sin(this.time * (2.1 + busy * 2.4)) * (5 + energy * 9 + busy * 7);
+      const armWave2 = Math.cos(this.time * (1.8 + busy * 2.2)) * (4 + energy * 8 + busy * 6);
+
+      const drawJoint = (x, y, r = 5.2) => {
+        ctx.fillStyle = '#9db1c4';
+        ctx.strokeStyle = '#131b28';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      };
+
+      const drawSegment = (x1, y1, x2, y2, width = 7) => {
+        ctx.strokeStyle = '#131b28';
+        ctx.lineWidth = width + 3.4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#c5d4e2';
+        ctx.lineWidth = width - 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      };
+
+      // Left Arm (Glowing Holographic Scanner)
+      const scanSweep = this.state === 'searching' || this.state === 'looking' ? Math.sin(this.time * 3.6) * 16 : 0;
+      const lx1 = -32, ly1 = 28;
+      const lx2 = -58, ly2 = 52 + armWave * 0.4;
+      const lx3 = -72, ly3 = 24 - armWave * 0.8 + scanSweep - emoteArmBoost * 0.5;
+      drawSegment(lx1, ly1, lx2, ly2, 6.5);
+      drawSegment(lx2, ly2, lx3, ly3, 5.5);
+      drawJoint(lx1, ly1, 6);
+      drawJoint(lx2, ly2, 5);
+
+      // SEARCHING / LOOKING RADAR BEAM projected from left scanner!
+      if (this.state === 'searching' || this.state === 'looking') {
+        ctx.save();
+        const beamGrad = ctx.createLinearGradient(lx3 - 10, ly3, lx3 - 55, ly3 + scanSweep * 0.6);
+        beamGrad.addColorStop(0, 'rgba(92, 245, 255, 0.72)');
+        beamGrad.addColorStop(1, 'rgba(92, 245, 255, 0)');
+        ctx.fillStyle = beamGrad;
+        ctx.beginPath();
+        ctx.moveTo(lx3 - 10, ly3 - 4);
+        ctx.lineTo(lx3 - 52, ly3 - 26 + scanSweep * 0.5);
+        ctx.lineTo(lx3 - 52, ly3 + 22 + scanSweep * 0.5);
+        ctx.lineTo(lx3 - 10, ly3 + 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.fillStyle = '#4e6076';
+      ctx.strokeStyle = '#131b28';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(lx3 - 4, ly3 - 2, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = rgba(this.cur.c3, 0.95);
+      ctx.beginPath();
+      ctx.arc(lx3 - 7, ly3 - 2, 5.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Right Arm (Precision Articulated Pincer Claw — waves enthusiastically on 'wave' emote!)
+      const rx1 = 32, ry1 = 28;
+      const rx2 = 58, ry2 = 50 - armWave2 * 0.4;
+      const rx3 = 72, ry3 = 22 + armWave2 * 0.8 - emoteArmBoost;
+      drawSegment(rx1, ry1, rx2, ry2, 6.5);
+      drawSegment(rx2, ry2, rx3, ry3, 5.5);
+      drawJoint(rx1, ry1, 6);
+      drawJoint(rx2, ry2, 5);
+      ctx.strokeStyle = '#131b28';
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.moveTo(rx3, ry3);
+      ctx.lineTo(rx3 + 11, ry3 - 10);
+      ctx.moveTo(rx3, ry3);
+      ctx.lineTo(rx3 + 13, ry3 + 4);
+      ctx.stroke();
+      ctx.strokeStyle = '#d4e2ee';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(rx3, ry3);
+      ctx.lineTo(rx3 + 11, ry3 - 10);
+      ctx.moveTo(rx3, ry3);
+      ctx.lineTo(rx3 + 13, ry3 + 4);
+      ctx.stroke();
+      drawJoint(rx3, ry3, 4.5);
+
+      // Center Front Arm (Tidy Utility Wrench)
+      const cx1 = -4, cy1 = 34;
+      const cx2 = -18, cy2 = 64 + armWave2 * 0.3;
+      const cx3 = 6, cy3 = 54 + armWave * 0.4;
+      drawSegment(cx1, cy1, cx2, cy2, 6);
+      drawSegment(cx2, cy2, cx3, cy3, 5);
+      drawJoint(cx1, cy1, 5.5);
+      drawJoint(cx2, cy2, 4.8);
+      drawJoint(cx3, cy3, 4.5);
+
+      // 4. Spherical Retro-Chrome Chassis Body
+      const bodyR = 45;
+      const bodyGrad = ctx.createRadialGradient(-16, -18, 6, 0, 2, bodyR * 1.15);
+      bodyGrad.addColorStop(0, '#f5fbff');
+      bodyGrad.addColorStop(0.35, '#c6d6e4');
+      bodyGrad.addColorStop(0.75, '#728599');
+      bodyGrad.addColorStop(1, '#394859');
+
+      ctx.fillStyle = bodyGrad;
+      ctx.strokeStyle = '#121a26';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(0, 2, bodyR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#47596d';
+      ctx.strokeStyle = '#121a26';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(-41, 22, 82, 9, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      // Glowing Chest Voice Equalizer
+      ctx.save();
+      ctx.fillStyle = '#111926';
+      ctx.beginPath();
+      ctx.roundRect(-18, -3, 36, 16, 7);
+      ctx.fill();
+      ctx.strokeStyle = rgba(this.cur.c3, 0.8);
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      for (let i = 0; i < 5; i++) {
+        const phase = Math.sin(this.time * 5.8 + i * 1.15) * 0.5 + 0.5;
+        const barH =
+          3 +
+          (energy * 9 + (busy || this.state === 'speaking' || this.state === 'listening' ? 3.5 : 0.8)) *
+            phase;
+        const bx = -12 + i * 6;
+        ctx.fillStyle = rgba(this.cur.c3, 0.96);
+        ctx.beginPath();
+        ctx.roundRect(bx - 1.5, 5 - barH / 2, 3, Math.min(11, barH), 1.5);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Specular chrome highlight
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.beginPath();
+      ctx.ellipse(-16, -21, 14, 7, -0.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 5. Three Optical Camera Eye Stalks
+      const drawEyeStalk = (baseX, baseY, headX, headY, headR, isCenter) => {
+        ctx.strokeStyle = '#121a26';
+        ctx.lineWidth = 8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(baseX, baseY);
+        ctx.quadraticCurveTo((baseX + headX) / 2, baseY - 14, headX, headY);
+        ctx.stroke();
+        ctx.strokeStyle = '#aabccb';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        const housingGrad = ctx.createRadialGradient(headX - 4, headY - 4, 2, headX, headY, headR);
+        housingGrad.addColorStop(0, '#eef6fc');
+        housingGrad.addColorStop(0.6, '#8fa3b6');
+        housingGrad.addColorStop(1, '#3d4c5d');
+        ctx.fillStyle = housingGrad;
+        ctx.strokeStyle = '#121a26';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(headX, headY, headR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#0c131d';
+        ctx.beginPath();
+        ctx.arc(headX, headY, headR * 0.68, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Friendly wink on center eye during 'bow' emote!
+        if (isCenter && winkCenter) {
+          ctx.strokeStyle = rgba(this.cur.c3, 0.98);
+          ctx.lineWidth = 2.8;
+          ctx.beginPath();
+          ctx.arc(headX, headY + 2, headR * 0.42, Math.PI * 1.15, Math.PI * 1.85);
+          ctx.stroke();
+          return;
+        }
+
+        const irisR = headR * (0.46 + energy * 0.14);
+        const irisGrad = ctx.createRadialGradient(headX, headY, 1, headX, headY, irisR);
+        irisGrad.addColorStop(0, '#ffffff');
+        irisGrad.addColorStop(0.45, rgba(this.cur.c3, 0.98));
+        irisGrad.addColorStop(1, rgba(this.cur.c1, 0.9));
+        ctx.fillStyle = irisGrad;
+        ctx.beginPath();
+        ctx.arc(headX, headY, irisR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.beginPath();
+        ctx.arc(headX - irisR * 0.32, headY - irisR * 0.32, isCenter ? 2.5 : 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      };
+
+      const eyeBob = Math.sin(this.time * 1.8) * 1.5;
+      drawEyeStalk(-24, -34, -44, -56 + eyeBob, 14, false);
+      drawEyeStalk(24, -34, 44, -56 - eyeBob, 14, false);
+      drawEyeStalk(0, -40, 0, -68 + eyeBob * 0.6, 17, true);
+
+      // Fun sparkle stars during spin/wave emotes!
+      if (emote && (emote.kind === 'spin' || emote.kind === 'wave')) {
+        const alpha = Math.sin(emote.t * Math.PI);
+        ctx.fillStyle = `rgba(255, 240, 140, ${alpha})`;
+        for (let i = 0; i < 4; i++) {
+          const a = emote.t * 4 + (i * Math.PI) / 2;
+          const sx = Math.cos(a) * 86;
+          const sy = Math.sin(a) * 76 - 10;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 4.2 * alpha, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // ==================== CLASSIC FLUID GLASS ORB OPTION ====================
+    renderGlassOrb() {
+      const ctx = this.ctx;
+      const w = this.canvas.width;
+      const h = this.canvas.height;
+      const cx = w / 2;
+      const cy = h / 2;
+      const emote = this.getEmoteProgress();
+
+      ctx.clearRect(0, 0, w, h);
+
+      const bounce = emote ? Math.sin(emote.t * Math.PI * 2) * 10 : 0;
+      const baseR = w * 0.34;
+      const breathe = Math.sin(this.time * 1.4) * 2.4;
+      const audioExpand = this.smoothAudio * 13 + (emote ? Math.sin(emote.t * Math.PI) * 8 : 0);
+      const radius = baseR + breathe + audioExpand;
+
+      const haloR = radius * (1.58 + this.smoothAudio * 0.28);
+      const halo = ctx.createRadialGradient(cx, cy + bounce, radius * 0.55, cx, cy + bounce, haloR);
+      halo.addColorStop(0, rgba(this.cur.glow, 0.44 + this.smoothAudio * 0.28));
+      halo.addColorStop(0.55, rgba(this.cur.c2, 0.16 + this.smoothAudio * 0.12));
+      halo.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(cx, cy + bounce, haloR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy + bounce, radius, 0, Math.PI * 2);
+      ctx.clip();
+
+      const coreGrad = ctx.createRadialGradient(
+        cx - radius * 0.25,
+        cy + bounce - radius * 0.3,
+        radius * 0.1,
+        cx,
+        cy + bounce,
+        radius * 1.15
+      );
+      coreGrad.addColorStop(0, rgba(this.cur.c3, 0.92));
+      coreGrad.addColorStop(0.5, rgba(this.cur.c1, 0.88));
+      coreGrad.addColorStop(1, rgba(this.cur.c2, 0.94));
+      ctx.fillStyle = coreGrad;
+      ctx.fillRect(cx - radius, cy + bounce - radius, radius * 2, radius * 2);
+      ctx.restore();
+
+      const rim = ctx.createLinearGradient(cx - radius, cy - radius, cx + radius, cy + radius);
+      rim.addColorStop(0, 'rgba(255, 255, 255, 0.78)');
+      rim.addColorStop(0.5, rgba(this.cur.c3, 0.32));
+      rim.addColorStop(1, rgba(this.cur.c2, 0.65));
+      ctx.strokeStyle = rim;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy + bounce, radius - 1, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  window.FluidGlassOrb = FluidGlassOrb;
+})();

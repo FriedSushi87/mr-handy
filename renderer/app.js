@@ -1,0 +1,1831 @@
+/**
+ * Mr. Handy Main Renderer Controller — Alpha v0.2
+ * - Anti-cutoff manual PTT activityStart/activityEnd + configurable AUTO pause tolerance
+ * - Live "Heard You" whisper bubble + distinct thinking/searching/painting/acting animations
+ * - Automatic & voice-triggered Deep Thinker escalation (Gemini 4 Carbon / Neon)
+ * - Interactive 3-emote butler animations + built-in How to Use Guide tab
+ */
+(async function () {
+  const aura = window.aura;
+
+  // DOM refs
+  const orbStage = document.getElementById('orb-stage');
+  const orbWrapper = document.getElementById('orb-wrapper');
+  const orbCanvas = document.getElementById('orb-canvas');
+  const orbStatusPill = document.getElementById('orb-status-pill');
+  const orbBadge = document.getElementById('orb-badge');
+
+  const btnMic = document.getElementById('btn-mic');
+  const btnEye = document.getElementById('btn-eye');
+  const btnMode = document.getElementById('btn-mode');
+  const btnSettings = document.getElementById('btn-settings');
+
+  const mediaCard = document.getElementById('media-card');
+  const mediaTitle = document.getElementById('media-title');
+  const mediaBody = document.getElementById('media-body');
+  const mediaCaption = document.getElementById('media-caption');
+  const mediaProgress = document.getElementById('media-progress');
+  const btnMediaCopy = document.getElementById('btn-media-copy');
+  const btnMediaFolder = document.getElementById('btn-media-folder');
+  const btnMediaPin = document.getElementById('btn-media-pin');
+  const btnMediaExpand = document.getElementById('btn-media-expand');
+  const btnMediaClose = document.getElementById('btn-media-close');
+
+  const historyPanel = document.getElementById('history-panel');
+  const miniOrbSlot = document.getElementById('mini-orb-slot');
+  const panelSubtitle = document.getElementById('panel-subtitle');
+  const btnPanelMic = document.getElementById('btn-panel-mic');
+  const btnPanelEye = document.getElementById('btn-panel-eye');
+  const btnPanelHelp = document.getElementById('btn-panel-help');
+  const btnPanelClear = document.getElementById('btn-panel-clear');
+  const btnPanelSettings = document.getElementById('btn-panel-settings');
+  const btnPanelCollapse = document.getElementById('btn-panel-collapse');
+  const btnPanelMode = document.getElementById('btn-panel-mode');
+  const btnPttToggle = document.getElementById('btn-ptt-toggle');
+  const metricsCloud = document.getElementById('metrics-cloud');
+  const metricsLocal = document.getElementById('metrics-local');
+  const chatFeed = document.getElementById('chat-feed');
+  const chatEmptyHint = document.getElementById('chat-empty-hint');
+  const interimBar = document.getElementById('interim-bar');
+  const visualsGrid = document.getElementById('visuals-grid');
+  const visualsCount = document.getElementById('visuals-count');
+  const chatForm = document.getElementById('chat-form');
+  const chatInput = document.getElementById('chat-input');
+
+  const approvalBanner = document.getElementById('approval-banner');
+  const approvalTask = document.getElementById('approval-task');
+  const btnApproveYes = document.getElementById('btn-approve-yes');
+  const btnApproveAuto = document.getElementById('btn-approve-auto');
+  const btnApproveNo = document.getElementById('btn-approve-no');
+
+  const wizardPanel = document.getElementById('wizard-panel');
+  const btnWizardClose = document.getElementById('btn-wizard-close');
+  const btnRescan = document.getElementById('btn-rescan');
+  const btnCopyDebug = document.getElementById('btn-copy-debug');
+  const debugFeedback = document.getElementById('debug-feedback');
+  const btnOpenAiStudio = document.getElementById('btn-open-aistudio');
+  const btnTestKey = document.getElementById('btn-test-key');
+  const inputGeminiKey = document.getElementById('input-gemini-key');
+  const keyFeedback = document.getElementById('key-feedback');
+
+  const hotkeyDisplay = document.getElementById('hotkey-display');
+  const hotkeyStatusBadge = document.getElementById('hotkey-status-badge');
+  const hotkeyFeedback = document.getElementById('hotkey-feedback');
+  const btnRecordHotkey = document.getElementById('btn-record-hotkey');
+  const btnResetHotkey = document.getElementById('btn-reset-hotkey');
+
+  const selectMicDevice = document.getElementById('select-mic-device');
+  const btnRefreshMics = document.getElementById('btn-refresh-mics');
+  const btnTestMic = document.getElementById('btn-test-mic');
+  const micMeterFill = document.getElementById('mic-meter-fill');
+
+  const selectMode = document.getElementById('select-mode');
+  const selectVoiceMode = document.getElementById('select-voice-mode');
+  const selectPauseTolerance = document.getElementById('select-pause-tolerance');
+  const selectGeminiVoice = document.getElementById('select-gemini-voice');
+  const selectGeminiAccent = document.getElementById('select-gemini-accent');
+  const selectOfflineVoice = document.getElementById('select-offline-voice');
+  const inputPersona = document.getElementById('input-persona');
+
+  const selectAvatarStyle = document.getElementById('select-avatar-style');
+  const selectAvatarSize = document.getElementById('select-avatar-size');
+  const rangeOpacity = document.getElementById('range-opacity');
+  const opacityVal = document.getElementById('opacity-val');
+  const rangeCollapse = document.getElementById('range-collapse');
+  const collapseVal = document.getElementById('collapse-val');
+  const checkStartup = document.getElementById('check-startup');
+  const checkSaveHistory = document.getElementById('check-save-history');
+  const inputSaveDir = document.getElementById('input-save-dir');
+  const btnBrowseFolder = document.getElementById('btn-browse-folder');
+  const selectMonitorMode = document.getElementById('select-monitor-mode');
+  const selectDeepModel = document.getElementById('select-deep-model');
+  const selectDesktopModel = document.getElementById('select-desktop-model');
+  const selectImgTier = document.getElementById('select-img-tier');
+  const inputLmUrl = document.getElementById('input-lm-url');
+  const inputLmModel = document.getElementById('input-lm-model');
+  const selectAgApproval = document.getElementById('select-ag-approval');
+  const btnSaveLaunch = document.getElementById('btn-save-launch');
+  const btnQuit = document.getElementById('btn-quit');
+
+  // App state
+  let settings = await aura.getSettings();
+  let hotkeyInfo = await aura.getHotkeyStatus();
+  let lastScan = null;
+  let currentView = settings.setupCompleted ? 'orb' : 'wizard';
+  let liveConnected = false;
+  let offlineAutoActive = false;
+  let connectingPromise = null;
+  let pttDesired = false;
+  let pttRecording = false;
+  let continuousEye = false;
+  let eyeTimer = null;
+  let statusClearTimer = null;
+  let currentApprovalId = null;
+  let currentMediaFilePath = '';
+  let recordingHotkey = false;
+  let testingMic = false;
+  let pendingHotkey = settings.pttHotkey || 'CommandOrControl+Space';
+  let selectedTheme = settings.theme || 'emerald';
+
+  // Media auto-collapse state
+  let mediaTimer = null;
+  let mediaPinned = false;
+  let mediaHovered = false;
+  let mediaRemainingMs = 0;
+  let mediaTotalMs = 8000;
+
+  // Session metrics
+  const metrics = {
+    audioInSec: 0,
+    audioOutSec: 0,
+    images: 0,
+    searches: 0,
+    deepThinks: 0,
+    localQwenCalls: 0,
+    pcTasks: 0,
+  };
+
+  function renderMetrics() {
+    const totalMin = (metrics.audioInSec + metrics.audioOutSec) / 60;
+    const estCost =
+      (metrics.audioInSec / 60) * 0.005 +
+      (metrics.audioOutSec / 60) * 0.018 +
+      metrics.images * 0.02 +
+      metrics.deepThinks * 0.01;
+    metricsCloud.textContent = `Live: ${totalMin.toFixed(1)}m • ${metrics.images} img • ${metrics.deepThinks} deep (~$${estCost.toFixed(2)})`;
+    metricsLocal.textContent = `Local Qwen: ${metrics.localQwenCalls} ($0) • PC: ${metrics.pcTasks}`;
+  }
+
+  function pauseToleranceToMs(tol) {
+    if (tol === 'quick') return 700;
+    if (tol === 'patient') return 2200;
+    return 1300;
+  }
+
+  const chatHistory = [];
+  const persistedLog = [];
+  const visualsHistory = [];
+  let pendingLiveActivityStart = false;
+  let pendingLiveChunks = [];
+  let pendingLiveSendEnd = false;
+  const TRAILING_SILENCE_B64 = btoa(String.fromCharCode(...new Uint8Array(4800)));
+
+  // Initialize Avatar & Audio Engine
+  const orb = new window.FluidGlassOrb(orbCanvas);
+  orb.setStyle(settings.avatarStyle || 'mr-handy');
+
+  const audio = new window.AuraAudioEngine({
+    onAudioChunk: (b64) => {
+      if (liveConnected) aura.liveSendAudio(b64);
+      else pendingLiveChunks.push(b64);
+    },
+    onSpeechEnd: () => {
+      const isPtt = settings.voiceInputMode !== 'handsfree';
+      if (liveConnected) {
+        aura.liveSendAudio(TRAILING_SILENCE_B64);
+        if (isPtt) aura.liveActivityEnd();
+        else aura.liveSendAudioEnd();
+      } else {
+        pendingLiveSendEnd = true;
+      }
+    },
+    onOfflineAudioCaptured: (b64Pcm16k) => void handleOfflineAudioCaptured(b64Pcm16k),
+    onAmplitude: (lvl) => orb.setAudioLevel(lvl),
+  });
+  audio.setVadThreshold(settings.vadSensitivity);
+  audio.setHangoverMs(pauseToleranceToMs(settings.pauseTolerance));
+  audio.setPttMode(settings.voiceInputMode !== 'handsfree');
+  audio.setOfflineMode(settings.mode === 'offline-local');
+  audio.setDeviceId(settings.micDeviceId || '');
+
+  function formatHotkeyLabel(acc) {
+    return String(acc || 'Ctrl+Space')
+      .replace(/CommandOrControl/gi, 'Ctrl')
+      .replace(/Control/gi, 'Ctrl');
+  }
+
+  function applyTheme(theme) {
+    selectedTheme = theme || 'emerald';
+    document.body.dataset.theme = selectedTheme;
+    orb.setTheme(selectedTheme);
+    document.querySelectorAll('#theme-swatches .swatch').forEach((s) => {
+      s.classList.toggle('active', s.dataset.theme === selectedTheme);
+    });
+  }
+
+  function applyAvatarAppearance(style, size) {
+    orb.setStyle(style || 'mr-handy');
+    document.body.dataset.avatarSize = size || 'medium';
+  }
+
+  function applyPanelOpacity(pct) {
+    const val = Math.max(80, Math.min(100, Number(pct) || 96));
+    document.documentElement.style.setProperty('--panel-alpha', (val / 100).toFixed(2));
+    opacityVal.textContent = `${val}%`;
+  }
+
+  function applyCollapseLabel(sec) {
+    const n = Math.max(0, Math.min(30, Number(sec)));
+    collapseVal.textContent = n === 0 ? 'Stay Open' : `${n}s`;
+  }
+
+  applyTheme(settings.theme);
+  applyAvatarAppearance(settings.avatarStyle, settings.avatarSize);
+  applyPanelOpacity(settings.panelOpacity ?? 96);
+  applyCollapseLabel(settings.mediaAutoCollapseSec ?? 8);
+  renderMetrics();
+
+  // ==================== VIEW SWITCHING ====================
+  async function setView(mode) {
+    if (testingMic && mode !== 'wizard') stopMicTest();
+    currentView = mode;
+    document.body.dataset.view = mode;
+
+    orbStage.classList.toggle('hidden', mode !== 'orb');
+    mediaCard.classList.toggle('hidden', mode !== 'media');
+    historyPanel.classList.toggle('hidden', mode !== 'panel');
+    wizardPanel.classList.toggle('hidden', mode !== 'wizard');
+
+    if (mode === 'panel') {
+      if (orbCanvas.parentElement !== miniOrbSlot) {
+        miniOrbSlot.appendChild(orbCanvas);
+      }
+      setTimeout(() => chatInput.focus(), 60);
+    } else if (orbCanvas.parentElement !== orbWrapper) {
+      orbWrapper.insertBefore(orbCanvas, orbBadge);
+    }
+
+    await aura.setViewMode(mode);
+  }
+
+  function showStatus(msg, autoClearMs = 4000, { listening = false } = {}) {
+    orbStatusPill.textContent = msg;
+    orbStatusPill.classList.remove('hidden');
+    orbStatusPill.classList.toggle('listening-live', Boolean(listening));
+    panelSubtitle.textContent = msg;
+    clearTimeout(statusClearTimer);
+    if (autoClearMs > 0) {
+      statusClearTimer = setTimeout(() => {
+        const autoOn =
+          (settings.mode === 'gemini-live' && liveConnected && settings.voiceInputMode === 'handsfree') ||
+          (settings.mode === 'offline-local' && offlineAutoActive);
+        const busyState = ['thinking', 'searching', 'painting', 'acting', 'looking', 'connecting', 'speaking'].includes(
+          orb.state
+        );
+        if (!pttRecording && !autoOn && !busyState) {
+          orbStatusPill.classList.add('hidden');
+          orbStatusPill.classList.remove('listening-live');
+        }
+      }, autoClearMs);
+    }
+  }
+
+  function refreshModeBadges() {
+    const isOffline = settings.mode === 'offline-local';
+    const isPtt = settings.voiceInputMode !== 'handsfree';
+    const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
+
+    btnMode.textContent = isOffline ? 'Local' : 'Online';
+    btnPanelMode.textContent = isOffline ? 'Local Qwen ($0)' : 'Online Gemini';
+
+    orbBadge.textContent = isPtt ? 'PTT' : 'AUTO';
+    orbBadge.title = isPtt
+      ? `Push-to-Talk active (Hold ${hk}). Click to switch to Hands-Free AUTO.`
+      : 'Hands-Free AUTO active. Click to switch to Push-to-Talk (PTT).';
+
+    btnPttToggle.textContent = isPtt ? `PTT (${hk})` : 'AUTO Hands-Free';
+
+    if (chatEmptyHint) {
+      const engine = isOffline ? 'Local Qwen4 ($0)' : 'Online Gemini Live';
+      chatEmptyHint.innerHTML = isPtt
+        ? `<strong>Mr. Handy (${engine})</strong> • Hold <strong>${hk}</strong> from any app to speak; release to send. Press <strong>Esc</strong> to silence.`
+        : `<strong>Mr. Handy (${engine})</strong> • Hands-Free <strong>AUTO</strong> mode active. Click <strong>Start Auto</strong> to converse freely.`;
+    }
+
+    btnMic.classList.remove('active', 'recording');
+    btnPanelMic.classList.remove('active', 'recording');
+
+    if (isPtt) {
+      if (pttRecording) {
+        btnMic.classList.add('recording');
+        btnPanelMic.classList.add('recording');
+        btnPanelMic.textContent = '● Talking…';
+      } else {
+        btnPanelMic.textContent = isOffline ? 'Hold PTT (Local)' : 'Hold PTT';
+      }
+      if (!pttRecording) orb.setState(isOffline ? 'offline' : 'idle');
+    } else {
+      const activeAuto = isOffline ? offlineAutoActive : liveConnected;
+      if (activeAuto) {
+        btnMic.classList.add('recording');
+        btnPanelMic.classList.add('recording');
+        btnPanelMic.textContent = '● Auto ON';
+      } else {
+        btnPanelMic.textContent = 'Start Auto';
+        orb.setState(isOffline ? 'offline' : 'idle');
+      }
+    }
+  }
+
+  // ==================== DRAG, TAP-TO-SILENCE, MINI-ORB COLLAPSE & RESIZE ====================
+  function attachWindowDrag(el, { onClick } = {}) {
+    let dragging = false;
+    let moved = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('button, input, select, textarea')) return;
+      dragging = true;
+      moved = false;
+      lastX = e.screenX;
+      lastY = e.screenY;
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const dx = e.screenX - lastX;
+      const dy = e.screenY - lastY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
+      if (moved) {
+        aura.moveWindowBy(dx, dy);
+        lastX = e.screenX;
+        lastY = e.screenY;
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      if (!moved && typeof onClick === 'function') onClick();
+    });
+  }
+
+  const EMOTE_QUIPS = {
+    spin: 'Wheee! Thrusters calibrated, sir!',
+    bow: 'At your service, sir! *tips hat*',
+    wave: 'Cheerio! Ready when you are!',
+  };
+
+  function playFunButlerEmote({ withChime = true, showQuip = true } = {}) {
+    const kind = orb.triggerFunEmote();
+    if (withChime) audio.playCue('start');
+    if (showQuip) showStatus(EMOTE_QUIPS[kind] || 'At your service!', 2600);
+    return kind;
+  }
+
+  // Clicking Mr. Handy while he is speaking silences him immediately; otherwise plays a fun emote & opens Chat History!
+  attachWindowDrag(orbWrapper, {
+    onClick: () => {
+      if (audio.isSpeakingOutput()) {
+        audio.interrupt();
+        orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+        showStatus('Silenced', 2000);
+        return;
+      }
+      orb.triggerFunEmote();
+      void setView('panel');
+    },
+  });
+
+  // Right-click Mr. Handy anywhere to trigger one of 3 fun interactive butler animations right in place!
+  orbWrapper.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    playFunButlerEmote({ withChime: true, showQuip: true });
+  });
+
+  document.querySelectorAll('.drag-handle').forEach((handle) => attachWindowDrag(handle));
+
+  // Press Escape anytime while focused to silence playback immediately
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !recordingHotkey && audio.isSpeakingOutput()) {
+      audio.interrupt();
+      orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+      showStatus('Silenced', 2000);
+    }
+  });
+
+  miniOrbSlot.addEventListener('mousedown', (e) => e.stopPropagation());
+  miniOrbSlot.addEventListener('click', (e) => {
+    e.stopPropagation();
+    orb.triggerFunEmote();
+    void setView('orb');
+  });
+  miniOrbSlot.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    playFunButlerEmote({ withChime: true, showQuip: true });
+  });
+
+  document.querySelectorAll('[data-resize]').forEach((handle) => {
+    let resizing = false;
+    let lastX = 0;
+    let lastY = 0;
+    const dir = handle.dataset.resize;
+
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      resizing = true;
+      lastX = e.screenX;
+      lastY = e.screenY;
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!resizing) return;
+      const dx = e.screenX - lastX;
+      const dy = e.screenY - lastY;
+      lastX = e.screenX;
+      lastY = e.screenY;
+      const dw = dir === 'e' || dir === 'se' ? dx : 0;
+      const dh = dir === 's' || dir === 'se' ? dy : 0;
+      if (dw !== 0 || dh !== 0) aura.resizeWindowBy(dw, dh);
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!resizing) return;
+      resizing = false;
+      aura.commitWindowSize();
+    });
+  });
+
+  orbBadge.addEventListener('mousedown', (e) => e.stopPropagation());
+  orbBadge.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void toggleVoiceInputMode();
+  });
+
+  // ==================== CHAT & PERSISTENT HISTORY ====================
+  function appendChat({ role = 'assistant', text = '', source = '', imageDataUrl, links }, { skipPersist = false } = {}) {
+    const empty = chatFeed.querySelector('.empty-hint');
+    if (empty) empty.remove();
+
+    chatHistory.push({ role: role === 'user' ? 'user' : 'assistant', text });
+    if (!skipPersist && settings.saveChatHistory) {
+      persistedLog.push({ role, text, source, links, timestamp: Date.now() });
+      void aura.saveHistory(persistedLog.slice(-80));
+    }
+
+    const el = document.createElement('div');
+    el.className = `msg ${role}`;
+
+    if (source) {
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      meta.textContent = source;
+      el.appendChild(meta);
+    }
+
+    const body = document.createElement('div');
+    body.textContent = text;
+    el.appendChild(body);
+
+    if (Array.isArray(links) && links.length) {
+      const linkWrap = document.createElement('div');
+      linkWrap.className = 'msg-links';
+      for (const l of links) {
+        const b = document.createElement('button');
+        b.className = 'source-link';
+        b.textContent = `↗ ${l.title || l.url}`;
+        b.title = l.url;
+        b.addEventListener('click', () => void aura.openExternal(l.url));
+        linkWrap.appendChild(b);
+      }
+      el.appendChild(linkWrap);
+    }
+
+    if (imageDataUrl) {
+      const img = document.createElement('img');
+      img.className = 'msg-thumb';
+      img.src = imageDataUrl;
+      img.addEventListener('click', () =>
+        showVisualPopCard({
+          kind: 'image',
+          title: source || 'Visual',
+          caption: text,
+          src: imageDataUrl,
+          durationSec: settings.mediaAutoCollapseSec,
+        })
+      );
+      el.appendChild(img);
+      addVisualToGallery({ kind: 'image', title: source || 'Visual', src: imageDataUrl, caption: text });
+    }
+
+    chatFeed.appendChild(el);
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+  }
+
+  btnPanelClear.addEventListener('click', async () => {
+    chatHistory.length = 0;
+    persistedLog.length = 0;
+    await aura.clearHistory();
+    chatFeed.innerHTML =
+      '<div class="empty-hint" id="chat-empty-hint">Chat history cleared. Ready at your service!</div>';
+    showStatus('History cleared', 2200);
+  });
+
+  // Restore saved local history on boot
+  if (settings.saveChatHistory) {
+    const saved = await aura.loadHistory();
+    if (Array.isArray(saved) && saved.length) {
+      for (const item of saved) {
+        persistedLog.push(item);
+        appendChat(item, { skipPersist: true });
+      }
+    }
+  }
+
+  function addVisualToGallery(item) {
+    if (!item.src && !item.html) return;
+    visualsHistory.unshift(item);
+    visualsCount.textContent = String(visualsHistory.length);
+
+    const empty = visualsGrid.querySelector('.empty-hint');
+    if (empty) empty.remove();
+
+    const tile = document.createElement('div');
+    tile.className = 'visual-tile';
+    if (item.kind === 'image' && item.src) {
+      const img = document.createElement('img');
+      img.src = item.src;
+      tile.appendChild(img);
+    } else {
+      const box = document.createElement('div');
+      box.style.padding = '26px 10px';
+      box.style.textAlign = 'center';
+      box.style.fontSize = '24px';
+      box.textContent = item.kind === 'video' ? '🎬' : '✨';
+      tile.appendChild(box);
+    }
+    const cap = document.createElement('div');
+    cap.className = 'visual-tile-cap';
+    cap.textContent = item.title || 'Visual';
+    tile.appendChild(cap);
+    tile.addEventListener('click', () => showVisualPopCard({ ...item, durationSec: settings.mediaAutoCollapseSec }));
+    visualsGrid.prepend(tile);
+  }
+
+  // ==================== AUTO-EXPAND VISUAL POP-CARD ====================
+  function stopMediaTimer() {
+    if (mediaTimer) {
+      clearInterval(mediaTimer);
+      mediaTimer = null;
+    }
+  }
+
+  function updateMediaPinButton() {
+    if (mediaPinned) {
+      btnMediaPin.classList.add('pinned');
+      btnMediaPin.textContent = '📌 Pinned';
+      btnMediaPin.title = 'Auto-close stopped — click to resume countdown';
+    } else {
+      btnMediaPin.classList.remove('pinned');
+      const secLeft = Math.max(1, Math.ceil(mediaRemainingMs / 1000));
+      btnMediaPin.textContent = mediaTotalMs > 0 ? `Keep Open (${secLeft}s)` : 'Keep Open';
+      btnMediaPin.title = 'Stop auto-close countdown and keep card open';
+    }
+  }
+
+  async function showVisualPopCard(payload) {
+    stopMediaTimer();
+    mediaPinned = false;
+    btnMediaCopy.textContent = '📋 Copy';
+
+    currentMediaFilePath = payload.filePath || '';
+    btnMediaFolder.classList.toggle('hidden', !currentMediaFilePath);
+
+    mediaTitle.textContent = payload.title || 'Visual';
+    mediaCaption.textContent = payload.caption || '';
+    mediaCaption.classList.toggle('hidden', !payload.caption);
+    mediaBody.innerHTML = '';
+    mediaBody.classList.toggle('is-rich-text', Boolean(payload.html));
+
+    if (payload.kind === 'image' && payload.src) {
+      const img = document.createElement('img');
+      img.src = payload.src;
+      mediaBody.appendChild(img);
+      addVisualToGallery(payload);
+    } else if (payload.kind === 'video' && payload.src) {
+      const vid = document.createElement('video');
+      vid.src = payload.src;
+      vid.controls = true;
+      vid.autoplay = true;
+      vid.playsInline = true;
+      mediaBody.appendChild(vid);
+      addVisualToGallery(payload);
+    } else if (payload.html) {
+      const wrap = document.createElement('div');
+      wrap.style.width = '100%';
+      wrap.style.textAlign = 'left';
+      wrap.innerHTML = payload.html;
+      mediaBody.appendChild(wrap);
+      addVisualToGallery(payload);
+    }
+
+    await setView('media');
+
+    const sec =
+      typeof payload.durationSec === 'number'
+        ? payload.durationSec
+        : Number(settings.mediaAutoCollapseSec ?? 8);
+
+    if (sec <= 0) {
+      mediaTotalMs = 0;
+      mediaRemainingMs = 0;
+      mediaPinned = true;
+      updateMediaPinButton();
+      mediaProgress.style.width = '100%';
+      return;
+    }
+
+    mediaTotalMs = Math.max(3, sec) * 1000;
+    mediaRemainingMs = mediaTotalMs;
+    mediaProgress.style.width = '100%';
+    updateMediaPinButton();
+
+    mediaTimer = setInterval(() => {
+      if (mediaPinned || mediaHovered) return;
+      mediaRemainingMs -= 100;
+      const pct = Math.max(0, (mediaRemainingMs / mediaTotalMs) * 100);
+      mediaProgress.style.width = `${pct}%`;
+      updateMediaPinButton();
+      if (mediaRemainingMs <= 0) {
+        stopMediaTimer();
+        if (currentView === 'media') void setView('orb');
+      }
+    }, 100);
+  }
+
+  mediaCard.addEventListener('mouseenter', () => (mediaHovered = true));
+  mediaCard.addEventListener('mouseleave', () => (mediaHovered = false));
+  btnMediaCopy.addEventListener('click', async () => {
+    const selected = window.getSelection?.()?.toString()?.trim();
+    const bodyText = (mediaBody.innerText || '').trim();
+    const capText = (mediaCaption.innerText || '').trim();
+    const toCopy = selected || [mediaTitle.textContent, bodyText, capText].filter(Boolean).join('\n\n');
+    if (!toCopy) return;
+    try {
+      await navigator.clipboard.writeText(toCopy);
+      btnMediaCopy.textContent = '✓ Copied!';
+      setTimeout(() => {
+        btnMediaCopy.textContent = '📋 Copy';
+      }, 1800);
+    } catch {
+      btnMediaCopy.textContent = 'Copy failed';
+      setTimeout(() => {
+        btnMediaCopy.textContent = '📋 Copy';
+      }, 1800);
+    }
+  });
+  btnMediaFolder.addEventListener('click', () => {
+    if (currentMediaFilePath) void aura.showInFolder(currentMediaFilePath);
+  });
+  btnMediaPin.addEventListener('click', () => {
+    mediaPinned = !mediaPinned;
+    if (!mediaPinned && mediaRemainingMs <= 0) {
+      const sec = Math.max(3, Number(settings.mediaAutoCollapseSec || 8));
+      mediaTotalMs = sec * 1000;
+      mediaRemainingMs = mediaTotalMs;
+      if (!mediaTimer) {
+        mediaTimer = setInterval(() => {
+          if (mediaPinned || mediaHovered) return;
+          mediaRemainingMs -= 100;
+          const pct = Math.max(0, (mediaRemainingMs / mediaTotalMs) * 100);
+          mediaProgress.style.width = `${pct}%`;
+          updateMediaPinButton();
+          if (mediaRemainingMs <= 0) {
+            stopMediaTimer();
+            if (currentView === 'media') void setView('orb');
+          }
+        }, 100);
+      }
+    }
+    updateMediaPinButton();
+  });
+  btnMediaExpand.addEventListener('click', () => {
+    stopMediaTimer();
+    void setView('panel');
+  });
+  btnMediaClose.addEventListener('click', () => {
+    stopMediaTimer();
+    void setView('orb');
+  });
+
+  // ==================== OFFLINE WAV-BUFFER STT HANDLER ====================
+  async function handleOfflineAudioCaptured(base64Pcm16k) {
+    if (!base64Pcm16k) {
+      orb.setState(offlineAutoActive ? 'listening' : 'offline');
+      showStatus('Too short — hold key while speaking', 2800);
+      return;
+    }
+
+    audio.setOfflinePaused(true);
+    orb.setState('thinking');
+    showStatus('Transcribing locally…', 0);
+
+    try {
+      const res = await aura.offlineTranscribePcm(base64Pcm16k);
+      if (!res.ok) {
+        showStatus(`Offline STT error: ${res.error || 'unknown'}`, 4500);
+        orb.setState(offlineAutoActive ? 'listening' : 'offline');
+        audio.setOfflinePaused(false);
+        return;
+      }
+      if (!res.text) {
+        showStatus('Didn’t catch words — try speaking closer to mic', 3500);
+        orb.setState(offlineAutoActive ? 'listening' : 'offline');
+        audio.setOfflinePaused(false);
+        return;
+      }
+      const heardClean = res.text.trim();
+      const heardSnippet = heardClean.length > 54 ? `…${heardClean.slice(-53)}` : heardClean;
+      showStatus(`Heard: "${heardSnippet}"`, 2500);
+      await handleUserPrompt(res.text, { forceLocal: true });
+    } finally {
+      audio.setOfflinePaused(false);
+      if (offlineAutoActive && settings.mode === 'offline-local') {
+        orb.setState('listening');
+        showStatus('● LOCAL AUTO LISTENING', 0, { listening: true });
+      }
+    }
+  }
+
+  // ==================== VOICE ENGINE: UNIFIED ONLINE + LOCAL PTT & AUTO ====================
+  async function ensureGeminiLiveConnected() {
+    if (liveConnected) return true;
+    if (connectingPromise) return connectingPromise;
+
+    if (!settings.hasGeminiApiKey) {
+      pttDesired = false;
+      pttRecording = false;
+      audio.setPttGate(false);
+      orb.setState('idle');
+      refreshModeBadges();
+      showStatus('No Gemini API key yet — click ⚙ or switch to Local', 5500);
+      return false;
+    }
+
+    connectingPromise = (async () => {
+      try {
+        if (!pttRecording) {
+          orb.setState('connecting');
+          showStatus('Connecting Mr. Handy…', 0);
+          audio.setOfflineMode(false);
+          audio.setPttMode(settings.voiceInputMode !== 'handsfree');
+        }
+        await aura.liveConnect();
+        await audio.startMic();
+        liveConnected = true;
+
+        const isPtt = settings.voiceInputMode !== 'handsfree';
+        if (pendingLiveActivityStart) {
+          pendingLiveActivityStart = false;
+          if (isPtt) aura.liveActivityStart();
+        }
+        if (pendingLiveChunks.length) {
+          const chunks = pendingLiveChunks;
+          pendingLiveChunks = [];
+          for (const c of chunks) aura.liveSendAudio(c);
+        }
+        if (pendingLiveSendEnd) {
+          pendingLiveSendEnd = false;
+          aura.liveSendAudio(TRAILING_SILENCE_B64);
+          if (isPtt) aura.liveActivityEnd();
+          else aura.liveSendAudioEnd();
+        }
+
+        refreshModeBadges();
+        return true;
+      } catch (err) {
+        liveConnected = false;
+        pendingLiveActivityStart = false;
+        pendingLiveChunks = [];
+        pendingLiveSendEnd = false;
+        audio.stopMic();
+        orb.setState('error');
+        const msg = String(err?.message || err);
+        showStatus(msg, 6000);
+        appendChat({ role: 'system', text: msg, source: 'Connection' });
+        return false;
+      } finally {
+        connectingPromise = null;
+      }
+    })();
+
+    return connectingPromise;
+  }
+
+  async function disconnectAllVoice() {
+    liveConnected = false;
+    offlineAutoActive = false;
+    pttDesired = false;
+    pttRecording = false;
+    pendingLiveActivityStart = false;
+    pendingLiveChunks = [];
+    pendingLiveSendEnd = false;
+    audio.setPttGate(false);
+    audio.stopMic();
+    audio.interrupt();
+    await aura.liveDisconnect();
+    stopContinuousEye();
+    orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+    refreshModeBadges();
+    showStatus('Mic off', 2200);
+  }
+
+  async function startPttHold() {
+    pttDesired = true;
+    audio.interrupt();
+    audio.setPttMode(true);
+
+    if (settings.mode === 'offline-local') {
+      audio.setOfflineMode(true);
+      audio.setOfflinePaused(false);
+      try {
+        await audio.startMic();
+      } catch (err) {
+        pttDesired = false;
+        showStatus(`Mic error: ${err?.message || err}`, 5000);
+        return;
+      }
+      if (!pttDesired) return;
+      pttRecording = true;
+      audio.playCue('start');
+      audio.setPttGate(true);
+      orb.setState('listening');
+      refreshModeBadges();
+      showStatus('● LISTENING LOCAL (release to send)', 0, { listening: true });
+      return;
+    }
+
+    // Online Gemini Live PTT: verify key exists before opening mic
+    if (!settings.hasGeminiApiKey) {
+      pttDesired = false;
+      pttRecording = false;
+      orb.setState('idle');
+      refreshModeBadges();
+      showStatus('No Gemini API key yet — click ⚙ or switch to Local', 5500);
+      return;
+    }
+
+    audio.setOfflineMode(false);
+    pendingLiveActivityStart = false;
+    pendingLiveChunks = [];
+    pendingLiveSendEnd = false;
+
+    try {
+      await audio.startMic();
+    } catch (err) {
+      pttDesired = false;
+      showStatus(`Mic error: ${err?.message || err}`, 5000);
+      return;
+    }
+    if (!pttDesired) return;
+
+    // Tell Gemini Live explicitly that the user started holding PTT (disables premature server cutoffs)
+    if (liveConnected) {
+      aura.liveActivityStart();
+    } else {
+      pendingLiveActivityStart = true;
+    }
+
+    pttRecording = true;
+    audio.playCue('start');
+    audio.setPttGate(true);
+    orb.setState('listening');
+    refreshModeBadges();
+    showStatus('● LISTENING (release to send)', 0, { listening: true });
+
+    if (!liveConnected) {
+      void ensureGeminiLiveConnected();
+    }
+  }
+
+  function stopPttHold() {
+    pttDesired = false;
+    if (!pttRecording) return;
+    pttRecording = false;
+    audio.playCue('stop');
+    audio.setPttGate(false);
+    orb.setState('thinking');
+    refreshModeBadges();
+    showStatus(settings.mode === 'offline-local' ? 'Transcribing…' : 'Sent • Thinking…', 4500);
+  }
+
+  async function toggleAutoHandsFree() {
+    if (settings.mode === 'offline-local') {
+      if (offlineAutoActive) {
+        audio.playCue('stop');
+        offlineAutoActive = false;
+        audio.stopMic();
+        orb.setState('offline');
+        refreshModeBadges();
+        showStatus('Local Auto OFF', 2500);
+      } else {
+        audio.setOfflineMode(true);
+        audio.setPttMode(false);
+        audio.setOfflinePaused(false);
+        await audio.startMic();
+        offlineAutoActive = true;
+        audio.playCue('start');
+        orb.setState('listening');
+        refreshModeBadges();
+        showStatus('● LOCAL AUTO LISTENING', 0, { listening: true });
+      }
+      return;
+    }
+
+    if (liveConnected) {
+      audio.playCue('stop');
+      await disconnectAllVoice();
+    } else {
+      audio.setOfflineMode(false);
+      audio.setPttMode(false);
+      const ok = await ensureGeminiLiveConnected();
+      if (ok) {
+        audio.playCue('start');
+        orb.setState('listening');
+        refreshModeBadges();
+        showStatus('● AUTO LISTENING', 0, { listening: true });
+      }
+    }
+  }
+
+  function wireMicButton(btn) {
+    let heldByMouse = false;
+
+    btn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (settings.voiceInputMode === 'ptt') {
+        heldByMouse = true;
+        void startPttHold();
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!heldByMouse) return;
+      heldByMouse = false;
+      if (settings.voiceInputMode === 'ptt') stopPttHold();
+    });
+
+    btn.addEventListener('click', () => {
+      if (settings.voiceInputMode === 'handsfree') void toggleAutoHandsFree();
+    });
+  }
+
+  wireMicButton(btnMic);
+  wireMicButton(btnPanelMic);
+
+  aura.onPttDown(() => {
+    if (recordingHotkey) return;
+    if (settings.voiceInputMode === 'ptt') void startPttHold();
+    else void toggleAutoHandsFree();
+  });
+
+  aura.onPttUp(() => {
+    if (recordingHotkey) return;
+    if (settings.voiceInputMode === 'ptt') stopPttHold();
+  });
+
+  function stopContinuousEye() {
+    continuousEye = false;
+    if (eyeTimer) {
+      clearInterval(eyeTimer);
+      eyeTimer = null;
+    }
+    btnEye.classList.remove('eye-on');
+    btnPanelEye.classList.remove('active');
+  }
+
+  async function toggleContinuousEye() {
+    if (continuousEye) {
+      stopContinuousEye();
+      showStatus('Live Eye OFF (auto-look still works)');
+      return;
+    }
+    continuousEye = true;
+    btnEye.classList.add('eye-on');
+    btnPanelEye.classList.add('active');
+    showStatus('Live Screen Vision ON');
+
+    if (liveConnected && settings.mode === 'gemini-live') {
+      await aura.liveSendScreenFrame();
+      eyeTimer = setInterval(() => {
+        if (liveConnected && continuousEye) void aura.liveSendScreenFrame();
+      }, 1500);
+    }
+  }
+
+  async function toggleMode() {
+    const next = settings.mode === 'gemini-live' ? 'offline-local' : 'gemini-live';
+    await disconnectAllVoice();
+    settings = await aura.updateSettings({ mode: next });
+    audio.setOfflineMode(next === 'offline-local');
+    refreshModeBadges();
+    showStatus(next === 'offline-local' ? 'Local Qwen4 ($0)' : 'Online Gemini Live');
+  }
+
+  async function toggleVoiceInputMode() {
+    const next = settings.voiceInputMode === 'handsfree' ? 'ptt' : 'handsfree';
+    // Disconnect active Live session so the next turn connects with matching manual-PTT vs AUTO VAD config
+    if (liveConnected) {
+      await disconnectAllVoice();
+    }
+    pttDesired = false;
+    pttRecording = false;
+    settings = await aura.updateSettings({ voiceInputMode: next });
+
+    const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
+    if (next === 'ptt') {
+      offlineAutoActive = false;
+      audio.setPttMode(true);
+      audio.setPttGate(false);
+      orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+      refreshModeBadges();
+      showStatus(`PTT Mode • Hold ${hk}`, 3500);
+    } else {
+      audio.setPttMode(false);
+      refreshModeBadges();
+      await toggleAutoHandsFree();
+    }
+  }
+
+  btnEye.addEventListener('click', () => void toggleContinuousEye());
+  btnPanelEye.addEventListener('click', () => void toggleContinuousEye());
+  btnMode.addEventListener('click', () => void toggleMode());
+  btnPanelMode.addEventListener('click', () => void toggleMode());
+  btnPttToggle.addEventListener('click', () => void toggleVoiceInputMode());
+  btnSettings.addEventListener('click', () => void openWizard('connections'));
+  btnPanelSettings.addEventListener('click', () => void openWizard('connections'));
+  btnPanelHelp.addEventListener('click', () => void openWizard('guide'));
+  btnPanelCollapse.addEventListener('click', () => void setView('orb'));
+
+  // ==================== SEND TEXT / DICTATED PROMPT ====================
+  async function handleUserPrompt(text, { forceLocal = false, includeScreen = false } = {}) {
+    const clean = text.trim();
+    if (!clean) return;
+
+    if (!forceLocal && settings.mode === 'gemini-live') {
+      const ok = await ensureGeminiLiveConnected();
+      if (!ok) return;
+      try {
+        if (includeScreen) {
+          const shot = await aura.captureScreenPreview();
+          appendChat({ role: 'system', text: `Shared ${shot.displayLabel}`, source: 'Screen Vision', imageDataUrl: shot.dataUrl });
+        }
+        await aura.liveSendText(clean);
+        if (includeScreen) await aura.liveSendScreenFrame();
+        return;
+      } catch (err) {
+        liveConnected = false;
+        refreshModeBadges();
+        const msg = String(err?.message || err);
+        appendChat({ role: 'system', text: `Gemini Live error: ${msg}.`, source: 'Gemini Live' });
+        showStatus('Gemini Live error — try again', 5000);
+        return;
+      }
+    }
+
+    appendChat({ role: 'user', text: clean, source: 'Local Voice / Text' });
+    orb.setState('thinking');
+    showStatus('Local Qwen4 thinking ($0)…', 0);
+
+    try {
+      const res = await aura.askOfflineLocal({
+        prompt: clean,
+        includeScreen: includeScreen || continuousEye,
+        history: chatHistory.slice(-6),
+      });
+      appendChat({
+        role: 'assistant',
+        text: res.text,
+        source: res.source,
+        imageDataUrl: res.imageDataUrl,
+      });
+      orb.setState('speaking');
+      showStatus('Speaking (Local Qwen4)', 0);
+      await new Promise((resolve) => {
+        audio.speakOffline(res.text, settings.offlineVoiceName, () => {
+          orb.setState(offlineAutoActive ? 'listening' : 'offline');
+          if (!offlineAutoActive) orbStatusPill.classList.add('hidden');
+          resolve();
+        });
+      });
+    } catch (err) {
+      orb.setState('error');
+      const msg = String(err?.message || err);
+      appendChat({ role: 'system', text: `Local LM Studio error: ${msg}`, source: 'LM Studio' });
+      showStatus('LM Studio server offline', 6000);
+    }
+  }
+
+  chatForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = chatInput.value;
+    chatInput.value = '';
+    void handleUserPrompt(val);
+  });
+
+  // Quick chips
+  document.getElementById('chip-look').addEventListener('click', async () => {
+    orb.setState('looking');
+    const shot = await aura.captureScreenPreview();
+    await showVisualPopCard({
+      kind: 'image',
+      title: `${shot.displayLabel} Captured`,
+      caption: 'Captured for Mr. Handy vision analysis',
+      src: shot.dataUrl,
+      durationSec: settings.mediaAutoCollapseSec,
+    });
+    if (liveConnected) {
+      await aura.liveSendScreenFrame();
+      await aura.liveSendText('Look at the screenshot I just shared and tell me what stands out.');
+    }
+  });
+
+  document.getElementById('chip-clip').addEventListener('click', async () => {
+    const clip = await aura.readClipboard();
+    if (!clip.text) {
+      showStatus('Clipboard is empty', 3000);
+      return;
+    }
+    const extra = chatInput.value.trim() || 'Briefly explain or help with what I just copied:';
+    chatInput.value = '';
+    void handleUserPrompt(`${extra}\n\n${clip.text}`);
+  });
+
+  document.getElementById('chip-deep').addEventListener('click', async () => {
+    const question = chatInput.value.trim();
+    if (!question) {
+      chatInput.placeholder = 'Ask a tough question for Deep Thinker (Carbon / Neon), then click Think deeper…';
+      chatInput.focus();
+      return;
+    }
+    chatInput.value = '';
+    orb.setState('thinking');
+    showStatus('Deep Thinking (higher model)…', 0);
+    appendChat({ role: 'user', text: question, source: 'Deep Thinker Request' });
+    try {
+      const res = await aura.askDeepThinkerDirect(question);
+      appendChat({
+        role: 'assistant',
+        text: res.answer,
+        source: `Deep Thinker • ${res.modelUsed}`,
+      });
+      orb.setState('idle');
+      showStatus(`Deep analysis complete (${res.modelUsed})`, 4000);
+    } catch (err) {
+      orb.setState('error');
+      appendChat({ role: 'system', text: String(err?.message || err), source: 'Deep Thinker Error' });
+    }
+  });
+
+  document.getElementById('chip-img').addEventListener('click', async () => {
+    const prompt = chatInput.value.trim();
+    if (!prompt) {
+      chatInput.placeholder = 'Describe the custom image to generate, then click Generate image…';
+      chatInput.focus();
+      return;
+    }
+    chatInput.value = '';
+    orb.setState('painting');
+    showStatus('Painting custom image…', 0);
+    appendChat({ role: 'user', text: `Generate image: ${prompt}`, source: 'Nano Banana' });
+    try {
+      const img = await aura.generateImageDirect({ prompt, aspectRatio: '1:1' });
+      appendChat({
+        role: 'assistant',
+        text: `Generated via ${img.modelUsed} — saved to ${img.filePath}`,
+        source: img.modelUsed,
+        imageDataUrl: img.dataUrl,
+      });
+      orb.setState('idle');
+      await showVisualPopCard({
+        kind: 'image',
+        title: 'Generated Image',
+        caption: `${prompt} — saved to ${img.filePath}`,
+        src: img.dataUrl,
+        filePath: img.filePath,
+        durationSec: settings.mediaAutoCollapseSec,
+      });
+    } catch (err) {
+      orb.setState('error');
+      appendChat({ role: 'system', text: String(err?.message || err), source: 'Image Gen Error' });
+    }
+  });
+
+  document.getElementById('chip-web').addEventListener('click', async () => {
+    const query = chatInput.value.trim();
+    if (!query) {
+      chatInput.placeholder = 'Type what to search live online, then click Live web search…';
+      chatInput.focus();
+      return;
+    }
+    chatInput.value = '';
+    orb.setState('searching');
+    showStatus('Searching live web…', 0);
+    appendChat({ role: 'user', text: query, source: 'Live Web Search' });
+    try {
+      const res = await aura.searchWebDirect(query);
+      appendChat({
+        role: 'assistant',
+        text: res.answer,
+        source: `Live Web Search (${res.modelUsed})`,
+        links: res.sources,
+      });
+      orb.setState('idle');
+      showStatus('Web search complete');
+    } catch (err) {
+      orb.setState('error');
+      appendChat({ role: 'system', text: String(err?.message || err), source: 'Web Search Error' });
+    }
+  });
+
+  document.getElementById('chip-qwen').addEventListener('click', () => {
+    const prompt = chatInput.value.trim() || 'Give me a polite 1-sentence butler status check.';
+    chatInput.value = '';
+    void handleUserPrompt(prompt, { forceLocal: true });
+  });
+
+  document.getElementById('chip-ag').addEventListener('click', async () => {
+    const task = chatInput.value.trim();
+    if (!task) {
+      chatInput.placeholder = 'Describe the Windows PC action to execute, then click Control PC…';
+      chatInput.focus();
+      return;
+    }
+    chatInput.value = '';
+    orb.setState('acting');
+    showStatus('Operating Windows PC…', 0);
+    appendChat({ role: 'user', text: task, source: 'Direct PC Control' });
+    const res = await aura.triggerAntigravity({ task, complexity: 'advanced' });
+    appendChat({
+      role: 'assistant',
+      text: res.summary,
+      source: res.tierUsed,
+      imageDataUrl: res.lastScreenshotDataUrl,
+    });
+    orb.setState('idle');
+    showStatus('Desktop action finished');
+  });
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+    });
+  });
+
+  document.querySelectorAll('.wtab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.wtab-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.wtab-pane').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById(`wtab-${btn.dataset.wtab}`).classList.add('active');
+    });
+  });
+
+  // Safety Approval Banner
+  btnApproveYes.addEventListener('click', () => {
+    if (!currentApprovalId) return;
+    void aura.resolveApproval(currentApprovalId, 'approve');
+    currentApprovalId = null;
+    approvalBanner.classList.add('hidden');
+  });
+  btnApproveAuto.addEventListener('click', () => {
+    if (!currentApprovalId) return;
+    void aura.resolveApproval(currentApprovalId, 'auto');
+    currentApprovalId = null;
+    approvalBanner.classList.add('hidden');
+    showStatus('Auto-authorize enabled');
+  });
+  btnApproveNo.addEventListener('click', () => {
+    if (!currentApprovalId) return;
+    void aura.resolveApproval(currentApprovalId, 'cancel');
+    currentApprovalId = null;
+    approvalBanner.classList.add('hidden');
+  });
+
+  // ==================== MIC PICKER & LIVE TEST METER ====================
+  async function populateMicDevices() {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter((d) => d.kind === 'audioinput');
+      selectMicDevice.innerHTML = '<option value="">System Default Microphone</option>';
+      for (const m of mics) {
+        const opt = document.createElement('option');
+        opt.value = m.deviceId;
+        opt.textContent = m.label || `Microphone (${m.deviceId.slice(0, 8)})`;
+        if (m.deviceId === settings.micDeviceId) opt.selected = true;
+        selectMicDevice.appendChild(opt);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function stopMicTest() {
+    testingMic = false;
+    btnTestMic.textContent = 'Test Mic';
+    audio.setMeterCallback(null);
+    micMeterFill.style.width = '0%';
+    if (!liveConnected && !offlineAutoActive && !pttRecording) {
+      audio.stopMic();
+    }
+  }
+
+  btnTestMic.addEventListener('click', async () => {
+    if (testingMic) {
+      stopMicTest();
+      return;
+    }
+    testingMic = true;
+    btnTestMic.textContent = 'Stop Test';
+    audio.setDeviceId(selectMicDevice.value);
+    audio.setMeterCallback((lvl) => {
+      micMeterFill.style.width = `${Math.round(lvl * 100)}%`;
+    });
+    try {
+      await audio.startMic();
+      await populateMicDevices(); // refresh labels now that mic permission is active
+    } catch {
+      stopMicTest();
+    }
+  });
+
+  selectMicDevice.addEventListener('change', () => {
+    audio.setDeviceId(selectMicDevice.value);
+  });
+  btnRefreshMics.addEventListener('click', () => void populateMicDevices());
+
+  // ==================== INTERACTIVE GLOBAL HOTKEY RECORDER ====================
+  function keyEventToElectronAccelerator(e) {
+    const mods = [];
+    if (e.ctrlKey) mods.push('CommandOrControl');
+    if (e.altKey) mods.push('Alt');
+    if (e.shiftKey) mods.push('Shift');
+
+    const ignoreKeys = new Set(['Control', 'Shift', 'Alt', 'Meta']);
+    if (ignoreKeys.has(e.key)) return null;
+
+    let keyName = e.key;
+    if (e.code === 'Space') keyName = 'Space';
+    else if (e.code === 'CapsLock') keyName = 'CapsLock';
+    else if (/^F\d{1,2}$/.test(e.key)) keyName = e.key;
+    else if (keyName.length === 1) keyName = keyName.toUpperCase();
+    else if (keyName === 'Escape') return 'CANCEL';
+
+    if (!mods.length && !/^F\d{1,2}$/.test(keyName) && keyName !== 'CapsLock') return null;
+    return [...mods, keyName].join('+');
+  }
+
+  async function refreshHotkeyBadge() {
+    hotkeyInfo = await aura.getHotkeyStatus();
+    pendingHotkey = hotkeyInfo.shortcut || settings.pttHotkey || 'CommandOrControl+Space';
+    hotkeyDisplay.textContent = formatHotkeyLabel(pendingHotkey);
+    hotkeyStatusBadge.className = hotkeyInfo.ok ? 'badge ok' : 'badge warn';
+    hotkeyStatusBadge.textContent = hotkeyInfo.ok ? 'Active Globally ✓' : 'Not Active';
+  }
+
+  btnRecordHotkey.addEventListener('click', () => {
+    recordingHotkey = true;
+    hotkeyDisplay.classList.add('recording');
+    hotkeyDisplay.textContent = 'Press key combo…';
+    hotkeyFeedback.className = 'feedback-line';
+    hotkeyFeedback.textContent = 'Press e.g. Ctrl+Space, Alt+A, F8, or CapsLock (Esc to cancel)';
+  });
+
+  window.addEventListener('keydown', async (e) => {
+    if (!recordingHotkey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const acc = keyEventToElectronAccelerator(e);
+    if (!acc) return;
+
+    recordingHotkey = false;
+    hotkeyDisplay.classList.remove('recording');
+    if (acc === 'CANCEL') {
+      hotkeyDisplay.textContent = formatHotkeyLabel(pendingHotkey);
+      hotkeyFeedback.textContent = 'Cancelled.';
+      return;
+    }
+
+    settings = await aura.updateSettings({ pttHotkey: acc });
+    await refreshHotkeyBadge();
+    refreshModeBadges();
+    hotkeyFeedback.className = hotkeyInfo.ok ? 'feedback-line ok' : 'feedback-line err';
+    hotkeyFeedback.textContent = hotkeyInfo.ok
+      ? `Saved! Hold ${formatHotkeyLabel(acc)} from any Windows app to talk.`
+      : `Could not map ${formatHotkeyLabel(acc)} — try Ctrl+Space, Alt+A, or F8.`;
+  });
+
+  btnResetHotkey.addEventListener('click', async () => {
+    recordingHotkey = false;
+    hotkeyDisplay.classList.remove('recording');
+    settings = await aura.updateSettings({ pttHotkey: 'CommandOrControl+Space' });
+    await refreshHotkeyBadge();
+    refreshModeBadges();
+    hotkeyFeedback.className = 'feedback-line ok';
+    hotkeyFeedback.textContent = 'Reset global Hold-to-Talk hotkey to Ctrl+Space.';
+  });
+
+  // ==================== SETTINGS / SETUP WIZARD ====================
+  function populateOfflineVoices() {
+    if (!('speechSynthesis' in window)) return;
+    const voices = window.speechSynthesis.getVoices();
+    selectOfflineVoice.innerHTML = '<option value="">Windows Auto Natural Voice</option>';
+    for (const v of voices) {
+      const opt = document.createElement('option');
+      opt.value = v.name;
+      opt.textContent = `${v.name} (${v.lang})`;
+      if (v.name === settings.offlineVoiceName) opt.selected = true;
+      selectOfflineVoice.appendChild(opt);
+    }
+  }
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.onvoiceschanged = populateOfflineVoices;
+    populateOfflineVoices();
+  }
+
+  async function populateDisplays() {
+    const displays = await aura.listDisplays();
+    selectMonitorMode.innerHTML =
+      '<option value="cursor">Auto (Monitor where mouse cursor is)</option><option value="primary">Primary Monitor Only</option>';
+    for (const d of displays) {
+      const opt = document.createElement('option');
+      opt.value = d.id;
+      opt.textContent = d.label;
+      selectMonitorMode.appendChild(opt);
+    }
+    selectMonitorMode.value = settings.monitorMode || 'cursor';
+  }
+
+  document.querySelectorAll('#theme-swatches .swatch').forEach((btn) => {
+    btn.addEventListener('click', () => applyTheme(btn.dataset.theme));
+  });
+  selectAvatarStyle.addEventListener('change', () =>
+    applyAvatarAppearance(selectAvatarStyle.value, selectAvatarSize.value)
+  );
+  selectAvatarSize.addEventListener('change', () =>
+    applyAvatarAppearance(selectAvatarStyle.value, selectAvatarSize.value)
+  );
+  rangeOpacity.addEventListener('input', () => applyPanelOpacity(rangeOpacity.value));
+  rangeCollapse.addEventListener('input', () => applyCollapseLabel(rangeCollapse.value));
+  btnBrowseFolder.addEventListener('click', async () => {
+    const picked = await aura.pickFolder(inputSaveDir.value);
+    if (picked) inputSaveDir.value = picked;
+  });
+
+  btnCopyDebug.addEventListener('click', async () => {
+    await aura.copyDebugReport({
+      liveConnected,
+      offlineAutoActive,
+      metrics,
+    });
+    debugFeedback.className = 'feedback-line ok';
+    debugFeedback.textContent = 'Copied redacted debug report to clipboard!';
+  });
+
+  async function runSystemScan() {
+    const lmStatus = document.getElementById('status-lmstudio');
+    const lmDetail = document.getElementById('detail-lmstudio');
+    const handyStatus = document.getElementById('status-handy');
+    const handyDetail = document.getElementById('detail-handy');
+    const agStatus = document.getElementById('status-antigravity');
+    const agDetail = document.getElementById('detail-antigravity');
+
+    lmStatus.textContent = 'Scanning…';
+    handyStatus.textContent = 'Scanning…';
+    agStatus.textContent = 'Scanning…';
+
+    lastScan = await aura.scanSystem();
+
+    if (lastScan.lmStudio.serverRunning) {
+      lmStatus.className = 'badge ok';
+      lmStatus.textContent = lastScan.lmStudio.hasQwen4 ? 'Qwen4 Ready ✓' : 'Server Running ✓';
+      lmDetail.textContent =
+        lastScan.lmStudio.models.length > 0
+          ? `Detected models: ${lastScan.lmStudio.models.join(', ')}`
+          : 'LM Studio server is up, but no model is loaded yet.';
+      if (lastScan.lmStudio.hasQwen4) {
+        const qwenModel = lastScan.lmStudio.models.find((m) => m.toLowerCase().includes('qwen4'));
+        if (qwenModel) inputLmModel.value = qwenModel;
+      }
+    } else if (lastScan.lmStudio.installed) {
+      lmStatus.className = 'badge warn';
+      lmStatus.textContent = 'Installed (Server Off)';
+      lmDetail.textContent = 'Click "Start Local Server" below to wake LM Studio on port 1234.';
+    } else {
+      lmStatus.className = 'badge warn';
+      lmStatus.textContent = 'Not Found';
+      lmDetail.textContent = 'Install LM Studio and download qwen/qwen4-35b-a3b for $0 local AI.';
+    }
+
+    if (lastScan.handy.installed) {
+      handyStatus.className = 'badge ok';
+      handyStatus.textContent = 'Handy + Win Mic ✓';
+      handyDetail.textContent = `Pre-warmed Windows Offline Mic ready + Handy at ${lastScan.handy.installPath}`;
+    } else {
+      handyStatus.className = 'badge ok';
+      handyStatus.textContent = 'Win Offline Mic ✓';
+      handyDetail.textContent = 'Pre-warmed Windows offline mic works now (both PTT & AUTO).';
+    }
+
+    const agParts = [];
+    if (lastScan.antigravity.hasWindowsDesktopMcp) agParts.push('Direct Windows-MCP ✓');
+    else agParts.push('Windows-MCP not installed yet — click Install Windows-MCP');
+    if (lastScan.antigravity.hasLmStudioMcp) agParts.push('lmstudio-qwen MCP ✓');
+    if (lastScan.antigravity.cliInstalled) agParts.push('agy CLI ✓');
+
+    agStatus.className = lastScan.antigravity.hasWindowsDesktopMcp ? 'badge ok' : 'badge warn';
+    agStatus.textContent = lastScan.antigravity.hasWindowsDesktopMcp ? 'Direct Control ✓' : 'Install Ready';
+    agDetail.textContent = agParts.join(' • ');
+  }
+
+  function selectWizardTab(tabName) {
+    const target = tabName || 'connections';
+    document.querySelectorAll('.wtab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.wtab === target);
+    });
+    document.querySelectorAll('.wtab-pane').forEach((p) => {
+      p.classList.toggle('active', p.id === `wtab-${target}`);
+    });
+  }
+
+  async function openWizard(initialTab = 'connections') {
+    settings = await aura.getSettings();
+    selectMode.value = settings.mode;
+    selectVoiceMode.value = settings.voiceInputMode || 'ptt';
+    selectPauseTolerance.value = settings.pauseTolerance || 'normal';
+    selectGeminiVoice.value = settings.geminiVoice || 'Charon';
+    selectGeminiAccent.value = settings.geminiAccent || 'en-GB';
+    inputPersona.value = settings.customPersona || '';
+    selectAvatarStyle.value = settings.avatarStyle || 'mr-handy';
+    selectAvatarSize.value = settings.avatarSize || 'medium';
+    applyTheme(settings.theme || 'emerald');
+    applyAvatarAppearance(settings.avatarStyle, settings.avatarSize);
+    rangeOpacity.value = String(settings.panelOpacity ?? 96);
+    applyPanelOpacity(settings.panelOpacity ?? 96);
+    rangeCollapse.value = String(settings.mediaAutoCollapseSec ?? 8);
+    applyCollapseLabel(settings.mediaAutoCollapseSec ?? 8);
+    checkStartup.checked = Boolean(settings.launchAtStartup);
+    checkSaveHistory.checked = settings.saveChatHistory !== false;
+    inputSaveDir.value = settings.imageSaveDir || '';
+    selectDeepModel.value = settings.deepThinkerModel || 'gemini-4-carbon';
+    selectDesktopModel.value = settings.desktopAgentModel || 'gemini-4-neon';
+    selectImgTier.value = settings.preferHighPrecisionImage ? 'pro' : 'fast';
+    inputLmUrl.value = settings.lmStudioBaseUrl;
+    inputLmModel.value = settings.lmStudioModel;
+    selectAgApproval.value = settings.antigravityApproval;
+    inputGeminiKey.value = '';
+    inputGeminiKey.placeholder = settings.hasGeminiApiKey
+      ? `Saved (${settings.geminiApiKeyMasked}) — paste new key to replace`
+      : 'Paste Gemini Studio API key (AIza...)';
+    keyFeedback.textContent = '';
+    hotkeyFeedback.textContent = '';
+    debugFeedback.textContent = '';
+    selectWizardTab(initialTab);
+    populateOfflineVoices();
+    await populateMicDevices();
+    await populateDisplays();
+    await refreshHotkeyBadge();
+    await setView('wizard');
+    void runSystemScan();
+  }
+
+  btnRescan.addEventListener('click', () => void runSystemScan());
+  btnOpenAiStudio.addEventListener('click', () =>
+    void aura.openExternal('https://aistudio.google.com/app/api-keys')
+  );
+  document.getElementById('btn-start-lmserver').addEventListener('click', async () => {
+    const detail = document.getElementById('detail-lmstudio');
+    detail.textContent = 'Starting LM Studio local server…';
+    const res = await aura.startLmStudioServer();
+    detail.textContent = res.output;
+    if (res.ok) void runSystemScan();
+  });
+  document.getElementById('btn-dl-lmstudio').addEventListener('click', () =>
+    void aura.openExternal('https://lmstudio.ai/download')
+  );
+  document.getElementById('btn-open-lmstudio').addEventListener('click', async () => {
+    if (lastScan?.lmStudio?.installPath) await aura.launchExe(lastScan.lmStudio.installPath);
+    else await aura.openExternal('https://lmstudio.ai/download');
+  });
+  document.getElementById('btn-copy-qwen').addEventListener('click', async () => {
+    await navigator.clipboard.writeText('qwen/qwen4-35b-a3b');
+    document.getElementById('detail-lmstudio').textContent = 'Copied "qwen/qwen4-35b-a3b" — paste in LM Studio Discover!';
+  });
+  document.getElementById('btn-dl-handy').addEventListener('click', () =>
+    void aura.openExternal('https://handy.computer/')
+  );
+  document.getElementById('btn-install-handy').addEventListener('click', async () => {
+    const detail = document.getElementById('detail-handy');
+    detail.textContent = 'Running winget install cjpais.Handy…';
+    const res = await aura.installHandy();
+    detail.textContent = res.ok ? 'Handy installed! Click Rescan PC.' : `Install note: ${res.output.slice(0, 120)}`;
+    if (res.ok) void runSystemScan();
+  });
+  document.getElementById('btn-install-wmcp').addEventListener('click', async () => {
+    const detail = document.getElementById('detail-antigravity');
+    detail.textContent = 'Installing windows-mcp…';
+    const res = await aura.installWindowsMcp();
+    detail.textContent = res.output;
+    if (res.ok) void runSystemScan();
+  });
+  document.getElementById('btn-dl-wmcp').addEventListener('click', () =>
+    void aura.openExternal('https://github.com/CursorTouch/Windows-MCP')
+  );
+
+  btnTestKey.addEventListener('click', async () => {
+    keyFeedback.className = 'feedback-line';
+    keyFeedback.textContent = 'Testing key against Gemini v1beta API…';
+    const res = await aura.testGeminiKey(inputGeminiKey.value);
+    keyFeedback.className = `feedback-line ${res.ok ? 'ok' : 'err'}`;
+    keyFeedback.textContent = res.message;
+  });
+
+  btnSaveLaunch.addEventListener('click', async () => {
+    if (testingMic) stopMicTest();
+    const liveConfigChanged =
+      selectVoiceMode.value !== settings.voiceInputMode ||
+      selectPauseTolerance.value !== (settings.pauseTolerance || 'normal') ||
+      selectGeminiVoice.value !== settings.geminiVoice ||
+      selectGeminiAccent.value !== settings.geminiAccent ||
+      inputPersona.value.trim() !== (settings.customPersona || '').trim();
+
+    const patch = {
+      setupCompleted: true,
+      mode: selectMode.value,
+      voiceInputMode: selectVoiceMode.value,
+      pauseTolerance: selectPauseTolerance.value,
+      micDeviceId: selectMicDevice.value,
+      geminiVoice: selectGeminiVoice.value,
+      geminiAccent: selectGeminiAccent.value,
+      customPersona: inputPersona.value.trim(),
+      avatarStyle: selectAvatarStyle.value,
+      avatarSize: selectAvatarSize.value,
+      theme: selectedTheme,
+      panelOpacity: Number(rangeOpacity.value) || 96,
+      mediaAutoCollapseSec: Number(rangeCollapse.value),
+      launchAtStartup: checkStartup.checked,
+      saveChatHistory: checkSaveHistory.checked,
+      imageSaveDir: inputSaveDir.value.trim(),
+      monitorMode: selectMonitorMode.value,
+      deepThinkerModel: selectDeepModel.value,
+      desktopAgentModel: selectDesktopModel.value,
+      preferHighPrecisionImage: selectImgTier.value === 'pro',
+      lmStudioBaseUrl: inputLmUrl.value.trim() || 'http://127.0.0.1:1234/v1',
+      lmStudioModel: inputLmModel.value.trim() || 'qwen/qwen4-35b-a3b',
+      offlineVoiceName: selectOfflineVoice.value,
+      antigravityApproval: selectAgApproval.value,
+    };
+    if (inputGeminiKey.value.trim()) {
+      patch.geminiApiKey = inputGeminiKey.value.trim();
+    }
+
+    settings = await aura.updateSettings(patch);
+    // Reconnect Live on next talk so new VAD / pause tolerance / voice / persona takes effect immediately
+    if (liveConfigChanged && liveConnected) {
+      await disconnectAllVoice();
+    }
+
+    audio.setDeviceId(settings.micDeviceId || '');
+    audio.setHangoverMs(pauseToleranceToMs(settings.pauseTolerance));
+    audio.setOfflineMode(settings.mode === 'offline-local');
+    audio.setPttMode(settings.voiceInputMode !== 'handsfree');
+    if (settings.voiceInputMode === 'ptt') audio.setPttGate(false);
+    applyTheme(settings.theme);
+    applyAvatarAppearance(settings.avatarStyle, settings.avatarSize);
+    applyPanelOpacity(settings.panelOpacity);
+    await refreshHotkeyBadge();
+    refreshModeBadges();
+    await setView('orb');
+    const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
+    showStatus(settings.voiceInputMode === 'ptt' ? `At your service • Hold ${hk}` : 'AUTO • Click Mic');
+  });
+
+  btnWizardClose.addEventListener('click', () => {
+    if (testingMic) stopMicTest();
+    void setView('orb');
+  });
+  btnQuit.addEventListener('click', () => void aura.quitApp());
+
+  // ==================== MAIN PROCESS EVENT LISTENERS ====================
+  aura.onMetric((m) => {
+    if (m.type === 'audio-in-sec') metrics.audioInSec += m.amount;
+    else if (m.type === 'audio-out-sec') metrics.audioOutSec += m.amount;
+    else if (m.type === 'image') metrics.images += m.amount;
+    else if (m.type === 'search') metrics.searches += m.amount;
+    else if (m.type === 'deep-think') metrics.deepThinks += m.amount;
+    else if (m.type === 'qwen') metrics.localQwenCalls += m.amount;
+    else if (m.type === 'pc-task') metrics.pcTasks += m.amount;
+    renderMetrics();
+  });
+
+  aura.onState((state) => {
+    if (state === 'listening' && settings.voiceInputMode === 'ptt' && !pttRecording) {
+      orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+      return;
+    }
+    orb.setState(state);
+    if (state === 'speaking') {
+      showStatus('Speaking… (tap robot to hush)', 0);
+    } else if (state === 'idle' && !pttRecording && !offlineAutoActive) {
+      orbStatusPill.classList.remove('listening-live');
+      clearTimeout(statusClearTimer);
+      statusClearTimer = setTimeout(() => {
+        const autoOn =
+          (settings.mode === 'gemini-live' && liveConnected && settings.voiceInputMode === 'handsfree') ||
+          (settings.mode === 'offline-local' && offlineAutoActive);
+        if (!pttRecording && !autoOn && (orb.state === 'idle' || orb.state === 'offline')) {
+          orbStatusPill.classList.add('hidden');
+        }
+      }, 2400);
+    }
+  });
+
+  aura.onStatus((msg) => showStatus(msg));
+  aura.onError((msg) => {
+    showStatus(msg, 6000);
+    appendChat({ role: 'system', text: msg, source: 'Error' });
+  });
+
+  aura.onDisconnected((info) => {
+    liveConnected = false;
+    pttDesired = false;
+    pttRecording = false;
+    audio.setPttGate(false);
+    audio.stopMic();
+    stopContinuousEye();
+    orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+    refreshModeBadges();
+    if (info?.isIdleTimeout) {
+      const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
+      showStatus(`Standing by • Hold ${hk} to talk`, 4000);
+    }
+  });
+
+  aura.onSettingsUpdated((updated) => {
+    settings = updated;
+    refreshModeBadges();
+  });
+
+  aura.onTaskCompletedOffline(async ({ summary }) => {
+    showStatus('PC Task Completed!', 6000);
+    if (settings.mode === 'gemini-live' && settings.hasGeminiApiKey) {
+      try {
+        const ok = await ensureGeminiLiveConnected();
+        if (ok) {
+          await aura.liveSendText(
+            `Briefly tell the user out loud in your British butler voice that their background PC task just finished: ${summary}`
+          );
+          return;
+        }
+      } catch {
+        // fallback
+      }
+    }
+    audio.speakOffline(`Task finished. ${summary}`, settings.offlineVoiceName);
+  });
+
+  aura.onAudioOut((pcm24k) => audio.playPcm24k(pcm24k));
+  aura.onInterrupted(() => audio.interrupt());
+  aura.onChat((entry) => {
+    interimBar.classList.add('hidden');
+    appendChat(entry);
+  });
+  aura.onInterimTranscript((entry) => {
+    interimBar.textContent = `${entry.role === 'user' ? 'You' : 'Mr. Handy'}: ${entry.text}`;
+    interimBar.classList.remove('hidden');
+    if (entry.role === 'user' && entry.text && entry.text.trim()) {
+      const clean = entry.text.trim();
+      const snippet = clean.length > 54 ? `…${clean.slice(-53)}` : clean;
+      showStatus(`Heard: "${snippet}"`, 3200, { listening: pttRecording });
+    }
+  });
+  aura.onVisual((payload) => void showVisualPopCard(payload));
+  aura.onApprovalRequest(async (req) => {
+    currentApprovalId = req.id;
+    approvalTask.textContent = `[${req.complexity.toUpperCase()}] ${req.task}`;
+    approvalBanner.classList.remove('hidden');
+    await setView('panel');
+  });
+  aura.onOpenView((mode) => {
+    if (mode === 'wizard') void openWizard();
+    else void setView(mode);
+  });
+
+  // Boot into initial view
+  refreshModeBadges();
+  if (!settings.setupCompleted) {
+    await openWizard();
+  } else {
+    await setView('orb');
+    const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
+    showStatus(settings.voiceInputMode === 'ptt' ? `At your service • Hold ${hk}` : 'AUTO • Click Mic');
+  }
+})();

@@ -1,0 +1,154 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+export type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
+export type ApprovalDecision = 'approve' | 'auto' | 'cancel';
+
+const api = {
+  // Window layout, dragging & frameless custom resize
+  setViewMode: (mode: WindowViewMode) => ipcRenderer.invoke('window:set-view-mode', mode),
+  moveWindowBy: (dx: number, dy: number) => ipcRenderer.send('window:move-by', { dx, dy }),
+  resizeWindowBy: (dw: number, dh: number) => ipcRenderer.send('window:resize-by', { dw, dh }),
+  commitWindowSize: () => ipcRenderer.send('window:commit-size'),
+  minimizeToTray: () => ipcRenderer.invoke('window:hide'),
+  quitApp: () => ipcRenderer.invoke('app:quit'),
+
+  // Settings, Hotkeys, Displays, History, Diagnostics & Setup Wizard
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  updateSettings: (patch: Record<string, unknown>) => ipcRenderer.invoke('settings:update', patch),
+  getHotkeyStatus: () => ipcRenderer.invoke('system:get-hotkey-status'),
+  listDisplays: () => ipcRenderer.invoke('system:list-displays'),
+  pickFolder: (defaultPath?: string) => ipcRenderer.invoke('system:pick-folder', defaultPath),
+  scanSystem: () => ipcRenderer.invoke('system:scan'),
+  testGeminiKey: (apiKey?: string) => ipcRenderer.invoke('system:test-gemini-key', apiKey),
+  openExternal: (url: string) => ipcRenderer.invoke('system:open-external', url),
+  showInFolder: (filePath: string) => ipcRenderer.invoke('system:show-in-folder', filePath),
+  launchExe: (exePath: string) => ipcRenderer.invoke('system:launch-exe', exePath),
+  startLmStudioServer: () => ipcRenderer.invoke('system:start-lmstudio-server'),
+  installHandy: () => ipcRenderer.invoke('system:install-handy'),
+  installWindowsMcp: () => ipcRenderer.invoke('system:install-windows-mcp'),
+  copyDebugReport: (extra: Record<string, unknown>) =>
+    ipcRenderer.invoke('system:copy-debug-report', extra),
+  loadHistory: () => ipcRenderer.invoke('history:load'),
+  saveHistory: (entries: Array<Record<string, unknown>>) =>
+    ipcRenderer.invoke('history:save', entries),
+  clearHistory: () => ipcRenderer.invoke('history:clear'),
+  readClipboard: () => ipcRenderer.invoke('clipboard:read'),
+
+  // Gemini 4 Live session
+  liveConnect: () => ipcRenderer.invoke('live:connect'),
+  liveDisconnect: () => ipcRenderer.invoke('live:disconnect'),
+  liveActivityStart: () => ipcRenderer.send('live:activity-start'),
+  liveActivityEnd: () => ipcRenderer.send('live:activity-end'),
+  liveSendAudio: (base64Pcm16k: string) => ipcRenderer.send('live:audio-in', base64Pcm16k),
+  liveSendAudioEnd: () => ipcRenderer.send('live:audio-end'),
+  liveSendText: (text: string) => ipcRenderer.invoke('live:text', text),
+  liveSendScreenFrame: () => ipcRenderer.invoke('live:send-screen-frame'),
+  resolveApproval: (id: string, decision: ApprovalDecision) =>
+    ipcRenderer.invoke('live:resolve-approval', { id, decision }),
+  askDeepThinkerDirect: (question: string) => ipcRenderer.invoke('ai:deep-think', question),
+
+  // Offline local voice & Qwen4 + direct tools
+  offlineTranscribePcm: (base64Pcm16k: string) =>
+    ipcRenderer.invoke('offline:transcribe-pcm', base64Pcm16k),
+  askOfflineLocal: (payload: {
+    prompt: string;
+    includeScreen?: boolean;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  }) => ipcRenderer.invoke('offline:ask', payload),
+  captureScreenPreview: () => ipcRenderer.invoke('screen:capture-preview'),
+  triggerAntigravity: (payload: { task: string; complexity?: 'fast' | 'advanced' }) =>
+    ipcRenderer.invoke('antigravity:handoff', payload),
+  generateImageDirect: (payload: { prompt: string; aspectRatio?: string }) =>
+    ipcRenderer.invoke('media:generate-image', payload),
+  searchWebDirect: (query: string) => ipcRenderer.invoke('web:search', query),
+
+  // Event listeners from main process
+  onState: (cb: (state: string) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, state: string) => cb(state);
+    ipcRenderer.on('aura:state', handler);
+    return () => ipcRenderer.removeListener('aura:state', handler);
+  },
+  onStatus: (cb: (msg: string) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, msg: string) => cb(msg);
+    ipcRenderer.on('aura:status', handler);
+    return () => ipcRenderer.removeListener('aura:status', handler);
+  },
+  onError: (cb: (msg: string) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, msg: string) => cb(msg);
+    ipcRenderer.on('aura:error', handler);
+    return () => ipcRenderer.removeListener('aura:error', handler);
+  },
+  onDisconnected: (cb: (info: { code?: number; reason?: string; isIdleTimeout?: boolean }) => void) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      info: { code?: number; reason?: string; isIdleTimeout?: boolean }
+    ) => cb(info);
+    ipcRenderer.on('aura:disconnected', handler);
+    return () => ipcRenderer.removeListener('aura:disconnected', handler);
+  },
+  onSettingsUpdated: (cb: (settings: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, s: Record<string, unknown>) => cb(s);
+    ipcRenderer.on('aura:settings-updated', handler);
+    return () => ipcRenderer.removeListener('aura:settings-updated', handler);
+  },
+  onTaskCompletedOffline: (cb: (payload: { summary: string }) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, p: { summary: string }) => cb(p);
+    ipcRenderer.on('aura:task-completed-offline', handler);
+    return () => ipcRenderer.removeListener('aura:task-completed-offline', handler);
+  },
+  onMetric: (cb: (metric: { type: string; amount: number }) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, m: { type: string; amount: number }) => cb(m);
+    ipcRenderer.on('aura:metric', handler);
+    return () => ipcRenderer.removeListener('aura:metric', handler);
+  },
+  onAudioOut: (cb: (base64Pcm24k: string) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, data: string) => cb(data);
+    ipcRenderer.on('aura:audio-out', handler);
+    return () => ipcRenderer.removeListener('aura:audio-out', handler);
+  },
+  onInterrupted: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('aura:interrupted', handler);
+    return () => ipcRenderer.removeListener('aura:interrupted', handler);
+  },
+  onChat: (cb: (entry: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, entry: Record<string, unknown>) => cb(entry);
+    ipcRenderer.on('aura:chat', handler);
+    return () => ipcRenderer.removeListener('aura:chat', handler);
+  },
+  onInterimTranscript: (cb: (entry: { role: string; text: string }) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, entry: { role: string; text: string }) => cb(entry);
+    ipcRenderer.on('aura:transcript-interim', handler);
+    return () => ipcRenderer.removeListener('aura:transcript-interim', handler);
+  },
+  onVisual: (cb: (payload: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: Record<string, unknown>) => cb(payload);
+    ipcRenderer.on('aura:visual', handler);
+    return () => ipcRenderer.removeListener('aura:visual', handler);
+  },
+  onApprovalRequest: (cb: (req: { id: string; task: string; complexity: string }) => void) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      req: { id: string; task: string; complexity: string }
+    ) => cb(req);
+    ipcRenderer.on('aura:approval-request', handler);
+    return () => ipcRenderer.removeListener('aura:approval-request', handler);
+  },
+  onOpenView: (cb: (mode: WindowViewMode) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, mode: WindowViewMode) => cb(mode);
+    ipcRenderer.on('aura:open-view', handler);
+    return () => ipcRenderer.removeListener('aura:open-view', handler);
+  },
+  onPttDown: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('aura:ptt-down', handler);
+    return () => ipcRenderer.removeListener('aura:ptt-down', handler);
+  },
+  onPttUp: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('aura:ptt-up', handler);
+    return () => ipcRenderer.removeListener('aura:ptt-up', handler);
+  },
+};
+
+contextBridge.exposeInMainWorld('aura', api);

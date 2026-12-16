@@ -1,0 +1,66 @@
+{
+  "name": "mr-handy-assistant",
+  "version": "0.2.0-alpha.1",
+  "description": "Mr. Handy — Floating retro-futuristic 3-armed voice & screen-vision AI desktop butler powered by Gemini 4 Live, local LM Studio (Qwen4), and Windows-MCP PC control.",
+  "main": "dist/electron/main.js",
+  "author": "Corey",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.main.json",
+    "start": "npm run build && electron .",
+    "dev": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --win",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "@google/genai": "^3.2.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0",
+    "typescript": "^5.8.0"
+  },
+  "build": {
+    "appId": "com.mrhandy.desktop.butler",
+    "productName": "Mr. Handy",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "renderer/**/*",
+      "build/**/*",
+      "mcp-lmstudio/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    }
+  }
+}
