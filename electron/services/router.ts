@@ -10,6 +10,7 @@ export interface ScreenCaptureResult {
   width: number;
   height: number;
   displayLabel: string;
+  displayBounds: { x: number; y: number; width: number; height: number };
 }
 
 export interface DisplayInfo {
@@ -77,6 +78,12 @@ export async function capturePrimaryScreen(
     width: size.width,
     height: size.height,
     displayLabel: `Monitor ${displayIdx + 1}`,
+    displayBounds: {
+      x: targetDisplay.bounds.x,
+      y: targetDisplay.bounds.y,
+      width: targetDisplay.bounds.width,
+      height: targetDisplay.bounds.height,
+    },
   };
 }
 

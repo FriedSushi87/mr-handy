@@ -142,8 +142,9 @@ export async function searchLiveWeb(options: {
   const model = 'gemini-4-hydrogen';
   const res = await ai.models.generateContent({
     model,
-    contents: `Search the live web and give a clear, accurate, concise answer to: ${options.query}`,
+    contents: `Search the live web and give a clear, accurate, concise answer (prefer crisp bullet points or a compact list) to: ${options.query}`,
     config: {
+      thinkingConfig: { thinkingLevel: 'low' },
       tools: [{ googleSearch: {} }],
     },
   });

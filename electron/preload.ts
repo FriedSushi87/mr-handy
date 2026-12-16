@@ -39,6 +39,7 @@ const api = {
   liveDisconnect: () => ipcRenderer.invoke('live:disconnect'),
   liveActivityStart: () => ipcRenderer.send('live:activity-start'),
   liveActivityEnd: () => ipcRenderer.send('live:activity-end'),
+  liveMuteTurn: () => ipcRenderer.send('live:mute-turn'),
   liveSendAudio: (base64Pcm16k: string) => ipcRenderer.send('live:audio-in', base64Pcm16k),
   liveSendAudioEnd: () => ipcRenderer.send('live:audio-end'),
   liveSendText: (text: string) => ipcRenderer.invoke('live:text', text),
@@ -61,6 +62,22 @@ const api = {
   generateImageDirect: (payload: { prompt: string; aspectRatio?: string }) =>
     ipcRenderer.invoke('media:generate-image', payload),
   searchWebDirect: (query: string) => ipcRenderer.invoke('web:search', query),
+  annotateScreenDirect: (instruction: string) => ipcRenderer.invoke('overlay:annotate', instruction),
+  clearScreenAnnotations: () => ipcRenderer.invoke('overlay:clear'),
+  steerDesktopAgent: (instruction: string) => ipcRenderer.invoke('desktop:steer', instruction),
+  abortDesktopAgent: () => ipcRenderer.invoke('desktop:abort'),
+  listAgents: () => ipcRenderer.invoke('agents:list'),
+  createAgent: (payload: {
+    title: string;
+    prompt: string;
+    kind: 'research' | 'watcher' | 'reminder';
+    intervalMinutes?: number;
+    delayMinutes?: number;
+    useLocalQwen?: boolean;
+  }) => ipcRenderer.invoke('agents:create', payload),
+  runAgentNow: (id: string) => ipcRenderer.invoke('agents:run-now', id),
+  toggleAgentPause: (id: string) => ipcRenderer.invoke('agents:toggle-pause', id),
+  removeAgent: (id: string) => ipcRenderer.invoke('agents:remove', id),
 
   // Event listeners from main process
   onState: (cb: (state: string) => void) => {
@@ -148,6 +165,26 @@ const api = {
     const handler = () => cb();
     ipcRenderer.on('aura:ptt-up', handler);
     return () => ipcRenderer.removeListener('aura:ptt-up', handler);
+  },
+  onPcActive: (cb: (active: boolean) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, active: boolean) => cb(Boolean(active));
+    ipcRenderer.on('aura:pc-active', handler);
+    return () => ipcRenderer.removeListener('aura:pc-active', handler);
+  },
+  onAgentsUpdated: (cb: (list: Array<Record<string, unknown>>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, list: Array<Record<string, unknown>>) => cb(list);
+    ipcRenderer.on('aura:agents-updated', handler);
+    return () => ipcRenderer.removeListener('aura:agents-updated', handler);
+  },
+  onAgentCompleted: (
+    cb: (payload: { agent: { title: string; kind: string }; summary: string }) => void
+  ) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      payload: { agent: { title: string; kind: string }; summary: string }
+    ) => cb(payload);
+    ipcRenderer.on('aura:agent-completed', handler);
+    return () => ipcRenderer.removeListener('aura:agent-completed', handler);
   },
 };
 

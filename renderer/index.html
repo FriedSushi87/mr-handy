@@ -11,7 +11,7 @@
   <div id="orb-stage" class="orb-stage">
     <div id="orb-status-pill" class="status-pill hidden">Ready</div>
 
-    <div id="orb-wrapper" class="orb-wrapper" title="Left-click: History (or silence while speaking) • Right-click: Fun emote • Drag to move">
+    <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Open Chat History • Right-click: Fun emote • Drag to move">
       <canvas id="orb-canvas" width="240" height="240"></canvas>
       <button id="orb-badge" class="orb-badge" title="Click to toggle Push-to-Talk (PTT) vs Hands-Free (AUTO)">PTT</button>
     </div>
@@ -23,6 +23,11 @@
           <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
           <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
           <line x1="12" x2="12" y1="19" y2="22"/>
+        </svg>
+      </button>
+      <button id="btn-stop-speech" class="ctrl-btn stop-speech-btn hidden" title="Stop Mr. Handy speaking (Esc)">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
+          <rect x="5" y="5" width="14" height="14" rx="2.5"/>
         </svg>
       </button>
       <button id="btn-eye" class="ctrl-btn" title="Toggle Continuous Screen Vision (auto-look always works by voice)">
@@ -80,6 +85,7 @@
       </div>
       <div class="panel-header-btns">
         <button id="btn-panel-mic" class="pill-btn" title="Hold to talk (PTT) or click (AUTO)">Hold PTT</button>
+        <button id="btn-panel-stop-speech" class="pill-btn stop-speech-pill hidden" title="Stop Mr. Handy speaking (Esc)">■ Stop Voice</button>
         <button id="btn-panel-eye" class="pill-btn" title="Toggle Continuous Screen Vision">Eye</button>
         <button id="btn-panel-help" class="icon-btn" title="How to Use Mr. Handy (Guide)">?</button>
         <button id="btn-panel-clear" class="icon-btn" title="Clear chat history">🗑</button>
@@ -105,9 +111,16 @@
       </div>
     </div>
 
+    <!-- Live PC Control Steering & Emergency Stop Bar -->
+    <div id="pc-active-bar" class="pc-active-bar hidden">
+      <span>🤖 Operating PC — speak to steer live, grab mouse, or tap Esc×2</span>
+      <button id="btn-stop-pc" class="btn-danger tiny">■ Stop Now</button>
+    </div>
+
     <div class="panel-tabs">
       <button class="tab-btn active" data-tab="chat">Chat</button>
       <button class="tab-btn" data-tab="visuals">Visuals (<span id="visuals-count">0</span>)</button>
+      <button class="tab-btn" data-tab="agents">Agents (<span id="agents-count">0</span>)</button>
       <div class="tabs-right">
         <button id="btn-ptt-toggle" class="tab-mode-badge" title="Switch Push-to-Talk vs Hands-Free AUTO">PTT</button>
         <button id="btn-panel-mode" class="tab-mode-badge" title="Switch Online Gemini vs Offline Local Qwen4">Online Gemini</button>
@@ -129,8 +142,33 @@
       </div>
     </div>
 
+    <div id="tab-agents" class="tab-pane">
+      <form id="agent-form" class="agents-composer">
+        <div class="agents-composer-row">
+          <select id="agent-kind">
+            <option value="research">Background Research</option>
+            <option value="watcher">Recurring Watcher</option>
+            <option value="reminder">Timer / Reminder</option>
+          </select>
+          <input id="agent-minutes" type="number" min="1" max="1440" value="30" class="hidden" title="Minutes" placeholder="Min" />
+          <label class="agent-local-toggle" title="Run on local LM Studio Qwen4 ($0)">
+            <input id="agent-local" type="checkbox" />
+            <span>$0 Local</span>
+          </label>
+          <button type="submit" class="btn-accent tiny">+ Spin Up</button>
+        </div>
+        <input id="agent-prompt" type="text" placeholder="e.g. Check Steam deals for Star Trek games, or remind me to stretch..." autocomplete="off" />
+      </form>
+      <div id="agents-list" class="agents-list">
+        <div class="empty-hint">
+          No background agents yet. Ask Mr. Handy by voice (<em>“Remind me in 10 minutes…”</em> or <em>“Every 30 minutes check…”</em>) or create one above!
+        </div>
+      </div>
+    </div>
+
     <div class="quick-chips">
       <button class="chip" id="chip-look">Look at screen</button>
+      <button class="chip" id="chip-annotate">Highlight screen</button>
       <button class="chip" id="chip-clip">Check clipboard</button>
       <button class="chip" id="chip-deep">Think deeper</button>
       <button class="chip" id="chip-img">Generate image</button>
@@ -161,7 +199,7 @@
         <div class="wizard-logo">🤖</div>
         <div>
           <div class="brand-name">Mr. Handy — Settings &amp; Setup</div>
-          <div class="brand-sub">Alpha v0.2 • Connections • Voice &amp; Mic • Appearance &amp; AI • Guide</div>
+          <div class="brand-sub">Alpha v0.3 • Co-Pilot Highlights • Live Steering • Background Agents • Guide</div>
         </div>
       </div>
       <div class="panel-header-btns">
@@ -396,6 +434,10 @@
               <input id="check-save-history" type="checkbox" checked />
               <span>Remember chat history locally</span>
             </label>
+            <label class="checkbox-row" title="Aborts PC control only on an intentional >140px mouse move (ignores optical sensor jitter)">
+              <input id="check-mouse-abort" type="checkbox" checked />
+              <span>Mouse-grab emergency stop (&gt;140px move)</span>
+            </label>
           </div>
           <div class="input-with-btn">
             <input id="input-save-dir" type="text" placeholder="C:\Users\...\Pictures\MrHandy" />
@@ -425,8 +467,8 @@
             <label>
               <span>Desktop PC Control Model</span>
               <select id="select-desktop-model">
-                <option value="gemini-4-neon">Gemini 4 Neon (Smarter UI Accuracy)</option>
-                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Faster)</option>
+                <option value="gemini-4-neon">Gemini 4 Neon (Recommended — High UI Accuracy)</option>
+                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Faster, Lower UI Accuracy)</option>
               </select>
             </label>
             <label>
@@ -465,7 +507,8 @@
             <div><strong>Hold Global Hotkey (default Ctrl+Space):</strong> True Hold-to-Talk from <em>any</em> Windows app. In PTT mode, Mr. Handy waits 100% until you release the key—even if you pause mid-sentence.</div>
             <div><strong>Click PTT / AUTO Badge on Mr. Handy:</strong> Toggles Push-to-Talk vs. Hands-Free AUTO (adjust Pause Tolerance under <em>Voice, Mic &amp; Persona</em> if he responds too fast).</div>
             <div><strong>Click Online / Local:</strong> Switches between Online <strong>Gemini 4 Live</strong> and 100% offline <strong>Local Qwen4 ($0)</strong>.</div>
-            <div><strong>Left-Click Mr. Handy:</strong> Opens/closes Chat History &amp; Visuals (or immediately <strong>silences</strong> him if he is speaking; <strong>Esc</strong> also silences).</div>
+            <div><strong>Left-Click Mr. Handy:</strong> Always opens/closes Chat History &amp; Visuals (even while he is talking!).</div>
+            <div><strong>Stop Speech (🔇 Button or Esc):</strong> Click the <strong>🔇</strong> button on the floating bar or in the Chat header (or press <strong>Esc</strong>) to immediately silence the rest of Mr. Handy’s reply.</div>
             <div><strong>Right-Click Mr. Handy:</strong> Poke him for 3 fun butler animations (360° barrel roll, polite British bow &amp; wink, or thruster hop &amp; wave)!</div>
           </div>
         </section>
@@ -494,12 +537,12 @@
             <h3>Everything Mr. Handy Can Do</h3>
           </div>
           <div class="guide-list">
-            <div><strong>Screen Vision (Cyan Radar):</strong> Say <em>“Look at my screen”</em> or toggle the <strong>Eye</strong> button. Auto-tracks whichever monitor your mouse cursor is on.</div>
-            <div><strong>Clipboard Vision:</strong> Copy any error or text and say <em>“Check my clipboard”</em>—no screenshot needed.</div>
-            <div><strong>Custom Art (Gold Sparkles):</strong> Say <em>“Generate a picture of…”</em> to paint custom artwork with <strong>Nano Banana</strong> (auto-saved to your Pictures folder).</div>
-            <div><strong>Live Web Search (Radar Sweep):</strong> Say <em>“Search online for…”</em> for real-time Google Search facts with clickable links in Chat.</div>
-            <div><strong>Direct PC Control (Amber Ring):</strong> Say <em>“Open Steam and search the store for…”</em> or <em>“Install VLC”</em> to run Windows-MCP directly on your PC.</div>
-            <div><strong>Zero-Cost Local AI ($0):</strong> Say <em>“Ask local Qwen to…”</em> or flip to <strong>Local</strong> mode to run on LM Studio privately for free.</div>
+            <div><strong>Screen Co-Pilot Highlights (Skydive-Style):</strong> Say <em>“Highlight where the settings button is on my screen”</em> or <em>“Point at the search bar”</em>—Mr. Handy draws glowing, click-through boxes &amp; rings right over any Windows app! Double-tap <strong>Esc</strong> to clear anytime.</div>
+            <div><strong>Live Mid-Task PC Steering &amp; Kill Switch:</strong> While Mr. Handy is operating your PC, talk anytime to redirect him (<em>“Wait, click Store instead”</em>). Need control back? Deliberately grab &amp; move the mouse (&gt;140px — immune to optical jitter!) or double-tap <strong>Esc</strong> from any app.</div>
+            <div><strong>Persistent Background Agents &amp; Watchers (Agents Tab):</strong> Spin up async research workers, recurring deal/news watchers (<em>“Every 30 minutes check…”</em>), or spoken reminders (<em>“Remind me in 10 minutes…”</em>) without blocking your voice chat.</div>
+            <div><strong>Screen &amp; Clipboard Vision:</strong> Say <em>“Look at my screen”</em> (auto-tracks cursor monitor) or <em>“Check my clipboard”</em>.</div>
+            <div><strong>Recipes, Lists &amp; Custom Art:</strong> Say <em>“Show me a recipe for…”</em> for a copyable pop-up text card (with <strong>Keep Open</strong> &amp; <strong>Copy</strong>), or <em>“Generate a picture of…”</em> for custom Nano Banana artwork.</div>
+            <div><strong>Live Web Search &amp; Zero-Cost Local AI ($0):</strong> Say <em>“Search online for…”</em> or flip to <strong>Local</strong> mode to run privately at $0 on LM Studio Qwen4.</div>
           </div>
         </section>
       </div>

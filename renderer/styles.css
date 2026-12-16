@@ -228,6 +228,14 @@ body[data-avatar-size='large'] #orb-canvas {
   color: #93ffd4;
 }
 
+.ctrl-btn.stop-speech-btn.speaking-now,
+.pill-btn.stop-speech-pill.speaking-now {
+  background: rgba(255, 86, 118, 0.36);
+  border-color: rgba(255, 107, 134, 0.85);
+  color: #fff;
+  box-shadow: 0 0 14px rgba(255, 86, 118, 0.6);
+}
+
 /* ==================== FRAMELESS CUSTOM-RESIZABLE GLASS CARDS ==================== */
 .glass-card {
   width: calc(100% - 10px);
@@ -717,7 +725,78 @@ body[data-avatar-size='large'] #orb-canvas {
   line-height: 1.48;
   user-select: text;
   word-wrap: break-word;
+}
+
+.msg.user .msg-body,
+.msg.system .msg-body {
   white-space: pre-wrap;
+}
+
+.md-h {
+  font-weight: 700;
+  color: #ffffff;
+  margin: 6px 0 4px;
+}
+.md-h1 { font-size: 14.5px; }
+.md-h2 { font-size: 13.8px; }
+.md-h3 { font-size: 13px; color: var(--accent); }
+.md-p { margin: 2px 0; }
+.md-gap { height: 6px; }
+.md-list {
+  margin: 4px 0 4px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.md-pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(5, 8, 16, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow-x: auto;
+  font-family: Consolas, 'Cascadia Code', monospace;
+  font-size: 11.5px;
+  white-space: pre;
+}
+.msg-body code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.1);
+  font-family: Consolas, 'Cascadia Code', monospace;
+  font-size: 11.6px;
+}
+.md-pre code {
+  padding: 0;
+  background: transparent;
+}
+.md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.md-table th,
+.md-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  text-align: left;
+  vertical-align: top;
+}
+.md-table th {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--accent);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.md-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.03);
 }
 
 .msg.user {
@@ -1211,4 +1290,129 @@ select:focus {
 ::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.24);
   border-radius: 999px;
+}
+
+/* ==================== v0.3 PC ACTIVE STOP BAR & BACKGROUND AGENTS ==================== */
+.pc-active-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  background: rgba(255, 92, 122, 0.2);
+  border-bottom: 1px solid rgba(255, 107, 129, 0.5);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffdbe2;
+}
+
+.btn-danger {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 107, 129, 0.75);
+  background: rgba(255, 76, 112, 0.35);
+  color: #fff;
+  font-weight: 700;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.btn-danger:hover {
+  background: rgba(255, 76, 112, 0.58);
+}
+
+.agents-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(8, 12, 22, 0.55);
+}
+
+.agents-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agents-composer-row select {
+  flex: 1;
+  min-width: 130px;
+}
+
+.agents-composer-row input[type='number'] {
+  width: 68px;
+}
+
+.agent-local-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.agents-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-card-meta {
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.agent-card-summary {
+  font-size: 11.8px;
+  line-height: 1.42;
+  color: #e6efff;
+  background: rgba(6, 10, 18, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 7px 9px;
+  max-height: 110px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.agent-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
 }

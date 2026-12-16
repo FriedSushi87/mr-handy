@@ -13,7 +13,14 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runDirectDesktopAgent, shutdownDesktopAgent } from './services/desktopAgent';
+import { BackgroundAgentKind, BackgroundAgentManager } from './services/backgroundAgents';
+import {
+  abortDesktopAgent,
+  prewarmDesktopAgent,
+  runDirectDesktopAgent,
+  shutdownDesktopAgent,
+  steerDesktopAgent,
+} from './services/desktopAgent';
 import { ApprovalDecision, GeminiLiveManager } from './services/geminiLiveManager';
 import { GlobalWindowsPtt } from './services/globalPtt';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './services/mediaAndSearch';
@@ -22,6 +29,7 @@ import {
   stopOfflineSpeech,
   transcribeOfflinePcm16k,
 } from './services/offlineSpeech';
+import { ScreenOverlayManager } from './services/overlayManager';
 import {
   capturePrimaryScreen,
   handoffToAntigravity,
@@ -37,6 +45,7 @@ import {
   scanEnvironment,
   startLmStudioServer,
 } from './services/scanner';
+import { locateScreenAnnotations } from './services/screenAnnotator';
 import { PersistedChatEntry, SettingsStore } from './services/settingsStore';
 
 type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
@@ -44,6 +53,8 @@ type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let settingsStore: SettingsStore;
+let overlayManager: ScreenOverlayManager;
+let agentManager: BackgroundAgentManager;
 let liveManager: GeminiLiveManager;
 let globalPtt: GlobalWindowsPtt;
 let currentViewMode: WindowViewMode = 'orb';
@@ -283,6 +294,19 @@ function wireLiveEvents() {
   liveManager.on('transcript-interim', (entry) => sendToRenderer('aura:transcript-interim', entry));
   liveManager.on('visual', (payload) => sendToRenderer('aura:visual', payload));
   liveManager.on('approval-request', (req) => sendToRenderer('aura:approval-request', req));
+  liveManager.on('pc-active', (active) => sendToRenderer('aura:pc-active', Boolean(active)));
+
+  agentManager.on('updated', (list) => sendToRenderer('aura:agents-updated', list));
+  agentManager.on('metric', (m) => sendToRenderer('aura:metric', m));
+  agentManager.on('completed', (payload: { agent: { title: string; kind: string }; summary: string; sources?: Array<{ title: string; url: string }> }) => {
+    sendToRenderer('aura:chat', {
+      role: 'assistant',
+      text: payload.summary,
+      source: `Background Agent • ${payload.agent.title}`,
+      links: payload.sources,
+    });
+    sendToRenderer('aura:agent-completed', payload);
+  });
 
   globalPtt.on('ptt-down', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -294,6 +318,18 @@ function wireLiveEvents() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       sendToRenderer('aura:ptt-up');
     }
+  });
+  globalPtt.on('double-esc', () => {
+    const aborted = abortDesktopAgent('Emergency stop (double-Esc pressed)');
+    void overlayManager.clear();
+    liveManager.muteCurrentTurn();
+    if (aborted) {
+      sendToRenderer('aura:pc-active', false);
+      sendToRenderer('aura:status', 'Stopped PC control (Esc×2)');
+    } else {
+      sendToRenderer('aura:status', 'Speech stopped / highlights cleared');
+    }
+    sendToRenderer('aura:interrupted');
   });
 }
 
@@ -442,6 +478,7 @@ function registerIpc() {
   });
   ipcMain.on('live:activity-start', () => liveManager.sendActivityStart());
   ipcMain.on('live:activity-end', () => liveManager.sendActivityEnd());
+  ipcMain.on('live:mute-turn', () => liveManager.muteCurrentTurn());
   ipcMain.on('live:audio-in', (_e, base64Pcm16k: string) => liveManager.sendAudioChunk(base64Pcm16k));
   ipcMain.on('live:audio-end', () => liveManager.sendAudioStreamEnd());
 
@@ -510,6 +547,65 @@ function registerIpc() {
     return res;
   });
 
+  // Glowing Co-Pilot On-Screen Annotations
+  ipcMain.handle('overlay:annotate', async (_e, instruction: string) => {
+    const apiKey = settingsStore.getGeminiApiKey();
+    if (!apiKey) throw new Error('Gemini Studio API key is required for Screen Co-Pilot highlights.');
+    const raw = settingsStore.getRaw();
+    const res = await locateScreenAnnotations({
+      apiKey,
+      instruction,
+      monitorMode: raw.monitorMode,
+    });
+    if (res.annotations.length) {
+      await overlayManager.showAnnotations({
+        bounds: res.displayBounds,
+        annotations: res.annotations,
+        bannerText: `Mr. Handy Co-Pilot (${res.displayLabel}) • Double-tap Esc to clear`,
+        durationSec: 12,
+      });
+    }
+    return res;
+  });
+
+  ipcMain.handle('overlay:clear', async () => {
+    await overlayManager.clear();
+    return { ok: true };
+  });
+
+  // Live Mid-Task PC Control Steering & Emergency Abort
+  ipcMain.handle('desktop:steer', (_e, instruction: string) => {
+    const ok = steerDesktopAgent(String(instruction || ''));
+    return { ok };
+  });
+
+  ipcMain.handle('desktop:abort', async () => {
+    const ok = abortDesktopAgent('Stopped by user');
+    await overlayManager.clear();
+    sendToRenderer('aura:pc-active', false);
+    return { ok };
+  });
+
+  // Persistent Background Agents, Research Workers & Scheduled Watchers
+  ipcMain.handle('agents:list', () => agentManager.list());
+  ipcMain.handle(
+    'agents:create',
+    (
+      _e,
+      payload: {
+        title: string;
+        prompt: string;
+        kind: BackgroundAgentKind;
+        intervalMinutes?: number;
+        delayMinutes?: number;
+        useLocalQwen?: boolean;
+      }
+    ) => agentManager.create(payload)
+  );
+  ipcMain.handle('agents:run-now', (_e, id: string) => agentManager.runNow(id));
+  ipcMain.handle('agents:toggle-pause', (_e, id: string) => agentManager.togglePause(id));
+  ipcMain.handle('agents:remove', (_e, id: string) => agentManager.remove(id));
+
   ipcMain.handle(
     'antigravity:handoff',
     async (_e, payload: { task: string; complexity?: 'fast' | 'advanced' }) => {
@@ -518,12 +614,14 @@ function registerIpc() {
       const complexity = payload.complexity || 'fast';
 
       if (apiKey) {
+        sendToRenderer('aura:pc-active', true);
         try {
           const out = await runDirectDesktopAgent({
             apiKey,
             task: payload.task,
             complexity,
             preferredModel: settings.desktopAgentModel,
+            mouseGrabAbort: settings.mouseGrabAbort !== false,
             onProgress: (stepMsg) => {
               sendToRenderer('aura:status', stepMsg);
               sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
@@ -542,6 +640,8 @@ function registerIpc() {
             ...fallback,
             summary: `${fallback.summary}\n(Direct Windows-MCP error: ${String((err as Error)?.message || err)})`,
           };
+        } finally {
+          sendToRenderer('aura:pc-active', false);
         }
       }
 
@@ -641,13 +741,16 @@ function registerIpc() {
 app.whenReady().then(() => {
   settingsStore = new SettingsStore();
   applyStartupSetting(settingsStore.getRaw().launchAtStartup);
-  liveManager = new GeminiLiveManager(settingsStore);
+  overlayManager = new ScreenOverlayManager();
+  agentManager = new BackgroundAgentManager(settingsStore);
+  liveManager = new GeminiLiveManager(settingsStore, overlayManager, agentManager);
   globalPtt = new GlobalWindowsPtt();
   wireLiveEvents();
   registerIpc();
   createWindow();
   setupTray();
   prewarmOfflineSpeech();
+  prewarmDesktopAgent();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -658,6 +761,8 @@ app.on('will-quit', () => {
   globalPtt?.stop();
   stopOfflineSpeech();
   shutdownDesktopAgent();
+  agentManager?.shutdown();
+  overlayManager?.destroy();
 });
 
 app.on('window-all-closed', () => {

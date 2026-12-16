@@ -151,7 +151,10 @@ if ($targetHwnd -ne 0) {
   try { [AuraWin32]::MakeTrueFramelessOverlay($targetHwnd) } catch {}
 }
 $keys = [int[]]@(${vkList})
+$escKey = [int[]]@(0x1B)
 $wasDown = $false
+$escWasDown = $false
+$lastEscMs = [long]0
 $tick = 0
 while ($true) {
   $isDown = [AuraWin32]::AllDown($keys)
@@ -164,6 +167,23 @@ while ($true) {
     [Console]::Out.WriteLine("PTT_UP")
     [Console]::Out.Flush()
   }
+
+  # Global double-Esc emergency stop & overlay clear (works from any app)
+  $escDown = [AuraWin32]::AllDown($escKey)
+  if ($escDown -and -not $escWasDown) {
+    $escWasDown = $true
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if (($nowMs - $lastEscMs) -le 600) {
+      $lastEscMs = [long]0
+      [Console]::Out.WriteLine("DOUBLE_ESC")
+      [Console]::Out.Flush()
+    } else {
+      $lastEscMs = $nowMs
+    }
+  } elseif (-not $escDown -and $escWasDown) {
+    $escWasDown = $false
+  }
+
   $tick++
   # Periodically verify frameless style stays intact on Windows 11 (every ~2s)
   if ($targetHwnd -ne 0 -and ($tick % 80) -eq 0) {
@@ -188,6 +208,8 @@ while ($true) {
         this.emit('ptt-down');
       } else if (msg === 'PTT_UP') {
         this.emit('ptt-up');
+      } else if (msg === 'DOUBLE_ESC') {
+        this.emit('double-esc');
       }
     });
 

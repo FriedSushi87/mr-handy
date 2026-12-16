@@ -16,6 +16,7 @@
   const orbBadge = document.getElementById('orb-badge');
 
   const btnMic = document.getElementById('btn-mic');
+  const btnStopSpeech = document.getElementById('btn-stop-speech');
   const btnEye = document.getElementById('btn-eye');
   const btnMode = document.getElementById('btn-mode');
   const btnSettings = document.getElementById('btn-settings');
@@ -35,6 +36,7 @@
   const miniOrbSlot = document.getElementById('mini-orb-slot');
   const panelSubtitle = document.getElementById('panel-subtitle');
   const btnPanelMic = document.getElementById('btn-panel-mic');
+  const btnPanelStopSpeech = document.getElementById('btn-panel-stop-speech');
   const btnPanelEye = document.getElementById('btn-panel-eye');
   const btnPanelHelp = document.getElementById('btn-panel-help');
   const btnPanelClear = document.getElementById('btn-panel-clear');
@@ -49,6 +51,15 @@
   const interimBar = document.getElementById('interim-bar');
   const visualsGrid = document.getElementById('visuals-grid');
   const visualsCount = document.getElementById('visuals-count');
+  const agentsCount = document.getElementById('agents-count');
+  const agentsList = document.getElementById('agents-list');
+  const agentForm = document.getElementById('agent-form');
+  const agentKind = document.getElementById('agent-kind');
+  const agentMinutes = document.getElementById('agent-minutes');
+  const agentLocal = document.getElementById('agent-local');
+  const agentPrompt = document.getElementById('agent-prompt');
+  const pcActiveBar = document.getElementById('pc-active-bar');
+  const btnStopPc = document.getElementById('btn-stop-pc');
   const chatForm = document.getElementById('chat-form');
   const chatInput = document.getElementById('chat-input');
 
@@ -95,6 +106,7 @@
   const collapseVal = document.getElementById('collapse-val');
   const checkStartup = document.getElementById('check-startup');
   const checkSaveHistory = document.getElementById('check-save-history');
+  const checkMouseAbort = document.getElementById('check-mouse-abort');
   const inputSaveDir = document.getElementById('input-save-dir');
   const btnBrowseFolder = document.getElementById('btn-browse-folder');
   const selectMonitorMode = document.getElementById('select-monitor-mode');
@@ -191,6 +203,27 @@
     },
     onOfflineAudioCaptured: (b64Pcm16k) => void handleOfflineAudioCaptured(b64Pcm16k),
     onAmplitude: (lvl) => orb.setAudioLevel(lvl),
+    onPlaybackEnded: () => {
+      setSpeakingButtons(false);
+      if (orb.state === 'speaking') {
+        const autoOn =
+          (settings.mode === 'gemini-live' && liveConnected && settings.voiceInputMode === 'handsfree') ||
+          (settings.mode === 'offline-local' && offlineAutoActive);
+        if (autoOn) {
+          orb.setState('listening');
+          showStatus(
+            settings.mode === 'offline-local' ? '● LOCAL AUTO LISTENING' : '● AUTO LISTENING',
+            0,
+            { listening: true }
+          );
+        } else {
+          orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+          orbStatusPill.classList.add('hidden');
+          orbStatusPill.classList.remove('listening-live');
+          panelSubtitle.textContent = 'Click robot to minimize • Esc stops voice';
+        }
+      }
+    },
   });
   audio.setVadThreshold(settings.vadSensitivity);
   audio.setHangoverMs(pauseToleranceToMs(settings.pauseTolerance));
@@ -250,7 +283,13 @@
       if (orbCanvas.parentElement !== miniOrbSlot) {
         miniOrbSlot.appendChild(orbCanvas);
       }
-      setTimeout(() => chatInput.focus(), 60);
+      requestAnimationFrame(() => {
+        chatFeed.scrollTop = chatFeed.scrollHeight;
+        setTimeout(() => {
+          chatFeed.scrollTop = chatFeed.scrollHeight;
+          chatInput.focus();
+        }, 60);
+      });
     } else if (orbCanvas.parentElement !== orbWrapper) {
       orbWrapper.insertBefore(orbCanvas, orbBadge);
     }
@@ -374,15 +413,34 @@
     return kind;
   }
 
-  // Clicking Mr. Handy while he is speaking silences him immediately; otherwise plays a fun emote & opens Chat History!
+  function setSpeakingButtons(speaking) {
+    const active = Boolean(speaking);
+    btnStopSpeech.classList.toggle('hidden', !active);
+    btnStopSpeech.classList.toggle('speaking-now', active);
+    btnPanelStopSpeech.classList.toggle('hidden', !active);
+    btnPanelStopSpeech.classList.toggle('speaking-now', active);
+  }
+
+  function stopSpeechNow() {
+    audio.interrupt();
+    aura.liveMuteTurn();
+    setSpeakingButtons(false);
+    orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+    showStatus('Speech stopped', 2000);
+  }
+
+  btnStopSpeech.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stopSpeechNow();
+  });
+  btnPanelStopSpeech.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stopSpeechNow();
+  });
+
+  // Left-clicking Mr. Handy ALWAYS opens Chat History (even while speaking!)
   attachWindowDrag(orbWrapper, {
     onClick: () => {
-      if (audio.isSpeakingOutput()) {
-        audio.interrupt();
-        orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
-        showStatus('Silenced', 2000);
-        return;
-      }
       orb.triggerFunEmote();
       void setView('panel');
     },
@@ -397,12 +455,10 @@
 
   document.querySelectorAll('.drag-handle').forEach((handle) => attachWindowDrag(handle));
 
-  // Press Escape anytime while focused to silence playback immediately
+  // Press Escape anytime while focused to stop speech completely
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !recordingHotkey && audio.isSpeakingOutput()) {
-      audio.interrupt();
-      orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
-      showStatus('Silenced', 2000);
+    if (e.key === 'Escape' && !recordingHotkey && (audio.isSpeakingOutput() || orb.state === 'speaking')) {
+      stopSpeechNow();
     }
   });
 
@@ -457,6 +513,121 @@
   });
 
   // ==================== CHAT & PERSISTENT HISTORY ====================
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatInlineMarkdown(escapedLine) {
+    return escapedLine
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  }
+
+  /**
+   * Lightweight, XSS-safe Markdown renderer for chat bubbles (headings, bold/italic, code, lists, & tables)
+   */
+  function renderLightMarkdown(rawText) {
+    const clean = String(rawText || '')
+      .replace(/<\/?[A-Z][A-Z0-9_]{1,18}>/g, '')
+      .replace(/<ctrl\d+>/gi, '');
+    const lines = clean.replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code block
+      if (/^```/.test(line.trim())) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) {
+          codeLines.push(escapeHtml(lines[i]));
+          i++;
+        }
+        i++; // skip closing ```
+        out.push(`<pre class="md-pre"><code>${codeLines.join('\n')}</code></pre>`);
+        continue;
+      }
+
+      // Markdown table (header row + separator row like | :--- | --- |)
+      if (
+        line.includes('|') &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())
+      ) {
+        const parseRow = (row) =>
+          row
+            .trim()
+            .replace(/^\|/, '')
+            .replace(/\|$/, '')
+            .split('|')
+            .map((c) => formatInlineMarkdown(escapeHtml(c.trim())));
+        const headers = parseRow(line);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+          bodyRows.push(parseRow(lines[i]));
+          i++;
+        }
+        const ths = headers.map((h) => `<th>${h}</th>`).join('');
+        const trs = bodyRows
+          .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`)
+          .join('');
+        out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        continue;
+      }
+
+      // Headings (# / ## / ###)
+      const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+      if (hMatch) {
+        const lvl = hMatch[1].length;
+        out.push(`<div class="md-h md-h${lvl}">${formatInlineMarkdown(escapeHtml(hMatch[2]))}</div>`);
+        i++;
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          items.push(`<li>${formatInlineMarkdown(escapeHtml(lines[i].replace(/^\s*[-*•]\s+/, '')))}</li>`);
+          i++;
+        }
+        out.push(`<ul class="md-list">${items.join('')}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${formatInlineMarkdown(escapeHtml(lines[i].replace(/^\s*\d+\.\s+/, '')))}</li>`);
+          i++;
+        }
+        out.push(`<ol class="md-list">${items.join('')}</ol>`);
+        continue;
+      }
+
+      // Empty line
+      if (!line.trim()) {
+        out.push('<div class="md-gap"></div>');
+        i++;
+        continue;
+      }
+
+      out.push(`<p class="md-p">${formatInlineMarkdown(escapeHtml(line))}</p>`);
+      i++;
+    }
+
+    return out.join('');
+  }
+
   function appendChat({ role = 'assistant', text = '', source = '', imageDataUrl, links }, { skipPersist = false } = {}) {
     const empty = chatFeed.querySelector('.empty-hint');
     if (empty) empty.remove();
@@ -478,7 +649,12 @@
     }
 
     const body = document.createElement('div');
-    body.textContent = text;
+    body.className = 'msg-body';
+    if (role === 'assistant') {
+      body.innerHTML = renderLightMarkdown(text);
+    } else {
+      body.textContent = text;
+    }
     el.appendChild(body);
 
     if (Array.isArray(links) && links.length) {
@@ -1104,9 +1280,11 @@
         imageDataUrl: res.imageDataUrl,
       });
       orb.setState('speaking');
+      setSpeakingButtons(true);
       showStatus('Speaking (Local Qwen4)', 0);
       await new Promise((resolve) => {
         audio.speakOffline(res.text, settings.offlineVoiceName, () => {
+          setSpeakingButtons(false);
           orb.setState(offlineAutoActive ? 'listening' : 'offline');
           if (!offlineAutoActive) orbStatusPill.classList.add('hidden');
           resolve();
@@ -1142,6 +1320,161 @@
       await aura.liveSendScreenFrame();
       await aura.liveSendText('Look at the screenshot I just shared and tell me what stands out.');
     }
+  });
+
+  document.getElementById('chip-annotate').addEventListener('click', async () => {
+    const instruction = chatInput.value.trim();
+    if (!instruction) {
+      chatInput.placeholder = 'Type what to highlight on screen (e.g. "Settings button"), then click Highlight screen…';
+      chatInput.focus();
+      return;
+    }
+    chatInput.value = '';
+    orb.setState('looking');
+    showStatus('Scanning screen for glowing highlights…', 0);
+    appendChat({ role: 'user', text: `Highlight on screen: ${instruction}`, source: 'Screen Co-Pilot' });
+    try {
+      const res = await aura.annotateScreenDirect(instruction);
+      appendChat({
+        role: 'assistant',
+        text: `${res.summary} (${res.annotations.length} highlight${res.annotations.length === 1 ? '' : 's'} shown on ${res.displayLabel})`,
+        source: `Screen Co-Pilot • ${res.modelUsed}`,
+        imageDataUrl: res.screenshotDataUrl,
+      });
+      orb.setState('idle');
+      showStatus(res.annotations.length ? 'Glowing highlight active (Esc×2 clears)' : 'Element not found on screen', 4500);
+    } catch (err) {
+      orb.setState('error');
+      appendChat({ role: 'system', text: String(err?.message || err), source: 'Screen Co-Pilot Error' });
+    }
+  });
+
+  btnStopPc.addEventListener('click', async () => {
+    await aura.abortDesktopAgent();
+    pcActiveBar.classList.add('hidden');
+    orb.setState('idle');
+    showStatus('PC control stopped', 3000);
+  });
+
+  // ==================== PERSISTENT BACKGROUND AGENTS TAB ====================
+  function updateAgentMinutesVisibility() {
+    const k = agentKind.value;
+    agentMinutes.classList.toggle('hidden', k === 'research');
+    if (k === 'reminder') {
+      agentMinutes.value = agentMinutes.value || '10';
+      agentMinutes.title = 'Delay in minutes before reminder fires';
+    } else if (k === 'watcher') {
+      agentMinutes.value = agentMinutes.value || '30';
+      agentMinutes.title = 'Check interval in minutes';
+    }
+  }
+  agentKind.addEventListener('change', updateAgentMinutesVisibility);
+  updateAgentMinutesVisibility();
+
+  function renderAgentsList(list) {
+    const items = Array.isArray(list) ? list : [];
+    const activeCount = items.filter((a) => a.status === 'running' || a.status === 'scheduled').length;
+    agentsCount.textContent = String(activeCount || items.length);
+
+    if (!items.length) {
+      agentsList.innerHTML =
+        '<div class="empty-hint">No background agents yet. Ask Mr. Handy by voice (<em>“Remind me in 10 minutes…”</em> or <em>“Every 30 minutes check…”</em>) or create one above!</div>';
+      return;
+    }
+
+    agentsList.innerHTML = '';
+    for (const a of items) {
+      const card = document.createElement('div');
+      card.className = 'agent-card';
+
+      const head = document.createElement('div');
+      head.className = 'agent-card-head';
+
+      const title = document.createElement('div');
+      title.className = 'agent-card-title';
+      title.textContent = a.title || 'Background Agent';
+
+      const badge = document.createElement('span');
+      const statusMap = {
+        running: ['badge pending', 'Running…'],
+        scheduled: ['badge ok', a.kind === 'watcher' ? `Every ${a.intervalMinutes || 30}m` : 'Timer Armed'],
+        completed: ['badge ok', 'Done ✓'],
+        paused: ['badge warn', 'Paused'],
+        error: ['badge warn', 'Error'],
+      };
+      const [cls, txt] = statusMap[a.status] || ['badge pending', a.status];
+      badge.className = cls;
+      badge.textContent = txt;
+
+      head.appendChild(title);
+      head.appendChild(badge);
+      card.appendChild(head);
+
+      const meta = document.createElement('div');
+      meta.className = 'agent-card-meta';
+      const parts = [a.kind.toUpperCase()];
+      if (a.useLocalQwen) parts.push('Local Qwen ($0)');
+      if (a.runCount) parts.push(`Runs: ${a.runCount}`);
+      if (a.nextRunAt && a.status === 'scheduled') {
+        const mins = Math.max(1, Math.round((a.nextRunAt - Date.now()) / 60000));
+        parts.push(`Next in ~${mins}m`);
+      }
+      meta.textContent = parts.join(' • ');
+      card.appendChild(meta);
+
+      if (a.lastSummary || a.lastError) {
+        const sum = document.createElement('div');
+        sum.className = 'agent-card-summary';
+        sum.textContent = a.lastError ? `Error: ${a.lastError}` : a.lastSummary;
+        card.appendChild(sum);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'agent-card-actions';
+
+      const btnRun = document.createElement('button');
+      btnRun.className = 'btn-ghost tiny';
+      btnRun.textContent = '▶ Run Now';
+      btnRun.addEventListener('click', () => void aura.runAgentNow(a.id));
+
+      const btnPause = document.createElement('button');
+      btnPause.className = 'btn-ghost tiny';
+      btnPause.textContent = a.status === 'paused' ? 'Resume' : 'Pause';
+      btnPause.addEventListener('click', () => void aura.toggleAgentPause(a.id));
+
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn-ghost tiny';
+      btnDel.textContent = 'Delete';
+      btnDel.addEventListener('click', () => void aura.removeAgent(a.id));
+
+      actions.appendChild(btnRun);
+      actions.appendChild(btnPause);
+      actions.appendChild(btnDel);
+      card.appendChild(actions);
+
+      agentsList.appendChild(card);
+    }
+  }
+
+  agentForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const prompt = agentPrompt.value.trim();
+    if (!prompt) {
+      agentPrompt.focus();
+      return;
+    }
+    const kind = agentKind.value;
+    const mins = Math.max(1, Number(agentMinutes.value) || (kind === 'reminder' ? 10 : 30));
+    agentPrompt.value = '';
+    await aura.createAgent({
+      kind,
+      title: prompt.slice(0, 52),
+      prompt,
+      intervalMinutes: kind === 'watcher' ? mins : undefined,
+      delayMinutes: kind === 'reminder' ? mins : undefined,
+      useLocalQwen: agentLocal.checked,
+    });
+    showStatus(`Spun up background ${kind} agent!`, 3200);
   });
 
   document.getElementById('chip-clip').addEventListener('click', async () => {
@@ -1277,6 +1610,11 @@
       document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
       btn.classList.add('active');
       document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+      if (btn.dataset.tab === 'chat') {
+        requestAnimationFrame(() => {
+          chatFeed.scrollTop = chatFeed.scrollHeight;
+        });
+      }
     });
   });
 
@@ -1574,6 +1912,7 @@
     applyCollapseLabel(settings.mediaAutoCollapseSec ?? 8);
     checkStartup.checked = Boolean(settings.launchAtStartup);
     checkSaveHistory.checked = settings.saveChatHistory !== false;
+    checkMouseAbort.checked = settings.mouseGrabAbort !== false;
     inputSaveDir.value = settings.imageSaveDir || '';
     selectDeepModel.value = settings.deepThinkerModel || 'gemini-4-carbon';
     selectDesktopModel.value = settings.desktopAgentModel || 'gemini-4-neon';
@@ -1673,6 +2012,7 @@
       mediaAutoCollapseSec: Number(rangeCollapse.value),
       launchAtStartup: checkStartup.checked,
       saveChatHistory: checkSaveHistory.checked,
+      mouseGrabAbort: checkMouseAbort.checked,
       imageSaveDir: inputSaveDir.value.trim(),
       monitorMode: selectMonitorMode.value,
       deepThinkerModel: selectDeepModel.value,
@@ -1728,12 +2068,22 @@
 
   aura.onState((state) => {
     if (state === 'listening' && settings.voiceInputMode === 'ptt' && !pttRecording) {
-      orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+      if (!audio.isSpeakingOutput()) {
+        setSpeakingButtons(false);
+        orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+        orbStatusPill.classList.add('hidden');
+        orbStatusPill.classList.remove('listening-live');
+        panelSubtitle.textContent = 'Click robot to minimize • Esc stops voice';
+      }
       return;
+    }
+    if (state !== 'speaking' && !audio.isSpeakingOutput()) {
+      setSpeakingButtons(false);
     }
     orb.setState(state);
     if (state === 'speaking') {
-      showStatus('Speaking… (tap robot to hush)', 0);
+      setSpeakingButtons(true);
+      showStatus('Speaking… (click ■ or Esc to stop)', 0);
     } else if (state === 'idle' && !pttRecording && !offlineAutoActive) {
       orbStatusPill.classList.remove('listening-live');
       clearTimeout(statusClearTimer);
@@ -1793,7 +2143,10 @@
   });
 
   aura.onAudioOut((pcm24k) => audio.playPcm24k(pcm24k));
-  aura.onInterrupted(() => audio.interrupt());
+  aura.onInterrupted(() => {
+    audio.interrupt();
+    setSpeakingButtons(false);
+  });
   aura.onChat((entry) => {
     interimBar.classList.add('hidden');
     appendChat(entry);
@@ -1818,6 +2171,30 @@
     if (mode === 'wizard') void openWizard();
     else void setView(mode);
   });
+
+  aura.onPcActive((active) => {
+    pcActiveBar.classList.toggle('hidden', !active);
+  });
+
+  aura.onAgentsUpdated((list) => renderAgentsList(list));
+
+  aura.onAgentCompleted(async ({ agent, summary }) => {
+    showStatus(`Agent finished: ${agent.title}`, 5500);
+    if (settings.mode === 'gemini-live' && settings.hasGeminiApiKey && liveConnected) {
+      try {
+        await aura.liveSendText(
+          `Briefly announce aloud in your British butler voice that your background ${agent.kind} agent "${agent.title}" just finished: ${summary.slice(0, 320)}`
+        );
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    audio.speakOffline(`${agent.title}. ${summary.slice(0, 220)}`, settings.offlineVoiceName);
+  });
+
+  // Load persisted background agents on boot
+  renderAgentsList(await aura.listAgents());
 
   // Boot into initial view
   refreshModeBadges();

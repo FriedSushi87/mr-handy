@@ -42,6 +42,7 @@ export interface AuraSettings {
   ollamaBaseUrl: string;
   antigravityCommand: string;
   antigravityApproval: AntigravityApproval;
+  mouseGrabAbort: boolean;
   offlineVoiceName: string;
   vadSensitivity: number;
   orbX?: number;
@@ -96,6 +97,7 @@ const DEFAULT_SETTINGS: AuraSettings = {
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   antigravityCommand: 'agy',
   antigravityApproval: 'ask',
+  mouseGrabAbort: true,
   offlineVoiceName: '',
   vadSensitivity: 0.018,
   panelWidth: 520,

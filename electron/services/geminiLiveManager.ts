@@ -1,12 +1,20 @@
 import { EventEmitter } from 'node:events';
-import { runDirectDesktopAgent } from './desktopAgent';
+import { BackgroundAgentManager } from './backgroundAgents';
+import {
+  abortDesktopAgent,
+  isDesktopAgentRunning,
+  runDirectDesktopAgent,
+  steerDesktopAgent,
+} from './desktopAgent';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './mediaAndSearch';
+import { ScreenOverlayManager } from './overlayManager';
 import {
   capturePrimaryScreen,
   handoffToAntigravity,
   queryLocalLmStudio,
   readClipboardSnapshot,
 } from './router';
+import { locateScreenAnnotations } from './screenAnnotator';
 import { DEFAULT_PERSONA, SettingsStore } from './settingsStore';
 
 export type OrbState =
@@ -47,19 +55,26 @@ function buildSystemInstruction(persona: string): string {
 
 Operating Guidelines:
 - Speak concisely and naturally because your replies are spoken aloud in real time.
-- VERBAL NOD BEFORE SLOW TOOLS: Whenever you are about to call a slower tool (\`ask_deep_thinker\`, \`web_search\`, \`generate_image\`, \`handoff_to_antigravity\`, or \`ask_local_qwen\`), ALWAYS speak a brief 1-second polite British acknowledgment right away (e.g., "One moment, consulting the heavy thinker...", "Searching the web now, sir...", or "Painting that up for you right away!") so the user knows you heard them and are actively working.
+- VERBAL NOD BEFORE SLOW TOOLS: Whenever you are about to call a slower tool (\`ask_deep_thinker\`, \`web_search\`, \`generate_image\`, \`handoff_to_antigravity\`, \`annotate_screen\`, or \`ask_local_qwen\`), ALWAYS speak a brief 1-second polite British acknowledgment right away (e.g., "One moment, consulting the heavy thinker...", "Searching the web now, sir...", "Highlighting that on your screen now!", or "Painting that up for you right away!") so the user knows you heard them and are actively working.
 - DEEP REASONING ESCALATION (\`ask_deep_thinker\`): Automatically escalate to \`ask_deep_thinker\` (Gemini 4 Carbon / Neon) for genuinely complex coding architecture, advanced math, tricky debugging, deep comparisons, legal/technical strategy, OR whenever the user says ANY variation of: "think deeper", "think harder", "use your smarter model", "use a higher model", "give me a deep dive", "really think about this", "take your time on this", "escalate this", "use Carbon", or "use Neon". After \`ask_deep_thinker\` returns, summarize the key takeaway aloud cleanly while noting the full breakdown is in the chat panel.
 - AUTOMATIC SCREEN VISION: Whenever the user asks about something visible on their screen ("look at this", "what's that error", "check my screen", "read this", "what am I looking at"), IMMEDIATELY call \`look_at_screen\` first.
+- GLOWING SCREEN CO-PILOT (\`annotate_screen\` / \`clear_screen_annotations\`): Whenever the user asks you to POINT TO, HIGHLIGHT, CIRCLE, or SHOW WHERE something is on their screen ("where is the settings button?", "highlight where I should click", "show me on screen how to..."), call \`annotate_screen\` to draw glowing rings/boxes directly on top of their monitor! Call \`clear_screen_annotations\` if they ask to hide or clear the highlights.
 - CLIPBOARD VISION: Whenever the user asks about text/code/errors they just copied ("check my clipboard", "fix what I copied"), IMMEDIATELY call \`read_clipboard\`.
-- REAL IMAGE GENERATION: Whenever the user asks you to generate, draw, create, or illustrate a custom image, ALWAYS call \`generate_image\` (Google Nano Banana). NEVER draw a crude SVG vector unless explicitly asked for an SVG/diagram.
+- CRITICAL DISTINCTION — RECIPES/LISTS/TEXT vs PICTURES:
+  - Whenever the user asks to "show me a recipe", "display the steps", "show me a list/table/comparison/code/instructions", ALWAYS call \`show_visual\` with \`kind: "html"\` and clean readable HTML (\`<h3>\`, \`<ul>\`, \`<ol>\`, \`<li>\`, \`<p>\`) so a copyable pop-up card appears! NEVER call \`generate_image\` for a recipe or text unless they explicitly ask for a picture/photo!
+  - Whenever the user explicitly asks you to generate, draw, paint, or create a PICTURE, PHOTO, ARTWORK, or ILLUSTRATION, ALWAYS call \`generate_image\` (Google Nano Banana).
 - LIVE WEB SEARCH: Whenever the user asks about current news, live prices, recent releases, weather, or anything needing live internet data, ALWAYS call \`web_search\`.
+- BACKGROUND AGENTS, WATCHERS & REMINDERS (\`spawn_background_agent\`): Whenever the user asks to research something in the background while continuing to chat, monitor/watch a deal/price/news periodically (e.g., "every 30 minutes check..."), or set a reminder/timer ("remind me in 10 minutes..."), call \`spawn_background_agent\`!
+- LIVE PC CONTROL & MID-TASK STEERING:
+  - For physical PC actions (opening apps, clicking UI, installing software, editing files, running commands): call \`handoff_to_antigravity\`.
+  - If a PC action is ALREADY running and the user redirects you ("no, click Store instead", "actually open Firefox"), call \`steer_desktop_agent\` immediately! If they say "stop" or "cancel", call \`stop_desktop_agent\`!
 - SMART MODEL ROUTING:
   1. Quick chat, simple questions, screen/clipboard explanations: answer directly in voice.
   2. Complex reasoning / "think harder": call \`ask_deep_thinker\`.
   3. Heavy local drafting / private local analysis / save credits: call \`ask_local_qwen\` ($0 local LM Studio).
-  4. Physical PC actions (opening apps, clicking UI, installing software, editing files, running commands): call \`handoff_to_antigravity\`.
-- VISUAL CARDS: Use \`show_visual\` for an existing URL, screenshot, or diagram card.
-- Never claim you clicked, opened an app, searched the web, or generated an image unless the corresponding tool actually returned success.`;
+  4. Physical PC actions: call \`handoff_to_antigravity\`.
+  5. Ongoing background research, recurring watchers, or timers: call \`spawn_background_agent\`.
+- Never claim you clicked, opened an app, searched the web, highlighted the screen, or generated an image unless the corresponding tool actually returned success.`;
 }
 
 const TOOL_DECLARATIONS = [
@@ -179,12 +194,12 @@ const TOOL_DECLARATIONS = [
   {
     name: 'show_visual',
     description:
-      'Briefly expands Mr. Handy to display an image URL, video URL, or SVG diagram, then collapses back.',
+      'Expands Mr. Handy into a copyable pop-up card displaying formatted HTML text (recipes, step-by-step instructions, lists, code, comparisons), an image URL, video URL, or diagram. ALWAYS use this with kind="html" when the user asks to "show me a recipe/list/steps/code"!',
     behavior: 'NON_BLOCKING',
     parameters: {
       type: 'OBJECT',
       properties: {
-        kind: { type: 'STRING', enum: ['image', 'video', 'html'] },
+        kind: { type: 'STRING', enum: ['html', 'image', 'video'] },
         title: { type: 'STRING' },
         caption: { type: 'STRING' },
         src: { type: 'STRING' },
@@ -192,6 +207,87 @@ const TOOL_DECLARATIONS = [
         durationSec: { type: 'NUMBER' },
       },
       required: ['kind', 'title'],
+    },
+  },
+  {
+    name: 'annotate_screen',
+    description:
+      'Draws glowing, click-through Skydive-style highlight boxes, target rings, and callout labels directly on top of the user’s live Windows monitor to point out where buttons, menus, or items are located.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        instruction: {
+          type: 'STRING',
+          description: 'What to locate and highlight on the user’s screen (e.g. "Highlight the Steam Store search bar and Wishlist button").',
+        },
+        durationSec: {
+          type: 'NUMBER',
+          description: 'How many seconds to display the glowing highlights before fading (default 12).',
+        },
+      },
+      required: ['instruction'],
+    },
+  },
+  {
+    name: 'clear_screen_annotations',
+    description: 'Clears any glowing on-screen highlight boxes/rings immediately.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+  {
+    name: 'steer_desktop_agent',
+    description:
+      'Sends a live mid-task voice correction or updated direction to the currently running Windows PC control agent without stopping it.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        instruction: {
+          type: 'STRING',
+          description: 'The updated instruction (e.g. "No, click the Store tab instead of Library").',
+        },
+      },
+      required: ['instruction'],
+    },
+  },
+  {
+    name: 'stop_desktop_agent',
+    description: 'Immediately aborts/stops the currently running Windows PC control agent and clears screen highlights.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+  {
+    name: 'spawn_background_agent',
+    description:
+      'Spins up a persistent background worker without blocking voice chat: "research" (async background web/deep research), "watcher" (recurring scheduled monitor every N minutes), or "reminder" (timer alert after N minutes).',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        kind: { type: 'STRING', enum: ['research', 'watcher', 'reminder'] },
+        title: { type: 'STRING', description: 'Short 2-6 word name for the agent.' },
+        prompt: { type: 'STRING', description: 'Full research task, deal/news watch query, or reminder message.' },
+        intervalMinutes: { type: 'NUMBER', description: 'For kind="watcher": how often in minutes to re-check (default 30).' },
+        delayMinutes: { type: 'NUMBER', description: 'For kind="reminder": minutes from now to trigger (default 5).' },
+        useLocalQwen: { type: 'BOOLEAN', description: 'True to run privately at $0 on local LM Studio Qwen4.' },
+      },
+      required: ['kind', 'title', 'prompt'],
+    },
+  },
+  {
+    name: 'list_background_agents',
+    description: 'Returns the list of active, scheduled, and completed background agents/watchers/reminders.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
     },
   },
 ];
@@ -210,20 +306,39 @@ function pauseToleranceToMs(tol?: string): number {
   return 1300;
 }
 
+/**
+ * Strips occasional internal Gemini Live control/prosody tags like <LMDX>, <ctrl46>, <noise>
+ */
+function sanitizeTranscriptText(raw: string): string {
+  return String(raw || '')
+    .replace(/<\/?[A-Z][A-Z0-9_]{1,18}>/g, '')
+    .replace(/<ctrl\d+>/gi, '')
+    .replace(/\s{2,}/g, ' ');
+}
+
 export class GeminiLiveManager extends EventEmitter {
   private session: LiveSessionLike | null = null;
   private connected = false;
   private manualVadMode = false;
   private settingsStore: SettingsStore;
+  private overlayManager: ScreenOverlayManager;
+  private agentManager: BackgroundAgentManager;
   private pendingApprovals = new Map<string, PendingApproval>();
   private currentUserTranscript = '';
   private currentModelTranscript = '';
+  private suppressCurrentTurnAudio = false;
   private activeLongTasks = 0;
   private keepaliveTimer: NodeJS.Timeout | null = null;
 
-  constructor(settingsStore: SettingsStore) {
+  constructor(
+    settingsStore: SettingsStore,
+    overlayManager: ScreenOverlayManager,
+    agentManager: BackgroundAgentManager
+  ) {
     super();
     this.settingsStore = settingsStore;
+    this.overlayManager = overlayManager;
+    this.agentManager = agentManager;
   }
 
   isConnected(): boolean {
@@ -314,6 +429,13 @@ export class GeminiLiveManager extends EventEmitter {
       outputAudioTranscription: {},
       speechConfig,
       realtimeInputConfig,
+      // Keeps long active sessions fast & cost-capped while preserving recent follow-up context
+      contextWindowCompression: {
+        triggerTokens: '24000',
+        slidingWindow: {
+          targetTokens: '12000',
+        },
+      },
       systemInstruction: {
         parts: [{ text: buildSystemInstruction(settings.customPersona) }],
       },
@@ -412,7 +534,13 @@ export class GeminiLiveManager extends EventEmitter {
     this.emit('disconnected', { code: 1000, reason: 'User disconnected', isIdleTimeout: false });
   }
 
+  muteCurrentTurn(): void {
+    this.suppressCurrentTurnAudio = true;
+    this.emit('state', 'idle' as OrbState);
+  }
+
   sendActivityStart(): void {
+    this.suppressCurrentTurnAudio = false;
     if (!this.session || !this.connected || !this.manualVadMode) return;
     this.session.sendRealtimeInput({ activityStart: {} });
   }
@@ -452,15 +580,19 @@ export class GeminiLiveManager extends EventEmitter {
   }
 
   sendText(text: string): void {
+    this.suppressCurrentTurnAudio = false;
     if (!this.session || !this.connected) return;
     this.emit('chat', { role: 'user', text, source: 'Voice / Text' });
     this.emit('state', 'thinking' as OrbState);
+    const effectiveText = isDesktopAgentRunning()
+      ? `[PC CONTROL TASK IS CURRENTLY RUNNING — call steer_desktop_agent to redirect or stop_desktop_agent to abort if requested] ${text}`
+      : text;
     if (this.manualVadMode) {
       this.session.sendRealtimeInput({ activityStart: {} });
-      this.session.sendRealtimeInput({ text });
+      this.session.sendRealtimeInput({ text: effectiveText });
       this.session.sendRealtimeInput({ activityEnd: {} });
     } else {
-      this.session.sendRealtimeInput({ text });
+      this.session.sendRealtimeInput({ text: effectiveText });
     }
   }
 
@@ -499,17 +631,34 @@ export class GeminiLiveManager extends EventEmitter {
 
       if (serverContent.inputTranscription?.text) {
         this.currentUserTranscript += serverContent.inputTranscription.text;
-        this.emit('transcript-interim', { role: 'user', text: this.currentUserTranscript });
+        const cleanIn = sanitizeTranscriptText(this.currentUserTranscript).trim();
+        if (cleanIn) {
+          this.emit('transcript-interim', { role: 'user', text: cleanIn });
+        }
       }
 
       if (serverContent.outputTranscription?.text) {
         this.currentModelTranscript += serverContent.outputTranscription.text;
-        this.emit('transcript-interim', { role: 'assistant', text: this.currentModelTranscript });
+        const cleanOut = sanitizeTranscriptText(this.currentModelTranscript).trim();
+        if (cleanOut) {
+          this.emit('transcript-interim', { role: 'assistant', text: cleanOut });
+        }
       }
 
       if (serverContent.modelTurn?.parts) {
+        // Flush user's spoken transcript to Chat BEFORE Mr. Handy's reply or tool logs appear!
+        const pendingUser = sanitizeTranscriptText(this.currentUserTranscript).trim();
+        if (pendingUser) {
+          this.emit('chat', {
+            role: 'user',
+            text: pendingUser,
+            source: 'Voice',
+          });
+          this.currentUserTranscript = '';
+        }
         for (const part of serverContent.modelTurn.parts) {
           if (part.inlineData?.data) {
+            if (this.suppressCurrentTurnAudio) continue;
             this.emit('state', 'speaking' as OrbState);
             const estBytes = Math.floor((part.inlineData.data.length * 3) / 4);
             this.emit('metric', { type: 'audio-out-sec', amount: estBytes / 48000 });
@@ -523,18 +672,21 @@ export class GeminiLiveManager extends EventEmitter {
         (serverContent.turnComplete && !serverContent.interactionStatus);
 
       if (finishedTurn) {
-        if (this.currentUserTranscript.trim()) {
+        this.suppressCurrentTurnAudio = false;
+        const finalUser = sanitizeTranscriptText(this.currentUserTranscript).trim();
+        if (finalUser) {
           this.emit('chat', {
             role: 'user',
-            text: this.currentUserTranscript.trim(),
+            text: finalUser,
             source: 'Voice',
           });
           this.currentUserTranscript = '';
         }
-        if (this.currentModelTranscript.trim()) {
+        const finalModel = sanitizeTranscriptText(this.currentModelTranscript).trim();
+        if (finalModel) {
           this.emit('chat', {
             role: 'assistant',
-            text: this.currentModelTranscript.trim(),
+            text: finalModel,
             source: 'Mr. Handy (Gemini Live)',
           });
           this.currentModelTranscript = '';
@@ -550,6 +702,16 @@ export class GeminiLiveManager extends EventEmitter {
       | undefined;
 
     if (toolCall?.functionCalls?.length) {
+      // Guarantee user's Voice prompt is ALWAYS posted above any tool step/result logs!
+      const pendingUser = sanitizeTranscriptText(this.currentUserTranscript).trim();
+      if (pendingUser) {
+        this.emit('chat', {
+          role: 'user',
+          text: pendingUser,
+          source: 'Voice',
+        });
+        this.currentUserTranscript = '';
+      }
       for (const call of toolCall.functionCalls) {
         void this.executeToolCall(call);
       }
@@ -785,13 +947,15 @@ export class GeminiLiveManager extends EventEmitter {
             });
             resultPayload = { ok: false, cancelledByUser: true, note: 'User declined the PC action.' };
           } else {
-            this.emit('status', 'Operating your PC directly…');
+            this.emit('status', 'Operating your PC directly (Esc×2 or move mouse to stop)…');
+            this.emit('pc-active', true);
             try {
               const direct = await runDirectDesktopAgent({
                 apiKey,
                 task,
                 complexity,
                 preferredModel: this.settingsStore.getRaw().desktopAgentModel,
+                mouseGrabAbort: this.settingsStore.getRaw().mouseGrabAbort !== false,
                 onProgress: (stepMsg) => {
                   this.emit('status', stepMsg);
                   this.emit('chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
@@ -806,35 +970,143 @@ export class GeminiLiveManager extends EventEmitter {
               });
               announceIfDisconnected = direct.summary;
               resultPayload = {
-                ok: true,
+                ok: direct.status === 'completed',
                 status: direct.status,
                 tierUsed: direct.tierUsed,
                 stepsExecuted: direct.stepsExecuted,
                 summary: direct.summary,
               };
             } catch (directErr) {
-              const fallback = await handoffToAntigravity({
-                task,
-                complexity,
-                command: settings.antigravityCommand,
-              });
-              this.emit('chat', {
-                role: 'assistant',
-                text: `${fallback.summary}\n(Direct Windows-MCP note: ${String((directErr as Error)?.message || directErr)})`,
-                source: `PC Control (${fallback.tierUsed})`,
-              });
-              announceIfDisconnected = fallback.summary;
-              resultPayload = {
-                ok: fallback.status === 'completed',
-                status: fallback.status,
-                tierUsed: fallback.tierUsed,
-                summary: fallback.summary,
-              };
+              const errMsg = String((directErr as Error)?.message || directErr);
+              const missingMcp = /windows-mcp\.exe was not found|not detected/i.test(errMsg);
+              if (missingMcp) {
+                const fallback = await handoffToAntigravity({
+                  task,
+                  complexity,
+                  command: settings.antigravityCommand,
+                });
+                this.emit('chat', {
+                  role: 'assistant',
+                  text: `${fallback.summary}\n(Direct Windows-MCP note: ${errMsg})`,
+                  source: `PC Control (${fallback.tierUsed})`,
+                });
+                announceIfDisconnected = fallback.summary;
+                resultPayload = {
+                  ok: fallback.status === 'completed',
+                  status: fallback.status,
+                  tierUsed: fallback.tierUsed,
+                  summary: fallback.summary,
+                };
+              } else {
+                this.emit('chat', {
+                  role: 'system',
+                  text: `Direct PC Control error: ${errMsg}`,
+                  source: 'Desktop Control Error',
+                });
+                resultPayload = {
+                  ok: false,
+                  error: errMsg,
+                  note: 'Windows-MCP IS installed, but the desktop agent model returned an API error. Report the exact error clearly instead of saying Windows-MCP is missing.',
+                };
+              }
+            } finally {
+              this.emit('pc-active', false);
             }
           }
         } finally {
           this.stopKeepalive();
         }
+      } else if (name === 'annotate_screen') {
+        const instruction = String(args.instruction || '').trim();
+        const durationSec = typeof args.durationSec === 'number' ? args.durationSec : 12;
+        this.emit('state', 'looking' as OrbState);
+        this.emit('status', 'Scanning screen for Co-Pilot highlights…');
+
+        const annRes = await locateScreenAnnotations({
+          apiKey,
+          instruction,
+          monitorMode: settings.monitorMode,
+        });
+
+        if (annRes.annotations.length) {
+          await this.overlayManager.showAnnotations({
+            bounds: annRes.displayBounds,
+            annotations: annRes.annotations,
+            bannerText: `Mr. Handy Co-Pilot (${annRes.displayLabel}) • Double-tap Esc to clear`,
+            durationSec,
+          });
+        }
+
+        this.emit('chat', {
+          role: 'assistant',
+          text: `${annRes.summary} (${annRes.annotations.length} on-screen highlight${annRes.annotations.length === 1 ? '' : 's'})`,
+          source: `Screen Co-Pilot • ${annRes.modelUsed}`,
+          imageDataUrl: annRes.screenshotDataUrl,
+        });
+
+        resultPayload = {
+          ok: true,
+          highlightsShown: annRes.annotations.length,
+          summary: annRes.summary,
+        };
+      } else if (name === 'clear_screen_annotations') {
+        await this.overlayManager.clear();
+        this.emit('status', 'Screen highlights cleared');
+        resultPayload = { ok: true, note: 'On-screen annotations cleared.' };
+      } else if (name === 'steer_desktop_agent') {
+        const instruction = String(args.instruction || '').trim();
+        const steered = steerDesktopAgent(instruction);
+        this.emit('status', steered ? `Steered PC agent: "${instruction}"` : 'No PC task running right now');
+        resultPayload = {
+          ok: steered,
+          note: steered
+            ? 'Live steering update queued for the next desktop step.'
+            : 'No desktop PC task is currently running.',
+        };
+      } else if (name === 'stop_desktop_agent') {
+        const stopped = abortDesktopAgent('Stopped by user voice command');
+        await this.overlayManager.clear();
+        this.emit('pc-active', false);
+        this.emit('status', stopped ? 'Stopped PC control immediately' : 'Cleared highlights');
+        resultPayload = {
+          ok: true,
+          stoppedRunningTask: stopped,
+          note: stopped ? 'Desktop PC task aborted immediately.' : 'No PC task was running; highlights cleared.',
+        };
+      } else if (name === 'spawn_background_agent') {
+        const kind =
+          args.kind === 'watcher' || args.kind === 'reminder' ? args.kind : 'research';
+        const record = this.agentManager.create({
+          kind,
+          title: String(args.title || args.prompt || 'Background Agent'),
+          prompt: String(args.prompt || args.title || ''),
+          intervalMinutes: typeof args.intervalMinutes === 'number' ? args.intervalMinutes : undefined,
+          delayMinutes: typeof args.delayMinutes === 'number' ? args.delayMinutes : undefined,
+          useLocalQwen: Boolean(args.useLocalQwen),
+        });
+        this.emit('chat', {
+          role: 'system',
+          text: `Started background ${record.kind} agent: "${record.title}"`,
+          source: 'Background Agents',
+        });
+        resultPayload = {
+          ok: true,
+          agentId: record.id,
+          kind: record.kind,
+          title: record.title,
+          status: record.status,
+          note: 'Background agent is now running/scheduled in the Agents tab and will notify the user automatically.',
+        };
+      } else if (name === 'list_background_agents') {
+        const list = this.agentManager.list().slice(0, 12).map((a) => ({
+          id: a.id,
+          title: a.title,
+          kind: a.kind,
+          status: a.status,
+          runCount: a.runCount,
+          lastSummary: a.lastSummary?.slice(0, 220),
+        }));
+        resultPayload = { ok: true, count: list.length, agents: list };
       } else if (name === 'show_visual') {
         const payload: VisualCardPayload = {
           kind: (args.kind as VisualCardPayload['kind']) || 'image',

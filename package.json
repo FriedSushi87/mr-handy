@@ -1,7 +1,7 @@
 {
   "name": "mr-handy-assistant",
-  "version": "0.2.0-alpha.1",
-  "description": "Mr. Handy — Floating retro-futuristic 3-armed voice & screen-vision AI desktop butler powered by Gemini 4 Live, local LM Studio (Qwen4), and Windows-MCP PC control.",
+  "version": "0.3.0-alpha.1",
+  "description": "Mr. Handy — Open-source Skydive-style floating 3-armed AI desktop butler for Windows with glowing screen highlights, live voice steering, persistent background agents, Gemini 4 Live + Carbon/Neon, Windows-MCP, and $0 offline LM Studio Qwen4.",
   "main": "dist/electron/main.js",
   "author": "Corey",
   "license": "MIT",

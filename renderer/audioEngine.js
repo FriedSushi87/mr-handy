@@ -61,11 +61,13 @@
   }
 
   class AuraAudioEngine {
-    constructor({ onAudioChunk, onSpeechEnd, onOfflineAudioCaptured, onAmplitude }) {
+    constructor({ onAudioChunk, onSpeechEnd, onOfflineAudioCaptured, onAmplitude, onPlaybackEnded }) {
       this.onAudioChunk = onAudioChunk;
       this.onSpeechEnd = onSpeechEnd;
       this.onOfflineAudioCaptured = onOfflineAudioCaptured;
       this.onAmplitude = onAmplitude;
+      this.onPlaybackEnded = onPlaybackEnded || null;
+      this.playbackEndTimer = null;
 
       this.micStream = null;
       this.captureCtx = null;
@@ -373,16 +375,32 @@
       this.nextPlayTime = startAt + audioBuffer.duration;
 
       this.activeSources.add(src);
+      if (this.playbackEndTimer) {
+        clearTimeout(this.playbackEndTimer);
+        this.playbackEndTimer = null;
+      }
       src.onended = () => {
         this.activeSources.delete(src);
-        if (this.activeSources.size === 0 && !this.isCapturing) {
-          this.onAmplitude(0);
+        if (this.activeSources.size === 0) {
+          if (!this.isCapturing) this.onAmplitude(0);
+          if (this.onPlaybackEnded) {
+            clearTimeout(this.playbackEndTimer);
+            this.playbackEndTimer = setTimeout(() => {
+              if (this.activeSources.size === 0 && !this.offlineSpeaking) {
+                this.onPlaybackEnded();
+              }
+            }, 240);
+          }
         }
       };
       src.start(startAt);
     }
 
     interrupt() {
+      if (this.playbackEndTimer) {
+        clearTimeout(this.playbackEndTimer);
+        this.playbackEndTimer = null;
+      }
       for (const src of this.activeSources) {
         try {
           src.stop();
