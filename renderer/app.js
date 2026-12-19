@@ -72,12 +72,19 @@
   const wizardPanel = document.getElementById('wizard-panel');
   const btnWizardClose = document.getElementById('btn-wizard-close');
   const btnRescan = document.getElementById('btn-rescan');
+  const btnCheckUpdate = document.getElementById('btn-check-update');
   const btnCopyDebug = document.getElementById('btn-copy-debug');
   const debugFeedback = document.getElementById('debug-feedback');
   const btnOpenAiStudio = document.getElementById('btn-open-aistudio');
   const btnTestKey = document.getElementById('btn-test-key');
   const inputGeminiKey = document.getElementById('input-gemini-key');
   const keyFeedback = document.getElementById('key-feedback');
+  const selectExtProvider = document.getElementById('select-ext-provider');
+  const inputExtModel = document.getElementById('input-ext-model');
+  const inputExtUrl = document.getElementById('input-ext-url');
+  const inputExtKey = document.getElementById('input-ext-key');
+  const checkWakeWord = document.getElementById('check-wake-word');
+  const inputWakePhrase = document.getElementById('input-wake-phrase');
 
   const hotkeyDisplay = document.getElementById('hotkey-display');
   const hotkeyStatusBadge = document.getElementById('hotkey-status-badge');
@@ -107,6 +114,8 @@
   const checkStartup = document.getElementById('check-startup');
   const checkSaveHistory = document.getElementById('check-save-history');
   const checkMouseAbort = document.getElementById('check-mouse-abort');
+  const checkQwenWeb = document.getElementById('check-qwen-web');
+  const checkSmartEye = document.getElementById('check-smart-eye');
   const inputSaveDir = document.getElementById('input-save-dir');
   const btnBrowseFolder = document.getElementById('btn-browse-folder');
   const selectMonitorMode = document.getElementById('select-monitor-mode');
@@ -137,7 +146,7 @@
   let recordingHotkey = false;
   let testingMic = false;
   let pendingHotkey = settings.pttHotkey || 'CommandOrControl+Space';
-  let selectedTheme = settings.theme || 'emerald';
+  let selectedTheme = settings.theme || 'slate';
 
   // Media auto-collapse state
   let mediaTimer = null;
@@ -238,7 +247,7 @@
   }
 
   function applyTheme(theme) {
-    selectedTheme = theme || 'emerald';
+    selectedTheme = theme || 'slate';
     document.body.dataset.theme = selectedTheme;
     orb.setTheme(selectedTheme);
     document.querySelectorAll('#theme-swatches .swatch').forEach((s) => {
@@ -1007,6 +1016,7 @@
     stopContinuousEye();
     orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
     refreshModeBadges();
+    aura.wakeSetPaused(false);
     showStatus('Mic off', 2200);
   }
 
@@ -1278,6 +1288,7 @@
         text: res.text,
         source: res.source,
         imageDataUrl: res.imageDataUrl,
+        links: res.links,
       });
       orb.setState('speaking');
       setSpeakingButtons(true);
@@ -1828,6 +1839,42 @@
     debugFeedback.textContent = 'Copied redacted debug report to clipboard!';
   });
 
+  let latestUpdateDownloadUrl = '';
+  btnCheckUpdate.addEventListener('click', async () => {
+    if (latestUpdateDownloadUrl) {
+      await aura.openExternal(latestUpdateDownloadUrl);
+      return;
+    }
+    debugFeedback.className = 'feedback-line';
+    debugFeedback.textContent = 'Checking GitHub Releases for updates…';
+    const res = await aura.checkForUpdate();
+    if (!res.ok) {
+      debugFeedback.className = 'feedback-line err';
+      debugFeedback.textContent = `Update check failed: ${res.error || 'network error'}`;
+      return;
+    }
+    if (res.updateAvailable) {
+      latestUpdateDownloadUrl = res.releaseUrl || res.downloadUrl || '';
+      btnCheckUpdate.textContent = `Download v${res.latestVersion} ↗`;
+      btnCheckUpdate.className = 'btn-accent tiny';
+      debugFeedback.className = 'feedback-line ok';
+      debugFeedback.textContent = `New build available: v${res.latestVersion} (current: v${res.currentVersion}). Click Download to open GitHub Releases!`;
+    } else {
+      debugFeedback.className = 'feedback-line ok';
+      debugFeedback.textContent = `You’re up to date! (v${res.currentVersion})`;
+    }
+  });
+
+  selectExtProvider.addEventListener('change', () => {
+    if (selectExtProvider.value === 'openrouter') {
+      inputExtUrl.value = 'https://openrouter.ai/api/v1';
+      if (!inputExtModel.value.includes('/')) inputExtModel.value = 'anthropic/claude-sonnet-4';
+    } else if (selectExtProvider.value === 'openai') {
+      inputExtUrl.value = 'https://api.openai.com/v1';
+      if (inputExtModel.value.includes('/')) inputExtModel.value = 'gpt-5';
+    }
+  });
+
   async function runSystemScan() {
     const lmStatus = document.getElementById('status-lmstudio');
     const lmDetail = document.getElementById('detail-lmstudio');
@@ -1904,7 +1951,7 @@
     inputPersona.value = settings.customPersona || '';
     selectAvatarStyle.value = settings.avatarStyle || 'mr-handy';
     selectAvatarSize.value = settings.avatarSize || 'medium';
-    applyTheme(settings.theme || 'emerald');
+    applyTheme(settings.theme || 'slate');
     applyAvatarAppearance(settings.avatarStyle, settings.avatarSize);
     rangeOpacity.value = String(settings.panelOpacity ?? 96);
     applyPanelOpacity(settings.panelOpacity ?? 96);
@@ -1913,6 +1960,17 @@
     checkStartup.checked = Boolean(settings.launchAtStartup);
     checkSaveHistory.checked = settings.saveChatHistory !== false;
     checkMouseAbort.checked = settings.mouseGrabAbort !== false;
+    checkQwenWeb.checked = settings.localQwenWebSearch !== false;
+    checkSmartEye.checked = settings.smartEyeDiff !== false;
+    checkWakeWord.checked = Boolean(settings.wakeWordEnabled);
+    inputWakePhrase.value = settings.wakeWordPhrase || 'Hey Handy';
+    selectExtProvider.value = settings.externalProvider || 'none';
+    inputExtUrl.value = settings.externalBaseUrl || 'https://openrouter.ai/api/v1';
+    inputExtModel.value = settings.externalModel || 'anthropic/claude-sonnet-4';
+    inputExtKey.value = '';
+    inputExtKey.placeholder = settings.hasExternalApiKey
+      ? `Saved (${settings.externalApiKeyMasked}) — paste new key to replace`
+      : 'Paste OpenRouter (sk-or-...) or OpenAI (sk-...) key';
     inputSaveDir.value = settings.imageSaveDir || '';
     selectDeepModel.value = settings.deepThinkerModel || 'gemini-4-carbon';
     selectDesktopModel.value = settings.desktopAgentModel || 'gemini-4-neon';
@@ -2013,6 +2071,13 @@
       launchAtStartup: checkStartup.checked,
       saveChatHistory: checkSaveHistory.checked,
       mouseGrabAbort: checkMouseAbort.checked,
+      localQwenWebSearch: checkQwenWeb.checked,
+      smartEyeDiff: checkSmartEye.checked,
+      wakeWordEnabled: checkWakeWord.checked,
+      wakeWordPhrase: inputWakePhrase.value.trim() || 'Hey Handy',
+      externalProvider: selectExtProvider.value,
+      externalBaseUrl: inputExtUrl.value.trim() || 'https://openrouter.ai/api/v1',
+      externalModel: inputExtModel.value.trim() || 'anthropic/claude-sonnet-4',
       imageSaveDir: inputSaveDir.value.trim(),
       monitorMode: selectMonitorMode.value,
       deepThinkerModel: selectDeepModel.value,
@@ -2025,6 +2090,9 @@
     };
     if (inputGeminiKey.value.trim()) {
       patch.geminiApiKey = inputGeminiKey.value.trim();
+    }
+    if (inputExtKey.value.trim()) {
+      patch.externalApiKey = inputExtKey.value.trim();
     }
 
     settings = await aura.updateSettings(patch);
@@ -2113,6 +2181,7 @@
     stopContinuousEye();
     orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
     refreshModeBadges();
+    aura.wakeSetPaused(false);
     if (info?.isIdleTimeout) {
       const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
       showStatus(`Standing by • Hold ${hk} to talk`, 4000);
@@ -2192,6 +2261,50 @@
     }
     audio.speakOffline(`${agent.title}. ${summary.slice(0, 220)}`, settings.offlineVoiceName);
   });
+
+  aura.onWakeTriggered(async ({ phrase }) => {
+    if (pttRecording) return;
+    aura.wakeSetPaused(true);
+    audio.interrupt();
+    audio.playCue('start');
+    orb.triggerFunEmote();
+    showStatus(`Heard “${phrase}” — listening…`, 0, { listening: true });
+
+    if (settings.mode === 'offline-local') {
+      if (!offlineAutoActive) {
+        await toggleAutoHandsFree();
+      }
+    } else if (!liveConnected) {
+      // Connect in hands-free VAD mode for this wake-word session
+      if (settings.voiceInputMode !== 'handsfree') {
+        settings = await aura.updateSettings({ voiceInputMode: 'handsfree' });
+        audio.setPttMode(false);
+        refreshModeBadges();
+      }
+      await toggleAutoHandsFree();
+    } else {
+      orb.setState('listening');
+    }
+  });
+
+  aura.onUpdateAvailable((info) => {
+    if (!info?.latestVersion) return;
+    latestUpdateDownloadUrl = info.releaseUrl || info.downloadUrl || '';
+    btnCheckUpdate.textContent = `Download v${info.latestVersion} ↗`;
+    btnCheckUpdate.className = 'btn-accent tiny';
+    showStatus(`Update v${info.latestVersion} available (open ⚙)`, 6500);
+  });
+
+  // Pause local wake-word while Mr. Handy is speaking or recording so he never wakes himself
+  let origSetSpeakingButtons = setSpeakingButtons;
+  setSpeakingButtons = function (speaking) {
+    origSetSpeakingButtons(speaking);
+    if (settings.wakeWordEnabled) {
+      // Don't pause the wake word if they just enabled it, let it listen.
+      // But do pause it when speaking.
+      aura.wakeSetPaused(Boolean(speaking) || pttRecording || offlineAutoActive || liveConnected);
+    }
+  };
 
   // Load persisted background agents on boot
   renderAgentsList(await aura.listAgents());
