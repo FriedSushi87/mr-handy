@@ -8,6 +8,7 @@ import {
 } from './desktopAgent';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './mediaAndSearch';
 import { ScreenOverlayManager } from './overlayManager';
+import { QuickActionKind, runQuickSystemAction } from './quickActions';
 import {
   capturePrimaryScreen,
   handoffToAntigravity,
@@ -60,9 +61,12 @@ Operating Guidelines:
 - AUTOMATIC SCREEN VISION: Whenever the user asks about something visible on their screen ("look at this", "what's that error", "check my screen", "read this", "what am I looking at"), IMMEDIATELY call \`look_at_screen\` first.
 - GLOWING SCREEN CO-PILOT (\`annotate_screen\` / \`clear_screen_annotations\`): Whenever the user asks you to POINT TO, HIGHLIGHT, CIRCLE, or SHOW WHERE something is on their screen ("where is the settings button?", "highlight where I should click", "show me on screen how to..."), call \`annotate_screen\` to draw glowing rings/boxes directly on top of their monitor! Call \`clear_screen_annotations\` if they ask to hide or clear the highlights.
 - CLIPBOARD VISION: Whenever the user asks about text/code/errors they just copied ("check my clipboard", "fix what I copied"), IMMEDIATELY call \`read_clipboard\`.
-- CRITICAL DISTINCTION — RECIPES/LISTS/TEXT vs PICTURES:
-  - Whenever the user asks to "show me a recipe", "display the steps", "show me a list/table/comparison/code/instructions", ALWAYS call \`show_visual\` with \`kind: "html"\` and clean readable HTML (\`<h3>\`, \`<ul>\`, \`<ol>\`, \`<li>\`, \`<p>\`) so a copyable pop-up card appears! NEVER call \`generate_image\` for a recipe or text unless they explicitly ask for a picture/photo!
-  - Whenever the user explicitly asks you to generate, draw, paint, or create a PICTURE, PHOTO, ARTWORK, or ILLUSTRATION, ALWAYS call \`generate_image\` (Google Nano Banana).
+- CRITICAL DISTINCTION — RECIPES/LISTS/CODE/CHARTS/COMPARISONS vs PICTURES (VOICE + VISUAL SPLIT):
+  - Whenever the user asks for a recipe, steps/checklist, comparison table, bar chart, code/command, or summary card, ALWAYS call the matching typed pop-up tool (\`show_recipe\`, \`show_checklist\`, \`show_comparison\`, \`show_chart\`, \`show_code\`, or \`show_card\`; use \`show_visual\` only for custom HTML/images/video).
+  - INSTANT PC QUICK ACTIONS (\`system_quick_action\`): For volume up/down/mute, play/pause/skip music, show desktop, snap window left/right, checking CPU/RAM/what's lagging, opening a website URL, or opening Windows Settings, ALWAYS call \`system_quick_action\` directly (runs in <150ms, $0 extra cost!) instead of \`handoff_to_antigravity\`! Reserve \`handoff_to_antigravity\` for multi-step UI interactions inside apps.
+  - VOICE + VISUAL SPLIT: When displaying a pop-up card, keep your spoken reply to ONE crisp sentence (e.g., "I've popped that chicken Alfredo recipe up on your screen, sir—ready to copy!") and let the pop-up card carry the full details instead of reading long lists aloud!
+  - NEVER call \`generate_image\` for recipes, lists, or text unless they explicitly ask for a picture/photo/artwork!
+  - Whenever the user explicitly asks you to generate, draw, paint, or create a PICTURE, PHOTO, ARTWORK, or ILLUSTRATION (not drawing inside an open Windows app), call \`generate_image\` (Google Nano Banana). If they explicitly ask to draw INSIDE an open app (like Paint or Photocraft), use \`handoff_to_antigravity\`.
 - LIVE WEB SEARCH: Whenever the user asks about current news, live prices, recent releases, weather, or anything needing live internet data, ALWAYS call \`web_search\`.
 - BACKGROUND AGENTS, WATCHERS & REMINDERS (\`spawn_background_agent\`): Whenever the user asks to research something in the background while continuing to chat, monitor/watch a deal/price/news periodically (e.g., "every 30 minutes check..."), or set a reminder/timer ("remind me in 10 minutes..."), call \`spawn_background_agent\`!
 - LIVE PC CONTROL & MID-TASK STEERING:
@@ -192,9 +196,137 @@ const TOOL_DECLARATIONS = [
     },
   },
   {
+    name: 'system_quick_action',
+    description:
+      'Instant (<150ms, $0) local Windows utility action: volume_up, volume_down, volume_mute, media_play_pause, media_next, media_prev, show_desktop, snap_left, snap_right, system_vitals (CPU/RAM/top memory apps), open_url, or open_settings (privacy/sound/display/bluetooth/wifi/apps/update). Always prefer this over handoff_to_antigravity for these actions!',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: [
+            'volume_up',
+            'volume_down',
+            'volume_mute',
+            'media_play_pause',
+            'media_next',
+            'media_prev',
+            'show_desktop',
+            'snap_left',
+            'snap_right',
+            'system_vitals',
+            'open_url',
+            'open_settings',
+          ],
+        },
+        value: {
+          type: 'STRING',
+          description: 'Optional parameter: URL for open_url, settings page name for open_settings, or step count 1-8 for volume.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'show_chart',
+    description:
+      'Displays a clean SVG horizontal bar chart pop-up card for numeric comparisons (sales, benchmarks, RAM usage, scores). Keep your spoken response to 1 brief sentence.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        unit: { type: 'STRING', description: 'Optional unit suffix like "%", "GB", "$B", "FPS".' },
+        labels: { type: 'ARRAY', items: { type: 'STRING' } },
+        values: { type: 'ARRAY', items: { type: 'NUMBER' } },
+        note: { type: 'STRING' },
+      },
+      required: ['title', 'labels', 'values'],
+    },
+  },
+  {
+    name: 'show_recipe',
+    description:
+      'Displays a clean, copyable recipe pop-up card. Keep your spoken response to 1 brief sentence.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        prepTime: { type: 'STRING' },
+        servings: { type: 'STRING' },
+        ingredients: { type: 'ARRAY', items: { type: 'STRING' } },
+        steps: { type: 'ARRAY', items: { type: 'STRING' } },
+      },
+      required: ['title', 'ingredients', 'steps'],
+    },
+  },
+  {
+    name: 'show_checklist',
+    description:
+      'Displays a clean, copyable numbered step-by-step or checklist pop-up card. Keep your spoken response to 1 brief sentence.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        items: { type: 'ARRAY', items: { type: 'STRING' } },
+        note: { type: 'STRING' },
+      },
+      required: ['title', 'items'],
+    },
+  },
+  {
+    name: 'show_comparison',
+    description:
+      'Displays a clean comparison table pop-up card. Provide column headers and pipe-separated row strings (e.g. "Model A | Fast | $5"). Keep your spoken response to 1 brief sentence.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        columns: { type: 'ARRAY', items: { type: 'STRING' } },
+        rows: { type: 'ARRAY', items: { type: 'STRING' } },
+      },
+      required: ['title', 'columns', 'rows'],
+    },
+  },
+  {
+    name: 'show_code',
+    description:
+      'Displays a formatted, copyable code snippet or shell command pop-up card. Keep your spoken response to 1 brief sentence.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        language: { type: 'STRING' },
+        code: { type: 'STRING' },
+        note: { type: 'STRING' },
+      },
+      required: ['title', 'code'],
+    },
+  },
+  {
+    name: 'show_card',
+    description:
+      'Displays a structured summary card pop-up with optional bullet points. Keep your spoken response to 1 brief sentence.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        summary: { type: 'STRING' },
+        bullets: { type: 'ARRAY', items: { type: 'STRING' } },
+      },
+      required: ['title', 'summary'],
+    },
+  },
+  {
     name: 'show_visual',
     description:
-      'Expands Mr. Handy into a copyable pop-up card displaying formatted HTML text (recipes, step-by-step instructions, lists, code, comparisons), an image URL, video URL, or diagram. ALWAYS use this with kind="html" when the user asks to "show me a recipe/list/steps/code"!',
+      'Fallback pop-up card for custom HTML, image URL, or video URL when none of the typed show_* tools fit.',
     behavior: 'NON_BLOCKING',
     parameters: {
       type: 'OBJECT',
@@ -764,6 +896,12 @@ export class GeminiLiveManager extends EventEmitter {
             model: chosenModel,
             imageBase64,
             clipboardText,
+            externalConfig: {
+              provider: settings.externalProvider,
+              baseUrl: settings.externalBaseUrl,
+              apiKey: this.settingsStore.getExternalApiKey(),
+              model: settings.externalModel,
+            },
           });
           this.emit('metric', { type: 'deep-think', amount: 1 });
 
@@ -1107,6 +1245,124 @@ export class GeminiLiveManager extends EventEmitter {
           lastSummary: a.lastSummary?.slice(0, 220),
         }));
         resultPayload = { ok: true, count: list.length, agents: list };
+      } else if (name === 'system_quick_action') {
+        const action = String(args.action || '') as QuickActionKind;
+        const value = args.value !== undefined ? String(args.value) : undefined;
+        const quickRes = await runQuickSystemAction(action, value);
+        this.emit('status', quickRes.message);
+        this.emit('chat', {
+          role: 'assistant',
+          text: quickRes.message,
+          source: 'Quick Action (<150ms)',
+        });
+        resultPayload = {
+          ok: quickRes.ok,
+          message: quickRes.message,
+          vitals: quickRes.vitals,
+        };
+      } else if (
+        name === 'show_recipe' ||
+        name === 'show_checklist' ||
+        name === 'show_comparison' ||
+        name === 'show_chart' ||
+        name === 'show_code' ||
+        name === 'show_card'
+      ) {
+        const esc = (s: unknown) =>
+          String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+        const title = String(args.title || 'Info');
+        let html = '';
+        let plainSummary = title;
+
+        if (name === 'show_recipe') {
+          const metaParts: string[] = [];
+          if (args.prepTime) metaParts.push(`⏱ ${esc(args.prepTime)}`);
+          if (args.servings) metaParts.push(`🍽 ${esc(args.servings)}`);
+          const ings = Array.isArray(args.ingredients) ? args.ingredients : [];
+          const steps = Array.isArray(args.steps) ? args.steps : [];
+          html =
+            (metaParts.length ? `<p style="opacity:.8;margin:0 0 8px">${metaParts.join(' • ')}</p>` : '') +
+            `<h4>Ingredients</h4><ul>${ings.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>` +
+            `<h4>Steps</h4><ol>${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>`;
+          plainSummary = `${title} (${ings.length} ingredients, ${steps.length} steps)`;
+        } else if (name === 'show_checklist') {
+          const items = Array.isArray(args.items) ? args.items : [];
+          html =
+            `<ol>${items.map((it) => `<li>${esc(it)}</li>`).join('')}</ol>` +
+            (args.note ? `<p style="opacity:.85;margin-top:8px">${esc(args.note)}</p>` : '');
+          plainSummary = `${title} (${items.length} items)`;
+        } else if (name === 'show_comparison') {
+          const cols = Array.isArray(args.columns) ? args.columns : [];
+          const rows = Array.isArray(args.rows) ? args.rows : [];
+          const th = cols.map((c) => `<th>${esc(c)}</th>`).join('');
+          const trs = rows
+            .map((r) => {
+              const cells = String(r)
+                .split('|')
+                .map((c) => `<td>${esc(c.trim())}</td>`)
+                .join('');
+              return `<tr>${cells}</tr>`;
+            })
+            .join('');
+          html = `<div class="md-table-wrap"><table class="md-table"><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table></div>`;
+          plainSummary = `${title} (${rows.length} rows)`;
+        } else if (name === 'show_chart') {
+          const labels = Array.isArray(args.labels) ? args.labels.map(String) : [];
+          const values = Array.isArray(args.values) ? args.values.map((v) => Number(v) || 0) : [];
+          const unit = args.unit ? String(args.unit) : '';
+          const count = Math.min(labels.length, values.length, 12);
+          const maxVal = Math.max(0.0001, ...values.slice(0, count).map((v) => Math.abs(v)));
+          const barRows: string[] = [];
+          for (let i = 0; i < count; i++) {
+            const pct = Math.max(4, Math.min(100, Math.round((Math.abs(values[i]) / maxVal) * 100)));
+            const valLabel = `${values[i]}${unit ? (unit.startsWith('%') ? unit : ` ${unit}`) : ''}`;
+            barRows.push(
+              `<div style="margin-bottom:9px">` +
+                `<div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px">` +
+                `<span style="font-weight:600">${esc(labels[i])}</span>` +
+                `<span style="opacity:.85">${esc(valLabel)}</span>` +
+                `</div>` +
+                `<div style="height:10px;border-radius:999px;background:rgba(255,255,255,0.1);overflow:hidden">` +
+                `<div style="width:${pct}%;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent,#38bdf8),var(--accent2,#818cf8))"></div>` +
+                `</div></div>`
+            );
+          }
+          html =
+            `<div style="padding:4px 2px">${barRows.join('')}</div>` +
+            (args.note ? `<p style="opacity:.8;font-size:12px;margin-top:8px">${esc(args.note)}</p>` : '');
+          plainSummary = `${title} (${count} data points)`;
+        } else if (name === 'show_code') {
+          const lang = args.language ? `<div style="font-size:11px;opacity:.7;margin-bottom:4px">${esc(args.language)}</div>` : '';
+          html =
+            `${lang}<pre class="md-pre"><code>${esc(args.code)}</code></pre>` +
+            (args.note ? `<p style="opacity:.85;margin-top:8px">${esc(args.note)}</p>` : '');
+          plainSummary = `${title}${args.language ? ` (${args.language})` : ''}`;
+        } else {
+          const bullets = Array.isArray(args.bullets) ? args.bullets : [];
+          html =
+            `<p>${esc(args.summary)}</p>` +
+            (bullets.length ? `<ul>${bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>` : '');
+          plainSummary = `${title}: ${String(args.summary || '').slice(0, 140)}`;
+        }
+
+        const payload: VisualCardPayload = {
+          kind: 'html',
+          title,
+          html,
+          durationSec: settings.mediaAutoCollapseSec,
+        };
+        this.emit('visual', payload);
+        this.emit('chat', {
+          role: 'assistant',
+          text: plainSummary,
+          source: 'Visual Card',
+          visualPayload: payload,
+        });
+        resultPayload = { ok: true, displayed: true };
       } else if (name === 'show_visual') {
         const payload: VisualCardPayload = {
           kind: (args.kind as VisualCardPayload['kind']) || 'image',
@@ -1125,6 +1381,7 @@ export class GeminiLiveManager extends EventEmitter {
           text: `${payload.title}${payload.caption ? `: ${payload.caption}` : ''}`,
           source: 'Visual Card',
           imageDataUrl: payload.kind === 'image' ? payload.src : undefined,
+          visualPayload: payload,
         });
         resultPayload = { ok: true, displayed: true };
       }

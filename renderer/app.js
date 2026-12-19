@@ -135,6 +135,8 @@
   let currentView = settings.setupCompleted ? 'orb' : 'wizard';
   let liveConnected = false;
   let offlineAutoActive = false;
+  let wakeSessionActive = false;
+  let wakePriorVoiceMode = null;
   let connectingPromise = null;
   let pttDesired = false;
   let pttRecording = false;
@@ -464,10 +466,13 @@
 
   document.querySelectorAll('.drag-handle').forEach((handle) => attachWindowDrag(handle));
 
-  // Press Escape anytime while focused to stop speech completely
+  // Press Escape anytime while focused to stop speech OR sleep an active wake-word session
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !recordingHotkey && (audio.isSpeakingOutput() || orb.state === 'speaking')) {
+    if (e.key !== 'Escape' || recordingHotkey) return;
+    if (audio.isSpeakingOutput() || orb.state === 'speaking') {
       stopSpeechNow();
+    } else if (wakeSessionActive || offlineAutoActive) {
+      void sleepWakeSession();
     }
   });
 
@@ -637,13 +642,33 @@
     return out.join('');
   }
 
-  function appendChat({ role = 'assistant', text = '', source = '', imageDataUrl, links }, { skipPersist = false } = {}) {
+  function appendChat(
+    { role = 'assistant', text = '', source = '', imageDataUrl, links, visualPayload },
+    { skipPersist = false } = {}
+  ) {
     const empty = chatFeed.querySelector('.empty-hint');
     if (empty) empty.remove();
 
     chatHistory.push({ role: role === 'user' ? 'user' : 'assistant', text });
     if (!skipPersist && settings.saveChatHistory) {
-      persistedLog.push({ role, text, source, links, timestamp: Date.now() });
+      // Persist compact HTML visual cards (skip huge base64 images) so users can re-open cards even after restart
+      const persistedVisual =
+        visualPayload && visualPayload.kind === 'html' && visualPayload.html
+          ? {
+              kind: 'html',
+              title: visualPayload.title,
+              caption: visualPayload.caption,
+              html: String(visualPayload.html).slice(0, 16000),
+            }
+          : undefined;
+      persistedLog.push({
+        role,
+        text,
+        source,
+        links,
+        visualPayload: persistedVisual,
+        timestamp: Date.now(),
+      });
       void aura.saveHistory(persistedLog.slice(-80));
     }
 
@@ -678,6 +703,23 @@
         linkWrap.appendChild(b);
       }
       el.appendChild(linkWrap);
+    }
+
+    if (visualPayload && (visualPayload.html || visualPayload.src)) {
+      const cardBtnWrap = document.createElement('div');
+      cardBtnWrap.className = 'msg-links';
+      const openBtn = document.createElement('button');
+      openBtn.className = 'source-link';
+      openBtn.textContent = `✨ Open "${visualPayload.title || 'Card'}"`;
+      openBtn.title = 'Click to re-open this pop-up card';
+      openBtn.addEventListener('click', () =>
+        void showVisualPopCard({
+          ...visualPayload,
+          durationSec: 0, // Re-opened cards stay open until you close them!
+        })
+      );
+      cardBtnWrap.appendChild(openBtn);
+      el.appendChild(cardBtnWrap);
     }
 
     if (imageDataUrl) {
@@ -1001,9 +1043,25 @@
     return connectingPromise;
   }
 
+  async function sleepWakeSession() {
+    const restoreMode = wakePriorVoiceMode;
+    wakeSessionActive = false;
+    wakePriorVoiceMode = null;
+    audio.playCue('stop');
+    await disconnectAllVoice();
+    if (restoreMode && restoreMode !== settings.voiceInputMode) {
+      settings = await aura.updateSettings({ voiceInputMode: restoreMode });
+      audio.setPttMode(restoreMode !== 'handsfree');
+      refreshModeBadges();
+    }
+    aura.wakeSetPaused(false);
+    showStatus('Listening off • Say "Hey Handy" anytime', 3200);
+  }
+
   async function disconnectAllVoice() {
     liveConnected = false;
     offlineAutoActive = false;
+    wakeSessionActive = false;
     pttDesired = false;
     pttRecording = false;
     pendingLiveActivityStart = false;
@@ -1143,6 +1201,10 @@
 
     btn.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
+      // If woken by "Hey Handy" or Local Auto is active, clicking Mic turns listening OFF cleanly!
+      if (wakeSessionActive || offlineAutoActive) {
+        return;
+      }
       if (settings.voiceInputMode === 'ptt') {
         heldByMouse = true;
         void startPttHold();
@@ -1156,7 +1218,13 @@
     });
 
     btn.addEventListener('click', () => {
-      if (settings.voiceInputMode === 'handsfree') void toggleAutoHandsFree();
+      if (wakeSessionActive) {
+        void sleepWakeSession();
+        return;
+      }
+      if (offlineAutoActive || settings.voiceInputMode === 'handsfree') {
+        void toggleAutoHandsFree();
+      }
     });
   }
 
@@ -2268,22 +2336,39 @@
     audio.interrupt();
     audio.playCue('start');
     orb.triggerFunEmote();
-    showStatus(`Heard “${phrase}” — listening…`, 0, { listening: true });
+    wakeSessionActive = true;
+    showStatus(`Heard “${phrase}” — listening (click Mic or Esc to sleep)`, 0, { listening: true });
 
     if (settings.mode === 'offline-local') {
       if (!offlineAutoActive) {
         await toggleAutoHandsFree();
       }
-    } else if (!liveConnected) {
-      // Connect in hands-free VAD mode for this wake-word session
+      // Show red active Mic button so user can click it to turn listening OFF
+      btnMic.classList.add('recording');
+      btnPanelMic.classList.add('recording');
+      btnPanelMic.textContent = '● Sleep Mic';
+      showStatus(`● LISTENING LOCAL (click Mic or Esc to sleep)`, 0, { listening: true });
+    } else {
+      // Online Gemini Live: if currently connected in PTT mode, reconnect in hands-free VAD mode so voice streams!
       if (settings.voiceInputMode !== 'handsfree') {
+        wakePriorVoiceMode = settings.voiceInputMode;
+        if (liveConnected) {
+          await aura.liveDisconnect();
+          liveConnected = false;
+        }
         settings = await aura.updateSettings({ voiceInputMode: 'handsfree' });
         audio.setPttMode(false);
         refreshModeBadges();
       }
-      await toggleAutoHandsFree();
-    } else {
-      orb.setState('listening');
+      if (!liveConnected) {
+        await toggleAutoHandsFree();
+      } else {
+        orb.setState('listening');
+      }
+      btnMic.classList.add('recording');
+      btnPanelMic.classList.add('recording');
+      btnPanelMic.textContent = '● Sleep Mic';
+      showStatus(`● LISTENING ONLINE (click Mic or Esc to sleep)`, 0, { listening: true });
     }
   });
 
@@ -2295,14 +2380,17 @@
     showStatus(`Update v${info.latestVersion} available (open ⚙)`, 6500);
   });
 
-  // Pause local wake-word while Mr. Handy is speaking or recording so he never wakes himself
+  // Pause local wake-word only while Mr. Handy is actively speaking or holding open a live hands-free mic.
+  // In Online PTT mode, idle liveConnected sessions keep the mic gated off, so wake-word stays armed!
   let origSetSpeakingButtons = setSpeakingButtons;
   setSpeakingButtons = function (speaking) {
     origSetSpeakingButtons(speaking);
     if (settings.wakeWordEnabled) {
-      // Don't pause the wake word if they just enabled it, let it listen.
-      // But do pause it when speaking.
-      aura.wakeSetPaused(Boolean(speaking) || pttRecording || offlineAutoActive || liveConnected);
+      const handsFreeOpen =
+        offlineAutoActive ||
+        wakeSessionActive ||
+        (liveConnected && settings.voiceInputMode === 'handsfree');
+      aura.wakeSetPaused(Boolean(speaking) || pttRecording || handsFreeOpen);
     }
   };
 

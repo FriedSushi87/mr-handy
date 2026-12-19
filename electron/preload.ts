@@ -28,6 +28,8 @@ const api = {
   installWindowsMcp: () => ipcRenderer.invoke('system:install-windows-mcp'),
   copyDebugReport: (extra: Record<string, unknown>) =>
     ipcRenderer.invoke('system:copy-debug-report', extra),
+  checkForUpdate: () => ipcRenderer.invoke('system:check-update'),
+  wakeSetPaused: (paused: boolean) => ipcRenderer.send('wake:set-paused', Boolean(paused)),
   loadHistory: () => ipcRenderer.invoke('history:load'),
   saveHistory: (entries: Array<Record<string, unknown>>) =>
     ipcRenderer.invoke('history:save', entries),
@@ -185,6 +187,17 @@ const api = {
     ) => cb(payload);
     ipcRenderer.on('aura:agent-completed', handler);
     return () => ipcRenderer.removeListener('aura:agent-completed', handler);
+  },
+  onWakeTriggered: (cb: (info: { phrase: string; confidence: number }) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, info: { phrase: string; confidence: number }) =>
+      cb(info);
+    ipcRenderer.on('aura:wake-triggered', handler);
+    return () => ipcRenderer.removeListener('aura:wake-triggered', handler);
+  },
+  onUpdateAvailable: (cb: (info: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, info: Record<string, unknown>) => cb(info);
+    ipcRenderer.on('aura:update-available', handler);
+    return () => ipcRenderer.removeListener('aura:update-available', handler);
   },
 };
 

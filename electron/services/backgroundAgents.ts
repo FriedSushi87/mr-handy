@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { askDeepThinker, searchLiveWeb } from './mediaAndSearch';
-import { queryLocalLmStudio } from './router';
+import { queryLocalLmStudio, searchDuckDuckGoFree } from './router';
 import { SettingsStore } from './settingsStore';
 
 export type BackgroundAgentKind = 'research' | 'watcher' | 'reminder';
@@ -274,8 +274,20 @@ export class BackgroundAgentManager extends EventEmitter {
       let sources: Array<{ title: string; url: string }> = [];
 
       if (agent.useLocalQwen || settings.mode === 'offline-local' || !apiKey) {
+        let localPrompt = agent.prompt;
+        if (settings.localQwenWebSearch !== false) {
+          try {
+            const ddg = await searchDuckDuckGoFree(agent.prompt);
+            if (ddg.contextText) {
+              sources = ddg.sources;
+              localPrompt = `${agent.prompt}\n\n[Live Web Search Snippets ($0 DuckDuckGo)]:\n${ddg.contextText}\n\nAnswer accurately using these fresh results.`;
+            }
+          } catch {
+            // offline fallback cleanly
+          }
+        }
         const qwenRes = await queryLocalLmStudio({
-          prompt: agent.prompt,
+          prompt: localPrompt,
           baseUrl: settings.lmStudioBaseUrl,
           model: settings.lmStudioModel,
         });
@@ -299,6 +311,12 @@ export class BackgroundAgentManager extends EventEmitter {
           apiKey,
           question: agent.prompt,
           model: settings.deepThinkerModel || 'gemini-4-neon',
+          externalConfig: {
+            provider: settings.externalProvider,
+            baseUrl: settings.externalBaseUrl,
+            apiKey: this.settingsStore.getExternalApiKey(),
+            model: settings.externalModel,
+          },
         });
         answer = deepRes.answer;
         this.emit('metric', { type: 'deep-think', amount: 1 });

@@ -20,7 +20,7 @@
   };
 
   const PALETTES = {
-    idle: { c1: [40, 226, 168], c2: [24, 154, 198], c3: [120, 255, 214], glow: [48, 220, 175] },
+    idle: { c1: [168, 192, 226], c2: [104, 124, 164], c3: [224, 236, 255], glow: [158, 184, 222] },
     connecting: { c1: [120, 195, 255], c2: [150, 120, 255], c3: [180, 235, 255], glow: [130, 190, 255] },
     listening: { c1: [42, 250, 176], c2: [38, 195, 255], c3: [138, 255, 220], glow: [48, 245, 190] },
     thinking: { c1: [176, 108, 255], c2: [255, 118, 208], c3: [215, 180, 255], glow: [186, 112, 255] },
@@ -77,7 +77,7 @@
     }
 
     setTheme(themeName) {
-      const t = THEME_IDLE[themeName] || THEME_IDLE.emerald;
+      const t = THEME_IDLE[themeName] || THEME_IDLE.slate;
       PALETTES.idle = { c1: [...t.c1], c2: [...t.c2], c3: [...t.c3], glow: [...t.glow] };
     }
 

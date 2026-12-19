@@ -168,21 +168,107 @@ export async function searchLiveWeb(options: {
   };
 }
 
+export async function askExternalOpenAiCompatible(options: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  question: string;
+  imageBase64?: string;
+  clipboardText?: string;
+}): Promise<DeepThinkResult> {
+  const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const textPrompt = options.clipboardText
+    ? `${options.question}\n\n[User Clipboard Context]:\n${options.clipboardText}`
+    : options.question;
+
+  const userContent: unknown = options.imageBase64
+    ? [
+        { type: 'text', text: textPrompt },
+        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${options.imageBase64}` } },
+      ]
+    : textPrompt;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${options.apiKey}`,
+  };
+  if (cleanUrl.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = 'https://github.com/FriedSushi87/mr-handy';
+    headers['X-Title'] = 'Mr. Handy Desktop Butler';
+  }
+
+  const res = await fetch(`${cleanUrl}/chat/completions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: options.model || 'anthropic/claude-sonnet-4',
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You are Mr. Handy’s deep reasoning specialist engine. Return a clear, accurate, well-structured answer with a crisp executive takeaway at the top.',
+        },
+        { role: 'user', content: userContent },
+      ],
+      temperature: 0.4,
+    }),
+    signal: AbortSignal.timeout(90_000),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`External provider HTTP ${res.status}: ${errBody.slice(0, 260)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    model?: string;
+  };
+  const answer = (data?.choices?.[0]?.message?.content || '').trim();
+  if (!answer) throw new Error('External provider returned an empty response.');
+  return {
+    answer,
+    modelUsed: `${data?.model || options.model} (External • Untested)`,
+  };
+}
+
 /**
  * Escalates hard reasoning, math, code architecture, or deep-dive questions upward
- * to Google's frontier models (gemini-4-carbon or gemini-4-neon).
+ * to Google's frontier models (gemini-4-carbon / gemini-4-neon) or an optional external OpenRouter/OpenAI provider.
  */
 export async function askDeepThinker(options: {
   apiKey: string;
   question: string;
-  model?: 'gemini-4-carbon' | 'gemini-4-neon';
+  model?: 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
   imageBase64?: string;
   clipboardText?: string;
+  externalConfig?: {
+    provider: string;
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+  };
 }): Promise<DeepThinkResult> {
+  if (
+    options.model === 'external' &&
+    options.externalConfig &&
+    options.externalConfig.provider !== 'none' &&
+    options.externalConfig.apiKey
+  ) {
+    return askExternalOpenAiCompatible({
+      baseUrl: options.externalConfig.baseUrl,
+      apiKey: options.externalConfig.apiKey,
+      model: options.externalConfig.model,
+      question: options.question,
+      imageBase64: options.imageBase64,
+      clipboardText: options.clipboardText,
+    });
+  }
+
   const genaiMod = await loadGenAI();
   const ai = new genaiMod.GoogleGenAI({ apiKey: options.apiKey });
 
-  const primaryModel = options.model || 'gemini-4-carbon';
+  const primaryModel = options.model === 'gemini-4-neon' ? 'gemini-4-neon' : 'gemini-4-carbon';
   const fallbackModel = primaryModel === 'gemini-4-carbon' ? 'gemini-4-neon' : 'gemini-4-carbon';
 
   const parts: Array<Record<string, unknown>> = [

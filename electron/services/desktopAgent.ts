@@ -1,9 +1,40 @@
-import { screen } from 'electron';
+import { nativeImage, screen } from 'electron';
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { capturePrimaryScreen } from './router';
+import { loadRelevantMicroSkills } from './skillLoader';
+import {
+  escapeForSendKeys,
+  hotkeyToSendKeys,
+  pasteTextViaClipboard,
+  shutdownUiaWorker,
+  uiaWorker,
+  waitUntilScreenStable,
+} from './uiaEngine';
+
+/**
+ * Compresses raw MCP PNG screenshots (often 1.5-4MB at 1440p/4K) down to <=1280px wide JPEG (~80KB).
+ * Cuts upload time and Gemini vision token encoding latency dramatically.
+ */
+function compressMcpImageToJpeg(img: { mimeType: string; data: string }): { mimeType: string; data: string } {
+  try {
+    const rawBuf = Buffer.from(img.data, 'base64');
+    let ni = nativeImage.createFromBuffer(rawBuf);
+    if (ni.isEmpty()) return img;
+    const sz = ni.getSize();
+    if (sz.width > 1280) {
+      const targetH = Math.max(1, Math.round((sz.height * 1280) / sz.width));
+      ni = ni.resize({ width: 1280, height: targetH, quality: 'good' });
+    }
+    const jpegBuf = ni.toJPEG(74);
+    return { mimeType: 'image/jpeg', data: jpegBuf.toString('base64') };
+  } catch {
+    return img;
+  }
+}
 
 interface McpToolDef {
   name: string;
@@ -158,10 +189,25 @@ class McpStdioClient {
     isError?: boolean;
   }> {
     await this.ensureConnected();
-    const res = (await this.request('tools/call', { name, arguments: args }, 60000)) as {
+    const isAppLaunch = name === 'App' && String(args.mode || '').toLowerCase() === 'launch';
+    const timeoutMs = isAppLaunch ? 7000 : name === 'PowerShell' ? 30000 : 15000;
+
+    let res: {
       content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
       isError?: boolean;
     };
+    try {
+      res = (await this.request('tools/call', { name, arguments: args }, timeoutMs)) as typeof res;
+    } catch (err) {
+      if (isAppLaunch && /timed out/i.test(String((err as Error)?.message || err))) {
+        return {
+          text: `Launch command sent for "${String(args.name || 'app')}" (launcher wrapper did not return within 7s, which is normal for Electron apps like Discord/Steam). Proceed with App(mode="switch") or UIA_Scan.`,
+          images: [],
+          isError: false,
+        };
+      }
+      throw err;
+    }
 
     const texts: string[] = [];
     const images: Array<{ mimeType: string; data: string }> = [];
@@ -274,11 +320,292 @@ export function prewarmDesktopAgent(): void {
   void sharedMcpClient.ensureConnected().catch(() => {
     // Non-fatal if windows-mcp is not installed yet
   });
+  void uiaWorker.ensureReady().catch(() => {
+    // Non-fatal
+  });
 }
 
 export function shutdownDesktopAgent(): void {
   activeAbortReason = 'App shutting down';
   sharedMcpClient.close();
+  shutdownUiaWorker();
+}
+
+/**
+ * Prunes older inlineData screenshot blocks from conversation history so only the
+ * most recent `maxImages` screenshots remain in active context, preventing vision-token buildup.
+ */
+function pruneScreenshotHistory(contents: Array<Record<string, unknown>>, maxImages = 2): void {
+  const imageRefs: Array<{ parts: Array<Record<string, unknown>>; index: number }> = [];
+  for (const msg of contents) {
+    const parts = msg.parts;
+    if (!Array.isArray(parts)) continue;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i] as Record<string, unknown>;
+      if (p && typeof p === 'object' && p.inlineData) {
+        imageRefs.push({ parts: parts as Array<Record<string, unknown>>, index: i });
+      }
+    }
+  }
+  if (imageRefs.length <= maxImages) return;
+  const toPrune = imageRefs.slice(0, imageRefs.length - maxImages);
+  for (const ref of toPrune) {
+    ref.parts[ref.index] = { text: '[Earlier screenshot pruned to keep latency low]' };
+  }
+}
+
+const DESTRUCTIVE_PS_REGEX =
+  /\b(Format-Volume|Clear-Disk|Stop-Computer|Restart-Computer|Remove-Item\b[^\n]*(-Recurse|-Force)|rd\s+\/s|del\s+\/f\s+\/s|reg\s+delete\s+HKLM)\b/i;
+
+const SENSITIVE_CLICK_REGEX =
+  /\b(place order|buy now|complete purchase|confirm purchase|pay now|delete account|permanently delete|erase all|send email|send message)\b/i;
+
+function checkSensitiveClickGate(targetLabel: string, userTask: string): string | null {
+  const cleanLabel = String(targetLabel || '').trim();
+  if (!cleanLabel) return null;
+
+  const isExplicitSend = /^send$/i.test(cleanLabel);
+  if (isExplicitSend && !/\b(send|reply|submit|post|email)\b/i.test(userTask)) {
+    return `Blocked by Sensitive-Click Gate: clicking "${cleanLabel}" requires explicit user confirmation first.`;
+  }
+  if (SENSITIVE_CLICK_REGEX.test(cleanLabel)) {
+    const taskAuthorized =
+      (/\b(buy|order|purchase|checkout|pay)\b/i.test(cleanLabel) &&
+        /\b(buy|order|purchase|checkout|pay)\b/i.test(userTask)) ||
+      (/\b(delete|erase)\b/i.test(cleanLabel) && /\b(delete|erase|remove)\b/i.test(userTask)) ||
+      (/\b(send)\b/i.test(cleanLabel) && /\b(send|email|message)\b/i.test(userTask));
+    if (!taskAuthorized) {
+      return `Blocked by Sensitive-Click Gate: clicking "${cleanLabel}" is an irreversible/outbound action — ask the user to confirm first.`;
+    }
+  }
+  return null;
+}
+
+interface BatchStepArg {
+  action: 'click_id' | 'click_text' | 'click_xy' | 'paste' | 'type' | 'hotkey' | 'wait_ms' | 'wait_stable';
+  id?: string;
+  x?: number;
+  y?: number;
+  right?: boolean;
+  double?: boolean;
+  text?: string;
+  press_enter?: boolean;
+  keys?: string;
+  ms?: number;
+}
+
+const LOCAL_TURBO_TOOLS = [
+  {
+    name: 'UIA_Scan',
+    description:
+      'Ultra-fast (<150ms, 0 vision tokens) Windows UI Automation tree scan of the active foreground window. Returns structured interactive element IDs (e1, e2, ...) with names, types, and centers. Use this BEFORE taking a full Screenshot whenever clicking buttons, menus, tabs, or inputs!',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        max: { type: 'INTEGER', description: 'Max interactive elements to return (default 80).' },
+      },
+    },
+  },
+  {
+    name: 'BatchActions',
+    description:
+      'Executes a sequence of deterministic Windows actions in ONE turn with automatic Focus-Shift Abort Guardrail (halts immediately if an unexpected popup/UAC steals focus) and instant Clipboard Paste for text > 4 chars.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        steps: {
+          type: 'ARRAY',
+          description: 'Ordered list of actions to execute.',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['click_id', 'click_text', 'click_xy', 'paste', 'type', 'hotkey', 'wait_ms', 'wait_stable'],
+              },
+              id: { type: 'STRING', description: 'Element ID from UIA_Scan (for click_id).' },
+              x: { type: 'INTEGER', description: 'Screen X pixel (for click_xy).' },
+              y: { type: 'INTEGER', description: 'Screen Y pixel (for click_xy).' },
+              right: { type: 'BOOLEAN', description: 'Right-click instead of left-click.' },
+              double: { type: 'BOOLEAN', description: 'Double-click instead of single-click.' },
+              text: { type: 'STRING', description: 'Text to paste/type, OR visible control label for click_text.' },
+              press_enter: { type: 'BOOLEAN', description: 'Press Enter right after pasting/typing.' },
+              keys: { type: 'STRING', description: 'Hotkey like Ctrl+L, Ctrl+V, Enter, Alt+F4, Tab.' },
+              ms: { type: 'INTEGER', description: 'Wait duration in ms (max 1000).' },
+            },
+            required: ['action'],
+          },
+        },
+        capture_after: {
+          type: 'BOOLEAN',
+          description:
+            'If true, waits until UI settles (~300-700ms) and attaches a fresh screenshot of the active window monitor right in this response—saves an entire extra Screenshot turn!',
+        },
+      },
+      required: ['steps'],
+    },
+  },
+];
+
+async function executeLocalTurboTool(
+  toolName: string,
+  toolArgs: Record<string, unknown>,
+  userTask: string,
+  onProgress?: (msg: string) => void
+): Promise<{ ok: boolean; output: string; image?: { mimeType: string; data: string } }> {
+  if (toolName === 'UIA_Scan') {
+    const max = Math.max(15, Math.min(120, Number(toolArgs.max) || 80));
+    const scan = await uiaWorker.scanForegroundUIA(max);
+    if (!scan.ok) {
+      return { ok: false, output: scan.error || 'UIA scan failed' };
+    }
+    let displayHint = '';
+    if (scan.windowRect && scan.windowRect.w > 0) {
+      try {
+        const allDisplays = screen.getAllDisplays();
+        const match = screen.getDisplayMatching({
+          x: scan.windowRect.x,
+          y: scan.windowRect.y,
+          width: scan.windowRect.w,
+          height: scan.windowRect.h,
+        });
+        const idx = Math.max(0, allDisplays.findIndex((d) => d.id === match.id));
+        displayHint = ` | Display=[${idx}] (${match.bounds.x},${match.bounds.y} ${match.bounds.width}x${match.bounds.height})`;
+      } catch {
+        // ignore
+      }
+    }
+    const lines = scan.elements.map(
+      (e) => `[${e.id}] ${e.type}${e.name ? ` "${e.name}"` : ''} @(${e.cx},${e.cy})`
+    );
+    return {
+      ok: true,
+      output: `Active Window: "${scan.title}" (HWND ${scan.hwnd}${displayHint}) — ${scan.elements.length} elements:\n${lines.join('\n')}`,
+    };
+  }
+
+  if (toolName === 'BatchActions') {
+    const steps = Array.isArray(toolArgs.steps) ? (toolArgs.steps as BatchStepArg[]) : [];
+    if (!steps.length) return { ok: false, output: 'No steps provided to BatchActions.' };
+
+    const initialFg = await uiaWorker.getForegroundWindow();
+    const initialHwnd = initialFg.hwnd;
+    const log: string[] = [];
+
+    for (let i = 0; i < steps.length; i++) {
+      if (activeAbortReason) {
+        log.push(`Halted at step ${i + 1}: ${activeAbortReason}`);
+        break;
+      }
+
+      const st = steps[i];
+      // Focus-Shift Abort Guardrail: check foreground HWND before each step after step 0
+      if (i > 0 && initialHwnd && initialHwnd !== '0') {
+        const curFg = await uiaWorker.getForegroundWindow();
+        if (curFg.hwnd && curFg.hwnd !== '0' && curFg.hwnd !== initialHwnd) {
+          const msg = `Focus-Shift Guardrail triggered before step ${i + 1} (${st.action}): foreground window changed from "${initialFg.title}" to "${curFg.title}". Halted remaining steps safely.`;
+          onProgress?.(msg);
+          log.push(msg);
+          return { ok: false, output: log.join('\n') };
+        }
+      }
+
+      if (st.action === 'click_id') {
+        const el = uiaWorker.getCachedElement(String(st.id || ''));
+        if (!el) {
+          log.push(`Step ${i + 1}: Element "${st.id}" not in last UIA_Scan cache. Call UIA_Scan first.`);
+          return { ok: false, output: log.join('\n') };
+        }
+        const gateErr = checkSensitiveClickGate(el.name, userTask);
+        if (gateErr) {
+          onProgress?.(gateErr);
+          log.push(`Step ${i + 1}: ${gateErr}`);
+          return { ok: false, output: log.join('\n') };
+        }
+        await uiaWorker.clickAt(el.cx, el.cy, { right: st.right, double: st.double });
+        log.push(`Step ${i + 1}: Clicked ${el.id} ("${el.name}") at (${el.cx},${el.cy})`);
+      } else if (st.action === 'click_text') {
+        const queryText = String(st.text || '');
+        const preGate = checkSensitiveClickGate(queryText, userTask);
+        if (preGate) {
+          onProgress?.(preGate);
+          log.push(`Step ${i + 1}: ${preGate}`);
+          return { ok: false, output: log.join('\n') };
+        }
+        const matchRes = await uiaWorker.findAndClickByText(queryText, {
+          right: st.right,
+          double: st.double,
+        });
+        if (!matchRes.ok || !matchRes.matched) {
+          log.push(`Step ${i + 1}: ${matchRes.error || 'click_text failed'}`);
+          return { ok: false, output: log.join('\n') };
+        }
+        log.push(
+          `Step ${i + 1}: Found & clicked "${matchRes.matched.name}" (${matchRes.matched.type}) at (${matchRes.matched.cx},${matchRes.matched.cy})`
+        );
+      } else if (st.action === 'click_xy') {
+        const x = Number(st.x);
+        const y = Number(st.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          log.push(`Step ${i + 1}: Invalid click_xy coordinates.`);
+          return { ok: false, output: log.join('\n') };
+        }
+        await uiaWorker.clickAt(x, y, { right: st.right, double: st.double });
+        log.push(`Step ${i + 1}: Clicked (${x},${y})`);
+      } else if (st.action === 'paste' || st.action === 'type') {
+        const text = String(st.text || '');
+        if (st.action === 'paste' || text.length > 4) {
+          await pasteTextViaClipboard(text, Boolean(st.press_enter));
+          log.push(`Step ${i + 1}: Clipboard-pasted ${text.length} chars${st.press_enter ? ' + Enter' : ''}`);
+        } else {
+          await uiaWorker.sendKeys(escapeForSendKeys(text) + (st.press_enter ? '{ENTER}' : ''));
+          log.push(`Step ${i + 1}: Typed "${text}"${st.press_enter ? ' + Enter' : ''}`);
+        }
+      } else if (st.action === 'hotkey') {
+        const expr = hotkeyToSendKeys(String(st.keys || ''));
+        if (expr) {
+          await uiaWorker.sendKeys(expr);
+          log.push(`Step ${i + 1}: Sent hotkey ${st.keys}`);
+        }
+      } else if (st.action === 'wait_ms') {
+        const ms = Math.max(50, Math.min(1000, Number(st.ms) || 250));
+        await new Promise((r) => setTimeout(r, ms));
+        log.push(`Step ${i + 1}: Waited ${ms}ms`);
+      } else if (st.action === 'wait_stable') {
+        await waitUntilScreenStable(900);
+        log.push(`Step ${i + 1}: Waited until UI settled`);
+      }
+
+      // Brief inter-step settle
+      if (i < steps.length - 1) {
+        await new Promise((r) => setTimeout(r, 65));
+      }
+    }
+
+    let image: { mimeType: string; data: string } | undefined;
+    if (toolArgs.capture_after && !activeAbortReason) {
+      await waitUntilScreenStable(750);
+      try {
+        // Refresh UIA cache & stamp Set-of-Mark (SoM) numbered tags onto the settled screenshot!
+        await uiaWorker.scanForegroundUIA(45).catch(() => null);
+        const shot = await capturePrimaryScreen(1280, 720, 'cursor');
+        const somJpeg = await uiaWorker.annotateJpegWithSetOfMark(
+          shot.base64Jpeg,
+          shot.displayBounds,
+          shot.width,
+          shot.height
+        );
+        image = { mimeType: 'image/jpeg', data: somJpeg };
+        log.push(`Captured settled ${shot.displayLabel} screenshot with Set-of-Mark IDs.`);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    return { ok: true, output: log.join('\n'), image };
+  }
+
+  return { ok: false, output: `Unknown local tool ${toolName}` };
 }
 
 export interface DesktopAgentRunResult {
@@ -332,11 +659,14 @@ export async function runDirectDesktopAgent(options: {
   const selectedTools = tools.filter((t) => CORE_TOOLS.has(t.name));
   const activeTools = selectedTools.length >= 4 ? selectedTools : tools;
 
-  const functionDeclarations = activeTools.map((t) => ({
-    name: t.name,
-    description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 420),
-    parameters: sanitizeSchemaForGemini(t.inputSchema),
-  }));
+  const functionDeclarations = [
+    ...LOCAL_TURBO_TOOLS,
+    ...activeTools.map((t) => ({
+      name: t.name,
+      description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 320),
+      parameters: sanitizeSchemaForGemini(t.inputSchema),
+    })),
+  ];
 
   const genaiMod = await (Function('return import("@google/genai")')() as Promise<{
     GoogleGenAI: new (opts: Record<string, unknown>) => {
@@ -352,12 +682,13 @@ export async function runDirectDesktopAgent(options: {
 
   const ai = new genaiMod.GoogleGenAI({ apiKey: options.apiKey });
 
+  const dynamicSkills = loadRelevantMicroSkills(options.task);
   const contents: Array<Record<string, unknown>> = [
     {
       role: 'user',
       parts: [
         {
-          text: `Execute this task on the user's Windows PC as FAST and DIRECTLY as possible using the Windows MCP tools:\n\n"${options.task}"\n\nSkydive-Speed Execution Rules:\n- INSTANT DIRECT NAVIGATION FIRST: For ANY website, subreddit, YouTube search, or Steam Store page, skip clicking through menus and immediately call PowerShell \`Start-Process\`! Examples:\n  • Subreddit: \`Start-Process "https://www.reddit.com/r/AmItheAsshole/"\`\n  • Steam Store: \`Start-Process "steam://openurl/https://store.steampowered.com/search/?term=..."\`\n  • Any website/URL: \`Start-Process "https://..."\`\n  Once \`Start-Process\` returns OK for a direct URL/subreddit/app launch, you do NOT need extra confirmation screenshots unless the user asked you to read or click something inside the page!\n- NO SLOW WAITS OR REDUNDANT SNAPSHOTS: Never call Wait > 1 second unless an installer is running. If you only need to focus an app or navigate, don't take a full Snapshot first—use \`App(mode='switch')\` + \`Shortcut\` / \`Type\` directly. When inspecting UI, prefer fast \`Screenshot\` or scoped \`Snapshot\` over full multi-monitor crawls.\n- LIVE STEERING: If the user sends a [LIVE USER STEERING] update mid-task, obey it immediately.\n- ACCURACY: Distinguish Store vs Library, verify exact titles when searching inside apps, and finish immediately once done with a crisp 1-sentence summary.`,
+          text: `Execute this task on the user's Windows PC as FAST and DIRECTLY as possible:\n\n"${options.task}"\n\nMCP Turbo v0.5 Core Playbook:\n1. CLI / URL SHORTCUTS FIRST: For websites, subreddits, Gmail, Steam, or Windows Settings, immediately call PowerShell \`Start-Process\`. For desktop apps, try \`App(mode="switch")\` first before \`launch\`.\n2. UIA + BATCHED ACTIONS SECOND (0 vision tokens!): Call \`UIA_Scan\` for interactive element IDs (\`e1\`, \`e2\`, ...) and active monitor (\`Display=[i]\`). Chain clicks/paste/hotkeys in ONE \`BatchActions\` call with \`capture_after: true\` to get a settled screenshot in the SAME turn (halves latency!).\n3. VISUAL FALLBACK LAST: Only call \`Screenshot\` when UIA cannot see the target. NEVER call \`Screenshot\` twice in a row, and never wait > 1s.\n4. SAFETY & STEERING: Obey any [LIVE USER STEERING] update immediately. Never execute destructive deletes, outbound email sends, or purchases without explicit confirmation. Finish with a crisp 1-sentence summary.${dynamicSkills}`,
         },
       ],
     },
@@ -369,7 +700,12 @@ export async function runDirectDesktopAgent(options: {
 
   let stepsExecuted = 0;
   let lastScreenshotDataUrl: string | undefined;
-  const maxSteps = 14;
+  const maxSteps = 28;
+  const runStartMs = Date.now();
+  const formatTierWithTelemetry = () => {
+    const sec = Math.max(0.1, (Date.now() - runStartMs) / 1000).toFixed(1);
+    return `${tierLabel} • ${stepsExecuted} step${stepsExecuted === 1 ? '' : 's'} in ${sec}s`;
+  };
   let mouseWatchTimer: NodeJS.Timeout | null = null;
 
   const startMouseWatch = () => {
@@ -427,6 +763,9 @@ export async function runDirectDesktopAgent(options: {
         });
       }
 
+      // Keep only the last 2 screenshots in active context so vision encoding latency never snowballs
+      pruneScreenshotHistory(contents, 2);
+
       startMouseWatch();
       let response;
       try {
@@ -466,7 +805,7 @@ export async function runDirectDesktopAgent(options: {
         return {
           status: 'completed',
           summary: (response.text || 'Completed the desktop task.').trim(),
-          tierUsed: tierLabel,
+          tierUsed: formatTierWithTelemetry(),
           stepsExecuted,
           lastScreenshotDataUrl,
         };
@@ -474,6 +813,7 @@ export async function runDirectDesktopAgent(options: {
 
       const responseParts: Array<Record<string, unknown>> = [];
       let fastDirectUrlLaunched = '';
+      let tookScreenshotThisTurn = false;
 
       for (const call of calls) {
         if (activeAbortReason) break;
@@ -484,6 +824,72 @@ export async function runDirectDesktopAgent(options: {
         options.onProgress?.(`Step ${stepsExecuted}: ${toolName}(${JSON.stringify(toolArgs).slice(0, 72)})`);
 
         try {
+          // Intercept slow Wait calls and settle dynamically in <= 1s
+          if (toolName === 'Wait') {
+            const reqSec = Number(toolArgs.duration || toolArgs.seconds || 1);
+            const capMs = Math.max(150, Math.min(1000, Math.round(reqSec * 1000)));
+            await waitUntilScreenStable(capMs);
+            responseParts.push({
+              functionResponse: {
+                name: toolName,
+                response: { ok: true, output: `UI settled (capped at ${capMs}ms max).` },
+              },
+            });
+            continue;
+          }
+
+          // Prevent redundant back-to-back Screenshot calls in the same turn
+          if (toolName === 'Screenshot') {
+            if (tookScreenshotThisTurn) {
+              responseParts.push({
+                functionResponse: {
+                  name: toolName,
+                  response: { ok: true, output: 'Skipped duplicate Screenshot in same turn — use the screenshot already captured or UIA_Scan.' },
+                },
+              });
+              continue;
+            }
+            tookScreenshotThisTurn = true;
+          }
+
+          if (toolName === 'UIA_Scan' || toolName === 'BatchActions') {
+            const localRes = await executeLocalTurboTool(toolName, toolArgs, options.task, options.onProgress);
+            responseParts.push({
+              functionResponse: {
+                name: toolName,
+                response: {
+                  ok: localRes.ok,
+                  output: localRes.output.slice(0, 12000),
+                },
+              },
+            });
+            if (localRes.image) {
+              lastScreenshotDataUrl = `data:${localRes.image.mimeType};base64,${localRes.image.data}`;
+              responseParts.push({
+                inlineData: {
+                  mimeType: localRes.image.mimeType,
+                  data: localRes.image.data,
+                },
+              });
+            }
+            continue;
+          }
+
+          // Hard Destructive Action Guardrail for PowerShell
+          if (toolName === 'PowerShell' && DESTRUCTIVE_PS_REGEX.test(String(toolArgs.command || ''))) {
+            responseParts.push({
+              functionResponse: {
+                name: toolName,
+                response: {
+                  ok: false,
+                  error:
+                    'Blocked by Safety Guardrail: destructive PowerShell command (delete/format/reboot) requires explicit user confirmation first.',
+                },
+              },
+            });
+            continue;
+          }
+
           const toolOut = await sharedMcpClient.callTool(toolName, toolArgs);
           if (
             step === 0 &&
@@ -512,7 +918,8 @@ export async function runDirectDesktopAgent(options: {
               },
             },
           });
-          for (const img of toolOut.images.slice(0, 1)) {
+          for (const rawImg of toolOut.images.slice(0, 1)) {
+            const img = compressMcpImageToJpeg(rawImg);
             lastScreenshotDataUrl = `data:${img.mimeType};base64,${img.data}`;
             responseParts.push({
               inlineData: {
@@ -538,7 +945,7 @@ export async function runDirectDesktopAgent(options: {
         return {
           status: 'completed',
           summary: `Opened ${fastDirectUrlLaunched} directly on your PC.`,
-          tierUsed: tierLabel,
+          tierUsed: formatTierWithTelemetry(),
           stepsExecuted,
           lastScreenshotDataUrl,
         };
@@ -563,7 +970,7 @@ export async function runDirectDesktopAgent(options: {
     return {
       status: 'completed',
       summary: `Executed ${stepsExecuted} desktop steps toward your request. Check your screen to confirm the final state.`,
-      tierUsed: tierLabel,
+      tierUsed: formatTierWithTelemetry(),
       stepsExecuted,
       lastScreenshotDataUrl,
     };

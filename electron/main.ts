@@ -32,10 +32,13 @@ import {
 import { ScreenOverlayManager } from './services/overlayManager';
 import {
   capturePrimaryScreen,
+  captureSmartEyeFrame,
   handoffToAntigravity,
   listAvailableDisplays,
   queryLocalLmStudio,
   readClipboardSnapshot,
+  resetSmartEyeCache,
+  searchDuckDuckGoFree,
   testGeminiApiKey,
 } from './services/router';
 import {
@@ -47,6 +50,8 @@ import {
 } from './services/scanner';
 import { locateScreenAnnotations } from './services/screenAnnotator';
 import { PersistedChatEntry, SettingsStore } from './services/settingsStore';
+import { checkForGithubUpdate } from './services/updater';
+import { LocalWakeWordEngine } from './services/wakeWord';
 
 type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
 
@@ -57,6 +62,7 @@ let overlayManager: ScreenOverlayManager;
 let agentManager: BackgroundAgentManager;
 let liveManager: GeminiLiveManager;
 let globalPtt: GlobalWindowsPtt;
+let wakeWord: LocalWakeWordEngine;
 let currentViewMode: WindowViewMode = 'orb';
 const recentErrors: string[] = [];
 
@@ -149,6 +155,15 @@ function startGlobalPttWatcher(requested?: string): { ok: boolean; shortcut: str
   return { ok, shortcut: acc };
 }
 
+function syncWakeWordSetting() {
+  const raw = settingsStore.getRaw();
+  if (raw.wakeWordEnabled) {
+    wakeWord.start(raw.wakeWordPhrase || 'Hey Handy');
+  } else {
+    wakeWord.stop();
+  }
+}
+
 function applyStartupSetting(enabled: boolean) {
   try {
     app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
@@ -183,6 +198,7 @@ function createWindow() {
     title: '',
     icon: fs.existsSync(icoPath) ? icoPath : undefined,
     frame: false,
+    titleBarStyle: 'hidden',
     transparent: true,
     alwaysOnTop: true,
     resizable: false,
@@ -331,6 +347,16 @@ function wireLiveEvents() {
     }
     sendToRenderer('aura:interrupted');
   });
+
+  wakeWord.on('wake', (info: { phrase: string; confidence: number }) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show();
+      sendToRenderer('aura:wake-triggered', info);
+    }
+  });
+  wakeWord.on('error', (errMsg: string) => {
+    recordError(`WakeWord: ${errMsg}`);
+  });
 }
 
 function registerIpc() {
@@ -380,8 +406,14 @@ function registerIpc() {
     if (typeof patch.avatarSize === 'string' && currentViewMode === 'orb') {
       setWindowViewMode('orb');
     }
+    if (typeof patch.wakeWordEnabled === 'boolean' || typeof patch.wakeWordPhrase === 'string') {
+      syncWakeWordSetting();
+    }
     return updated;
   });
+
+  ipcMain.handle('system:check-update', () => checkForGithubUpdate());
+  ipcMain.on('wake:set-paused', (_e, paused: boolean) => wakeWord?.setPaused(Boolean(paused)));
 
   ipcMain.handle('system:get-hotkey-status', () => globalPtt.getStatus());
   ipcMain.handle('system:list-displays', () => listAvailableDisplays());
@@ -469,10 +501,12 @@ function registerIpc() {
 
   // Gemini 4 Live session controls
   ipcMain.handle('live:connect', async () => {
+    resetSmartEyeCache();
     await liveManager.connect();
     return { connected: true };
   });
   ipcMain.handle('live:disconnect', () => {
+    resetSmartEyeCache();
     liveManager.disconnect();
     return { connected: false };
   });
@@ -483,13 +517,22 @@ function registerIpc() {
   ipcMain.on('live:audio-end', () => liveManager.sendAudioStreamEnd());
 
   ipcMain.handle('ai:deep-think', async (_e, question: string) => {
-    const apiKey = settingsStore.getGeminiApiKey();
-    if (!apiKey) throw new Error('Gemini Studio API key is required for Deep Thinker.');
     const raw = settingsStore.getRaw();
+    const apiKey = settingsStore.getGeminiApiKey();
+    const useExternal = raw.deepThinkerModel === 'external' && raw.externalProvider !== 'none';
+    if (!useExternal && !apiKey) {
+      throw new Error('Gemini Studio API key is required for Deep Thinker.');
+    }
     const res = await askDeepThinker({
       apiKey,
       question,
       model: raw.deepThinkerModel || 'gemini-4-carbon',
+      externalConfig: {
+        provider: raw.externalProvider,
+        baseUrl: raw.externalBaseUrl,
+        apiKey: settingsStore.getExternalApiKey(),
+        model: raw.externalModel,
+      },
     });
     sendToRenderer('aura:metric', { type: 'deep-think', amount: 1 });
     return res;
@@ -501,9 +544,13 @@ function registerIpc() {
   });
   ipcMain.handle('live:send-screen-frame', async () => {
     if (!liveManager.isConnected()) return { ok: false };
-    const shot = await capturePrimaryScreen(1024, 576, settingsStore.getRaw().monitorMode);
-    liveManager.sendVideoFrame(shot.base64Jpeg);
-    return { ok: true, width: shot.width, height: shot.height };
+    const raw = settingsStore.getRaw();
+    const res = await captureSmartEyeFrame(raw.monitorMode, raw.smartEyeDiff !== false);
+    if (res.skippedUnchanged || !res.shot) {
+      return { ok: true, skippedUnchanged: true };
+    }
+    liveManager.sendVideoFrame(res.shot.base64Jpeg);
+    return { ok: true, skippedUnchanged: false, width: res.shot.width, height: res.shot.height };
   });
   ipcMain.handle(
     'live:resolve-approval',
@@ -696,10 +743,30 @@ function registerIpc() {
       }
 
       let effectivePrompt = prompt;
+      let freeWebSources: Array<{ title: string; url: string }> = [];
       if (/\b(clipboard|what i copied|copied text)\b/.test(lower)) {
         const clip = readClipboardSnapshot();
         if (clip.text) {
           effectivePrompt = `${prompt}\n\n[User Clipboard Content]:\n${clip.text}`;
+        }
+      }
+
+      // $0 Free Web Search for Local Qwen4 (no Gemini credits or LM Studio plugins needed!)
+      const wantsFreeWeb =
+        settings.localQwenWebSearch !== false &&
+        /\b(search|look up|online|internet|latest|current|news|today|weather|price|cost|deal|deals|score|release date|who won|top 10)\b/.test(
+          lower
+        );
+      if (wantsFreeWeb) {
+        try {
+          sendToRenderer('aura:status', 'Searching web ($0 DuckDuckGo for Local Qwen)…');
+          const ddg = await searchDuckDuckGoFree(prompt);
+          if (ddg.contextText) {
+            freeWebSources = ddg.sources;
+            effectivePrompt = `${effectivePrompt}\n\n[Live Web Search Snippets ($0 DuckDuckGo)]:\n${ddg.contextText}\n\nUse these live search results to give a concise, accurate answer.`;
+          }
+        } catch {
+          // Graceful offline fallback if truly disconnected from the internet
         }
       }
 
@@ -730,9 +797,12 @@ function registerIpc() {
 
       return {
         text: reply.text,
-        source: `Local ${reply.model} ($0)`,
+        source: freeWebSources.length
+          ? `Local ${reply.model} + $0 Web Search`
+          : `Local ${reply.model} ($0)`,
         routedTo: 'lmstudio',
         imageDataUrl: shotDataUrl,
+        links: freeWebSources.length ? freeWebSources : undefined,
       };
     }
   );
@@ -745,12 +815,23 @@ app.whenReady().then(() => {
   agentManager = new BackgroundAgentManager(settingsStore);
   liveManager = new GeminiLiveManager(settingsStore, overlayManager, agentManager);
   globalPtt = new GlobalWindowsPtt();
+  wakeWord = new LocalWakeWordEngine();
   wireLiveEvents();
   registerIpc();
   createWindow();
   setupTray();
   prewarmOfflineSpeech();
   prewarmDesktopAgent();
+  syncWakeWordSetting();
+
+  // Silent non-intrusive GitHub Releases update check 6s after boot
+  setTimeout(() => {
+    void checkForGithubUpdate().then((res) => {
+      if (res.ok && res.updateAvailable) {
+        sendToRenderer('aura:update-available', res);
+      }
+    });
+  }, 6000);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -759,6 +840,7 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => {
   globalPtt?.stop();
+  wakeWord?.stop();
   stopOfflineSpeech();
   shutdownDesktopAgent();
   agentManager?.shutdown();

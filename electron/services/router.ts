@@ -87,6 +87,213 @@ export async function capturePrimaryScreen(
   };
 }
 
+let lastSmartEyeSignature: Uint8Array | null = null;
+
+export function resetSmartEyeCache(): void {
+  lastSmartEyeSignature = null;
+}
+
+/**
+ * Smart Eye ROI & Dirty-Rect Pixel-Diff Capture (#6 & #7):
+ * Compares a 64x36 downsampled grid against the previous frame at a ~1.5% localized change threshold.
+ * - Skips uploading unchanged static screens (~80% fewer vision tokens!).
+ * - When only a localized area changes (<35% of screen, e.g. a popup/menu/dialog), crops to that
+ *   "Dirty Rect" with generous padding so Gemini Live receives a crisp, ultra-compact frame!
+ */
+export async function captureSmartEyeFrame(
+  monitorMode = 'cursor',
+  useDiff = true
+): Promise<{ skippedUnchanged: boolean; dirtyCrop?: boolean; shot?: ScreenCaptureResult }> {
+  const allDisplays = screen.getAllDisplays();
+  const primaryDisplay = screen.getPrimaryDisplay();
+
+  let targetDisplay = primaryDisplay;
+  if (monitorMode === 'cursor') {
+    const pt = screen.getCursorScreenPoint();
+    targetDisplay = screen.getDisplayNearestPoint(pt) || primaryDisplay;
+  } else if (monitorMode && monitorMode !== 'primary') {
+    const match = allDisplays.find((d) => String(d.id) === monitorMode);
+    if (match) targetDisplay = match;
+  }
+
+  const displayIdx = Math.max(0, allDisplays.findIndex((d) => d.id === targetDisplay.id));
+  const scale = targetDisplay.scaleFactor || 1;
+  const width = Math.min(1280, Math.round(targetDisplay.size.width * scale));
+  const height = Math.min(720, Math.round(targetDisplay.size.height * scale));
+
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width, height },
+  });
+  if (!sources.length) {
+    throw new Error('No screen sources available for capture.');
+  }
+
+  const chosen =
+    sources.find((s) => s.display_id === String(targetDisplay.id)) ||
+    sources[displayIdx] ||
+    sources[0];
+
+  let outputImage = chosen.thumbnail;
+  let dirtyCrop = false;
+
+  if (useDiff) {
+    try {
+      const GW = 64;
+      const GH = 36;
+      const tiny = chosen.thumbnail.resize({ width: GW, height: GH }).toBitmap();
+      const sig = new Uint8Array(tiny.buffer, tiny.byteOffset, tiny.byteLength);
+      if (lastSmartEyeSignature && lastSmartEyeSignature.length === sig.length) {
+        let changedCells = 0;
+        let minX = GW;
+        let minY = GH;
+        let maxX = -1;
+        let maxY = -1;
+        const totalCells = GW * GH;
+
+        for (let y = 0; y < GH; y++) {
+          for (let x = 0; x < GW; x++) {
+            const off = (y * GW + x) * 4;
+            const d =
+              Math.abs(sig[off] - lastSmartEyeSignature[off]) +
+              Math.abs(sig[off + 1] - lastSmartEyeSignature[off + 1]) +
+              Math.abs(sig[off + 2] - lastSmartEyeSignature[off + 2]);
+            if (d > 26) {
+              changedCells++;
+              if (x < minX) minX = x;
+              if (y < minY) minY = y;
+              if (x > maxX) maxX = x;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+
+        const changedRatio = changedCells / totalCells;
+        // Skip static frames (<1.2% localized pixels changed)
+        if (changedRatio < 0.012) {
+          return { skippedUnchanged: true };
+        }
+
+        // Dirty-Rect Crop: if a localized UI region (<32% of screen) changed, send padded crop
+        if (changedRatio < 0.32 && maxX >= minX && maxY >= minY) {
+          const fullSz = chosen.thumbnail.getSize();
+          const padX = Math.round(fullSz.width * 0.08);
+          const padY = Math.round(fullSz.height * 0.08);
+          const rx = Math.max(0, Math.floor((minX / GW) * fullSz.width) - padX);
+          const ry = Math.max(0, Math.floor((minY / GH) * fullSz.height) - padY);
+          const rx2 = Math.min(fullSz.width, Math.ceil(((maxX + 1) / GW) * fullSz.width) + padX);
+          const ry2 = Math.min(fullSz.height, Math.ceil(((maxY + 1) / GH) * fullSz.height) + padY);
+          const rw = rx2 - rx;
+          const rh = ry2 - ry;
+          if (rw >= 180 && rh >= 120 && rw * rh < fullSz.width * fullSz.height * 0.55) {
+            outputImage = chosen.thumbnail.crop({ x: rx, y: ry, width: rw, height: rh });
+            dirtyCrop = true;
+          }
+        }
+      }
+      lastSmartEyeSignature = new Uint8Array(sig);
+    } catch {
+      // fall through and send full frame
+    }
+  }
+
+  const jpegBuffer = outputImage.toJPEG(74);
+  const base64Jpeg = jpegBuffer.toString('base64');
+  const size = outputImage.getSize();
+
+  return {
+    skippedUnchanged: false,
+    dirtyCrop,
+    shot: {
+      base64Jpeg,
+      dataUrl: `data:image/jpeg;base64,${base64Jpeg}`,
+      width: size.width,
+      height: size.height,
+      displayLabel: `Monitor ${displayIdx + 1}${dirtyCrop ? ' (Dirty-Rect ROI)' : ''}`,
+      displayBounds: {
+        x: targetDisplay.bounds.x,
+        y: targetDisplay.bounds.y,
+        width: targetDisplay.bounds.width,
+        height: targetDisplay.bounds.height,
+      },
+    },
+  };
+}
+
+/**
+ * $0 Free Web Search for Local Qwen4 mode (uses DuckDuckGo HTML — zero API keys or Gemini credits!).
+ */
+export async function searchDuckDuckGoFree(query: string): Promise<{
+  contextText: string;
+  sources: Array<{ title: string; url: string }>;
+}> {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) return { contextText: '', sources: [] };
+
+  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      Accept: 'text/html',
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return { contextText: '', sources: [] };
+  const html = await res.text();
+
+  const decodeEntities = (s: string) =>
+    s
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const sources: Array<{ title: string; url: string }> = [];
+  const lines: string[] = [];
+
+  const titleRegex = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const snippetRegex = /<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+
+  const titles: Array<{ href: string; title: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = titleRegex.exec(html)) && titles.length < 5) {
+    let href = m[1];
+    const uddg = href.match(/uddg=([^&]+)/);
+    if (uddg) {
+      try {
+        href = decodeURIComponent(uddg[1]);
+      } catch {
+        // keep raw
+      }
+    }
+    if (/^https?:\/\//i.test(href)) {
+      titles.push({ href, title: decodeEntities(m[2]) });
+    }
+  }
+
+  const snippets: string[] = [];
+  while ((m = snippetRegex.exec(html)) && snippets.length < 5) {
+    snippets.push(decodeEntities(m[1]));
+  }
+
+  for (let i = 0; i < titles.length; i++) {
+    const t = titles[i];
+    const snip = snippets[i] || '';
+    sources.push({ title: t.title, url: t.href });
+    lines.push(`${i + 1}. ${t.title} (${t.href})${snip ? `\n   ${snip}` : ''}`);
+  }
+
+  return {
+    contextText: lines.join('\n'),
+    sources,
+  };
+}
+
 export function readClipboardSnapshot(): { text: string; hasImage: boolean } {
   const text = clipboard.readText()?.trim() || '';
   const img = clipboard.readImage();

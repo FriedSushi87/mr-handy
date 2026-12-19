@@ -1,8 +1,8 @@
-<p align="center">
+﻿<p align="center">
   <img src="build/icon.png" alt="Mr. Handy" width="140" />
 </p>
 
-<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.4)</h1>
+<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.5)</h1>
 
 <p align="center">
   <a href="https://github.com/FriedSushi87/mr-handy/releases"><img src="https://img.shields.io/github/downloads/FriedSushi87/mr-handy/total?style=flat-square&color=3be8b0" alt="GitHub Downloads" /></a>
@@ -22,8 +22,8 @@
 
 Grab the latest pre-built binaries from the [**Releases page**](https://github.com/FriedSushi87/mr-handy/releases):
 
-- **`Mr. Handy Setup 0.4.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
-- **`Mr. Handy 0.4.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
+- **`Mr. Handy Setup 0.5.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
+- **`Mr. Handy 0.5.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
 
 > **Windows SmartScreen Note:** Because this early alpha `.exe` is not code-signed yet, Windows Defender SmartScreen will show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** to start Mr. Handy.
 >

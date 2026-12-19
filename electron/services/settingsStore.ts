@@ -8,7 +8,8 @@ export type AntigravityApproval = 'ask' | 'auto';
 export type VoiceInputMode = 'ptt' | 'handsfree';
 export type ThemePreset = 'nebula' | 'emerald' | 'solar' | 'crimson' | 'slate';
 export type DesktopAgentModel = 'gemini-4-neon' | 'gemini-4-hydrogen';
-export type DeepThinkerModel = 'gemini-4-carbon' | 'gemini-4-neon';
+export type DeepThinkerModel = 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+export type ExternalProvider = 'none' | 'openrouter' | 'openai' | 'custom';
 export type PauseTolerance = 'quick' | 'normal' | 'patient';
 export type AvatarStyle = 'mr-handy' | 'glass-orb';
 export type AvatarSize = 'small' | 'medium' | 'large';
@@ -26,6 +27,14 @@ export interface AuraSettings {
   imageSaveDir: string;
   mediaAutoCollapseSec: number;
   geminiApiKeyEncrypted?: string;
+  externalProvider: ExternalProvider;
+  externalApiKeyEncrypted?: string;
+  externalBaseUrl: string;
+  externalModel: string;
+  wakeWordEnabled: boolean;
+  wakeWordPhrase: string;
+  localQwenWebSearch: boolean;
+  smartEyeDiff: boolean;
   geminiVoice: string;
   geminiAccent: string; // 'en-GB' | 'en-US' | 'en-AU' | 'auto'
   customPersona: string;
@@ -51,9 +60,12 @@ export interface AuraSettings {
   panelHeight?: number;
 }
 
-export interface PublicSettings extends Omit<AuraSettings, 'geminiApiKeyEncrypted'> {
+export interface PublicSettings
+  extends Omit<AuraSettings, 'geminiApiKeyEncrypted' | 'externalApiKeyEncrypted'> {
   hasGeminiApiKey: boolean;
   geminiApiKeyMasked: string;
+  hasExternalApiKey: boolean;
+  externalApiKeyMasked: string;
 }
 
 export interface PersistedChatEntry {
@@ -61,6 +73,15 @@ export interface PersistedChatEntry {
   text: string;
   source?: string;
   links?: Array<{ title: string; url: string }>;
+  visualPayload?: {
+    kind: 'image' | 'video' | 'html';
+    title: string;
+    caption?: string;
+    src?: string;
+    html?: string;
+    filePath?: string;
+    durationSec?: number;
+  };
   timestamp?: number;
 }
 
@@ -77,10 +98,17 @@ const DEFAULT_SETTINGS: AuraSettings = {
   pttHotkey: 'CommandOrControl+Space',
   avatarStyle: 'mr-handy',
   avatarSize: 'medium',
-  theme: 'emerald',
+  theme: 'slate',
   panelOpacity: 96,
   imageSaveDir: DEFAULT_SAVE_DIR,
   mediaAutoCollapseSec: 8,
+  externalProvider: 'none',
+  externalBaseUrl: 'https://openrouter.ai/api/v1',
+  externalModel: 'anthropic/claude-sonnet-4',
+  wakeWordEnabled: false,
+  wakeWordPhrase: 'Hey Handy',
+  localQwenWebSearch: true,
+  smartEyeDiff: true,
   geminiVoice: 'Charon',
   geminiAccent: 'en-GB',
   customPersona: DEFAULT_PERSONA,
@@ -202,10 +230,53 @@ export class SettingsStore {
     this.save();
   }
 
-  update(patch: Partial<Omit<AuraSettings, 'geminiApiKeyEncrypted'>> & { geminiApiKey?: string }): PublicSettings {
-    const { geminiApiKey, ...rest } = patch;
+  getExternalApiKey(): string {
+    const stored = this.settings.externalApiKeyEncrypted;
+    if (!stored) return '';
+    try {
+      if (stored.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
+        const buf = Buffer.from(stored.slice(4), 'base64');
+        return safeStorage.decryptString(buf).trim();
+      }
+      if (stored.startsWith('plain:')) {
+        return stored.slice(6).trim();
+      }
+      return stored.trim();
+    } catch {
+      delete this.settings.externalApiKeyEncrypted;
+      this.save();
+      return '';
+    }
+  }
+
+  setExternalApiKey(apiKey: string): void {
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      delete this.settings.externalApiKeyEncrypted;
+      this.save();
+      return;
+    }
+    if (safeStorage.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(trimmed).toString('base64');
+      this.settings.externalApiKeyEncrypted = `enc:${encrypted}`;
+    } else {
+      this.settings.externalApiKeyEncrypted = `plain:${trimmed}`;
+    }
+    this.save();
+  }
+
+  update(
+    patch: Partial<Omit<AuraSettings, 'geminiApiKeyEncrypted' | 'externalApiKeyEncrypted'>> & {
+      geminiApiKey?: string;
+      externalApiKey?: string;
+    }
+  ): PublicSettings {
+    const { geminiApiKey, externalApiKey, ...rest } = patch;
     if (typeof geminiApiKey === 'string') {
       this.setGeminiApiKey(geminiApiKey);
+    }
+    if (typeof externalApiKey === 'string') {
+      this.setExternalApiKey(externalApiKey);
     }
     this.settings = { ...this.settings, ...rest };
     this.save();
@@ -216,11 +287,20 @@ export class SettingsStore {
     const key = this.getGeminiApiKey();
     const masked =
       key.length > 10 ? `${key.slice(0, 6)}••••••${key.slice(-4)}` : key ? '••••••••' : '';
-    const { geminiApiKeyEncrypted: _ignored, ...rest } = this.settings;
+    const extKey = this.getExternalApiKey();
+    const extMasked =
+      extKey.length > 10 ? `${extKey.slice(0, 6)}••••••${extKey.slice(-4)}` : extKey ? '••••••••' : '';
+    const {
+      geminiApiKeyEncrypted: _ignored,
+      externalApiKeyEncrypted: _ignoredExt,
+      ...rest
+    } = this.settings;
     return {
       ...rest,
       hasGeminiApiKey: Boolean(key),
       geminiApiKeyMasked: masked,
+      hasExternalApiKey: Boolean(extKey),
+      externalApiKeyMasked: extMasked,
     };
   }
 

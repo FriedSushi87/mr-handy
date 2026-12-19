@@ -136,6 +136,15 @@ public static class AuraWin32 {
         SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, 0x0027);
     }
 
+    public static void EnsureFramelessFast(long hwndVal) {
+        if (hwndVal == 0) return;
+        IntPtr hWnd = new IntPtr(hwndVal);
+        long style = GetWindowLongPtr64(hWnd, -16).ToInt64();
+        if ((style & 0x00CF0000L) != 0) {
+            MakeTrueFramelessOverlay(hwndVal);
+        }
+    }
+
     public static bool AllDown(int[] keys) {
         for (int i = 0; i < keys.Length; i++) {
             if ((GetAsyncKeyState(keys[i]) & 0x8000) == 0) return false;
@@ -185,9 +194,12 @@ while ($true) {
   }
 
   $tick++
-  # Periodically verify frameless style stays intact on Windows 11 (every ~2s)
-  if ($targetHwnd -ne 0 -and ($tick % 80) -eq 0) {
-    try { [AuraWin32]::MakeTrueFramelessOverlay($targetHwnd) } catch {}
+  # Instant <25ms check: if Windows DWM re-adds WS_CAPTION on resize/focus, strip it before the next frame!
+  if ($targetHwnd -ne 0) {
+    try { [AuraWin32]::EnsureFramelessFast($targetHwnd) } catch {}
+    if (($tick % 40) -eq 0) {
+      try { [AuraWin32]::MakeTrueFramelessOverlay($targetHwnd) } catch {}
+    }
   }
   Start-Sleep -Milliseconds 25
 }

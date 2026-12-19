@@ -6,7 +6,7 @@
   <title></title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body data-view="orb" data-theme="emerald" data-avatar-size="medium">
+<body data-view="orb" data-theme="slate" data-avatar-size="medium">
   <!-- COMPACT FLOATING MR. HANDY STAGE -->
   <div id="orb-stage" class="orb-stage">
     <div id="orb-status-pill" class="status-pill hidden">Ready</div>
@@ -199,7 +199,7 @@
         <div class="wizard-logo">🤖</div>
         <div>
           <div class="brand-name">Mr. Handy — Settings &amp; Setup</div>
-          <div class="brand-sub">Alpha v0.3 • Co-Pilot Highlights • Live Steering • Background Agents • Guide</div>
+          <div class="brand-sub">Alpha v0.4 • Smart Eye • Local Wake Word • $0 Qwen Web • OpenRouter</div>
         </div>
       </div>
       <div class="panel-header-btns">
@@ -219,8 +219,9 @@
       <div id="wtab-connections" class="wtab-pane active">
         <section class="wizard-section">
           <div class="section-head">
-            <h3>Local Models &amp; PC Tools</h3>
-            <div style="display:flex;gap:6px">
+            <h3>Local Models, PC Tools &amp; Updates</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button id="btn-check-update" class="btn-ghost tiny" title="Check GitHub Releases for a newer version of Mr. Handy">Check Updates</button>
               <button id="btn-copy-debug" class="btn-ghost tiny" title="Copies redacted status & recent errors for alpha bug reports">Copy Debug Report</button>
               <button id="btn-rescan" class="btn-ghost tiny">↻ Rescan PC</button>
             </div>
@@ -282,6 +283,38 @@
           </div>
           <div id="key-feedback" class="feedback-line"></div>
         </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Extra AI Providers — OpenRouter / OpenAI <span class="badge warn" style="margin-left:6px">Untested</span></h3>
+          </div>
+          <p class="helper-text">
+            <strong>Experimental (Untested):</strong> Optionally plug in an <strong>OpenRouter</strong> key (access Claude, GPT, Meta Muse, DeepSeek, etc. with one balance) or direct <strong>OpenAI</strong> key for <em>Deep Thinker</em> &amp; <em>Background Agents</em>. Not yet verified with paid credits. Encrypted locally via Windows DPAPI.
+          </p>
+          <div class="form-grid">
+            <label>
+              <span>External Provider</span>
+              <select id="select-ext-provider">
+                <option value="none">Disabled (Use Gemini + Local Qwen)</option>
+                <option value="openrouter">OpenRouter — Claude / GPT / Muse (Untested)</option>
+                <option value="openai">OpenAI Direct — ChatGPT / GPT (Untested)</option>
+                <option value="custom">Custom OpenAI-Compatible URL (Untested)</option>
+              </select>
+            </label>
+            <label>
+              <span>External Model ID</span>
+              <input id="input-ext-model" type="text" value="anthropic/claude-sonnet-4" placeholder="e.g. anthropic/claude-sonnet-4 or gpt-5" />
+            </label>
+            <label>
+              <span>External API Base URL</span>
+              <input id="input-ext-url" type="text" value="https://openrouter.ai/api/v1" />
+            </label>
+            <label>
+              <span>External API Key (BYOK • Encrypted)</span>
+              <input id="input-ext-key" type="password" placeholder="Paste OpenRouter (sk-or-...) or OpenAI (sk-...) key" />
+            </label>
+          </div>
+        </section>
       </div>
 
       <!-- TAB 2: VOICE, MIC, HOTKEY & PERSONA -->
@@ -300,6 +333,25 @@
             <button id="btn-reset-hotkey" class="btn-ghost small">Reset (Ctrl+Space)</button>
           </div>
           <div id="hotkey-feedback" class="feedback-line"></div>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Local Wake Word (“Hey Handy” — $0 Offline CPU)</h3>
+          </div>
+          <p class="helper-text">
+            <strong>Off by default.</strong> When enabled, listens locally on Windows CPU (zero cloud tokens while idle) and wakes Mr. Handy hands-free whenever you say your wake phrase!
+          </p>
+          <div class="form-grid" style="align-items:center">
+            <label class="checkbox-row" style="flex-direction:row;font-size:12px;color:var(--text-main)">
+              <input id="check-wake-word" type="checkbox" />
+              <span>Enable Local Wake Word (“Hey Handy”)</span>
+            </label>
+            <label>
+              <span>Custom Wake Phrase</span>
+              <input id="input-wake-phrase" type="text" value="Hey Handy" placeholder="Hey Handy" />
+            </label>
+          </div>
         </section>
 
         <section class="wizard-section">
@@ -403,11 +455,11 @@
             </label>
           </div>
           <div class="theme-swatches" id="theme-swatches">
+            <button class="swatch" data-theme="slate"><span class="swatch-dot" style="background:linear-gradient(135deg,#b8c7e0,#586985)"></span>Chrome Slate (Default)</button>
             <button class="swatch" data-theme="emerald"><span class="swatch-dot" style="background:linear-gradient(135deg,#25d9a5,#1494c4)"></span>Vault Emerald</button>
             <button class="swatch" data-theme="nebula"><span class="swatch-dot" style="background:linear-gradient(135deg,#4fa8ff,#7c5cff)"></span>Astra Nebula</button>
             <button class="swatch" data-theme="solar"><span class="swatch-dot" style="background:linear-gradient(135deg,#ff9d3b,#ff5d7d)"></span>Nuka Amber</button>
             <button class="swatch" data-theme="crimson"><span class="swatch-dot" style="background:linear-gradient(135deg,#ff5c99,#9b4dff)"></span>Crimson Pulse</button>
-            <button class="swatch" data-theme="slate"><span class="swatch-dot" style="background:linear-gradient(135deg,#b8c7e0,#586985)"></span>Chrome Slate</button>
           </div>
           <div class="form-grid" style="margin-top:12px">
             <label>
@@ -438,6 +490,14 @@
               <input id="check-mouse-abort" type="checkbox" checked />
               <span>Mouse-grab emergency stop (&gt;140px move)</span>
             </label>
+            <label class="checkbox-row" title="Lets Local Qwen4 fetch live DuckDuckGo snippets for free without spending Gemini credits">
+              <input id="check-qwen-web" type="checkbox" checked />
+              <span>Allow $0 Web Search in Local Qwen mode (DuckDuckGo)</span>
+            </label>
+            <label class="checkbox-row" title="Skips sending duplicate screenshots when Eye mode is ON and the screen has not changed">
+              <input id="check-smart-eye" type="checkbox" checked />
+              <span>Smart Eye pixel-diff (saves ~80% vision tokens)</span>
+            </label>
           </div>
           <div class="input-with-btn">
             <input id="input-save-dir" type="text" placeholder="C:\Users\...\Pictures\MrHandy" />
@@ -462,6 +522,7 @@
               <select id="select-deep-model">
                 <option value="gemini-4-carbon">Gemini 4 Carbon (Deepest Reasoning)</option>
                 <option value="gemini-4-neon">Gemini 4 Neon (Fast Frontier Intelligence)</option>
+                <option value="external">External Provider — OpenRouter / OpenAI (Untested)</option>
               </select>
             </label>
             <label>
@@ -510,6 +571,17 @@
             <div><strong>Left-Click Mr. Handy:</strong> Always opens/closes Chat History &amp; Visuals (even while he is talking!).</div>
             <div><strong>Stop Speech (🔇 Button or Esc):</strong> Click the <strong>🔇</strong> button on the floating bar or in the Chat header (or press <strong>Esc</strong>) to immediately silence the rest of Mr. Handy’s reply.</div>
             <div><strong>Right-Click Mr. Handy:</strong> Poke him for 3 fun butler animations (360° barrel roll, polite British bow &amp; wink, or thruster hop &amp; wave)!</div>
+            <div><strong>Local Wake Word (“Hey Handy”):</strong> Enable under <em>Voice, Mic &amp; Persona</em> to wake Mr. Handy hands-free in both Online and Local modes. Click the glowing red <strong>Mic</strong> button (or press <strong>Esc</strong>) to put him back to sleep.</div>
+          </div>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Instant Quick Actions (&lt;150ms) &amp; Visual Cards</h3>
+          </div>
+          <div class="guide-list">
+            <div><strong>Instant PC Controls ($0):</strong> Say <em>“Pause music”</em>, <em>“Skip track”</em>, <em>“Mute my PC”</em>, <em>“Turn volume up”</em>, <em>“Snap this window left”</em>, <em>“Show desktop”</em>, or <em>“What’s eating my RAM?”</em>—runs locally in ~150ms without launching the full desktop agent!</div>
+            <div><strong>Re-Openable Pop-Up Cards &amp; Charts:</strong> Ask for a recipe, checklist, comparison table, bar chart, or code snippet—Mr. Handy speaks a crisp 1-sentence summary and pops up a copyable card. Click <strong>✨ Open “…”</strong> inside Chat anytime to bring it back pinned open!</div>
           </div>
         </section>
 
@@ -542,7 +614,9 @@
             <div><strong>Persistent Background Agents &amp; Watchers (Agents Tab):</strong> Spin up async research workers, recurring deal/news watchers (<em>“Every 30 minutes check…”</em>), or spoken reminders (<em>“Remind me in 10 minutes…”</em>) without blocking your voice chat.</div>
             <div><strong>Screen &amp; Clipboard Vision:</strong> Say <em>“Look at my screen”</em> (auto-tracks cursor monitor) or <em>“Check my clipboard”</em>.</div>
             <div><strong>Recipes, Lists &amp; Custom Art:</strong> Say <em>“Show me a recipe for…”</em> for a copyable pop-up text card (with <strong>Keep Open</strong> &amp; <strong>Copy</strong>), or <em>“Generate a picture of…”</em> for custom Nano Banana artwork.</div>
-            <div><strong>Live Web Search &amp; Zero-Cost Local AI ($0):</strong> Say <em>“Search online for…”</em> or flip to <strong>Local</strong> mode to run privately at $0 on LM Studio Qwen4.</div>
+            <div><strong>Local Wake Word (“Hey Handy” — Off by Default):</strong> Turn on under <em>Voice, Mic &amp; Persona</em> to stay at $0 cloud cost while idle and wake Mr. Handy hands-free by saying <em>“Hey Handy”</em>.</div>
+            <div><strong>Zero-Cost Local AI + Free Web Search ($0):</strong> Flip to <strong>Local</strong> mode to run on LM Studio Qwen4—now with optional <strong>$0 DuckDuckGo live web search</strong> so you can look up news, prices, and facts without spending any Gemini credits!</div>
+            <div><strong>Smart Eye Vision &amp; Updates:</strong> Continuous <strong>Eye</strong> mode skips unchanged static frames (~80% fewer tokens), and <strong>Check Updates</strong> under <em>Connections &amp; API</em> checks GitHub Releases for new builds.</div>
           </div>
         </section>
       </div>
