@@ -54,6 +54,8 @@ const api = {
   // Offline local voice & Qwen4 + direct tools
   offlineTranscribePcm: (base64Pcm16k: string) =>
     ipcRenderer.invoke('offline:transcribe-pcm', base64Pcm16k),
+  synthesizeNeuralTts: (payload: { text: string; voice?: string }) =>
+    ipcRenderer.invoke('tts:synthesize', payload),
   askOfflineLocal: (payload: {
     prompt: string;
     includeScreen?: boolean;
@@ -84,13 +86,21 @@ const api = {
   toggleAgentPause: (id: string) => ipcRenderer.invoke('agents:toggle-pause', id),
   removeAgent: (id: string) => ipcRenderer.invoke('agents:remove', id),
 
-  // Persistent Memory Manager
+  // Persistent Memory Manager & User Profile Defaults
   listMemories: () => ipcRenderer.invoke('memory:list'),
+  getUserProfile: () => ipcRenderer.invoke('memory:get-profile'),
+  updateUserProfile: (patch: Record<string, string>) =>
+    ipcRenderer.invoke('memory:update-profile', patch),
   upsertMemory: (payload: { id?: string; title: string; category?: string; details: string }) =>
     ipcRenderer.invoke('memory:upsert', payload),
   approveMemory: (id: string) => ipcRenderer.invoke('memory:approve', id),
   removeMemory: (idOrTitle: string) => ipcRenderer.invoke('memory:remove', idOrTitle),
   openMemoryFolder: () => ipcRenderer.invoke('memory:open-folder'),
+  onMemoryUpdated: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('memory:updated', handler);
+    return () => ipcRenderer.removeListener('memory:updated', handler);
+  },
 
   // War Room Infinite Visual Canvas (Named Project Boards)
   warRoomOpen: (boardName?: string) => ipcRenderer.invoke('warroom:open', boardName),
@@ -103,8 +113,23 @@ const api = {
     ipcRenderer.invoke('warroom:pin', payload),
   warRoomMove: (id: string, x: number, y: number) =>
     ipcRenderer.invoke('warroom:move', { id, x, y }),
+  warRoomResize: (id: string, w: number, h: number) =>
+    ipcRenderer.invoke('warroom:resize', { id, w, h }),
+  warRoomUpdateCard: (id: string, content: string, title?: string) =>
+    ipcRenderer.invoke('warroom:update-card', { id, content, title }),
+  warRoomExport: () => ipcRenderer.invoke('warroom:export'),
+  warRoomOpenBuilds: () => ipcRenderer.invoke('warroom:open-builds'),
   warRoomRemove: (id: string) => ipcRenderer.invoke('warroom:remove', id),
   warRoomClear: () => ipcRenderer.invoke('warroom:clear'),
+
+  // External Provider Main Mode & Model Fetcher
+  fetchExternalModels: (baseUrl: string, apiKey?: string) =>
+    ipcRenderer.invoke('external:fetch-models', { baseUrl, apiKey }),
+  askExternal: (payload: {
+    prompt: string;
+    includeScreen?: boolean;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  }) => ipcRenderer.invoke('external:ask', payload),
   onWarRoomUpdated: (cb: (state: Record<string, unknown>) => void) => {
     const handler = (_e: Electron.IpcRendererEvent, state: Record<string, unknown>) => cb(state);
     ipcRenderer.on('warroom:updated', handler);

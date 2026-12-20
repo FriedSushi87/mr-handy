@@ -81,7 +81,9 @@
       this.pttGateOpen = false;
       this.offlineMode = false; // true = buffer 16kHz PCM for local WAV STT; false = stream to Gemini Live
       this.offlineChunks = [];
+      this.offlinePreRoll = []; // ~450ms ring buffer so AUTO mode never clips starting syllables!
       this.offlinePaused = false; // pause auto-VAD while Qwen is thinking/speaking
+      this.speakGen = 0;
 
       this.vadThreshold = 0.016;
       this.isSpeakingNow = false;
@@ -133,6 +135,7 @@
       if (next === this.offlineMode) return;
       this.offlineMode = next;
       this.offlineChunks = [];
+      this.offlinePreRoll = [];
       this.isSpeakingNow = false;
       this.pttGateOpen = false;
     }
@@ -141,6 +144,7 @@
       this.offlinePaused = Boolean(paused);
       if (this.offlinePaused) {
         this.offlineChunks = [];
+        this.offlinePreRoll = [];
         this.isSpeakingNow = false;
       }
     }
@@ -305,14 +309,20 @@
         }
 
         const now = performance.now();
+        const down = downsampleFloat32(input, this.captureCtx.sampleRate, 16000);
+        const pcmBytes = floatTo16BitPCM(down);
+
         if (rms >= this.vadThreshold) {
+          if (!this.isSpeakingNow && this.offlineMode && this.offlinePreRoll.length) {
+            // Prepend ~450ms of pre-roll audio so opening consonants ("Can...", "Play...") are never clipped!
+            this.offlineChunks.push(...this.offlinePreRoll);
+            this.offlinePreRoll = [];
+          }
           this.isSpeakingNow = true;
           this.lastVoiceMs = now;
         }
 
         if (this.isSpeakingNow) {
-          const down = downsampleFloat32(input, this.captureCtx.sampleRate, 16000);
-          const pcmBytes = floatTo16BitPCM(down);
           if (this.offlineMode) {
             this.offlineChunks.push(pcmBytes);
           } else {
@@ -326,6 +336,11 @@
             } else {
               this.onSpeechEnd();
             }
+          }
+        } else if (this.offlineMode) {
+          this.offlinePreRoll.push(pcmBytes);
+          if (this.offlinePreRoll.length > 6) {
+            this.offlinePreRoll.shift();
           }
         }
       };
@@ -397,6 +412,7 @@
     }
 
     interrupt() {
+      this.speakGen += 1;
       if (this.playbackEndTimer) {
         clearTimeout(this.playbackEndTimer);
         this.playbackEndTimer = null;
@@ -419,20 +435,96 @@
       this.onAmplitude(0);
     }
 
+    async playEncodedAudio(base64Audio, onDone) {
+      const gen = this.speakGen;
+      try {
+        this.ensurePlaybackCtx();
+        const bin = atob(base64Audio);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const audioBuffer = await this.playCtx.decodeAudioData(bytes.buffer.slice(0));
+        if (gen !== this.speakGen) return false;
+
+        const src = this.playCtx.createBufferSource();
+        src.buffer = audioBuffer;
+        src.connect(this.analyser);
+
+        this.activeSources.add(src);
+        this.offlineSpeaking = true;
+        src.onended = () => {
+          this.activeSources.delete(src);
+          if (this.activeSources.size === 0) {
+            this.offlineSpeaking = false;
+            if (!this.isCapturing) this.onAmplitude(0);
+            if (onDone) onDone();
+            if (this.onPlaybackEnded) this.onPlaybackEnded();
+          }
+        };
+        src.start();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
     speakOffline(text, preferredVoiceName, onDone) {
+      this.interrupt();
+      const myGen = this.speakGen;
+      const clean = String(text || '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/[*_`#]/g, '')
+        .trim();
+      if (!clean) {
+        if (onDone) onDone();
+        return;
+      }
+
+      // Use $0 Microsoft Edge British Neural TTS (en-GB-RyanNeural by default) unless user explicitly picked a local Windows SAPI voice!
+      const wantsNeural = !preferredVoiceName || /Neural$/i.test(preferredVoiceName);
+      if (wantsNeural && window.aura && typeof window.aura.synthesizeNeuralTts === 'function') {
+        this.offlineSpeaking = true;
+        void window.aura
+          .synthesizeNeuralTts({
+            text: clean,
+            voice: preferredVoiceName || 'en-GB-RyanNeural',
+          })
+          .then(async (res) => {
+            if (myGen !== this.speakGen) return;
+            if (res && res.ok && res.audioBase64) {
+              const played = await this.playEncodedAudio(res.audioBase64, onDone);
+              if (played) return;
+            }
+            if (myGen === this.speakGen) {
+              this.speakSapiFallback(clean, preferredVoiceName, onDone);
+            }
+          })
+          .catch(() => {
+            if (myGen === this.speakGen) {
+              this.speakSapiFallback(clean, preferredVoiceName, onDone);
+            }
+          });
+        return;
+      }
+
+      this.speakSapiFallback(clean, preferredVoiceName, onDone);
+    }
+
+    speakSapiFallback(clean, preferredVoiceName, onDone) {
       if (!('speechSynthesis' in window)) {
+        this.offlineSpeaking = false;
         if (onDone) onDone();
         return;
       }
       window.speechSynthesis.cancel();
-      const clean = String(text || '').replace(/[*_`#]/g, '');
       const utter = new SpeechSynthesisUtterance(clean);
       const voices = window.speechSynthesis.getVoices();
-      if (preferredVoiceName) {
+      if (preferredVoiceName && !/Neural$/i.test(preferredVoiceName)) {
         const match = voices.find((v) => v.name === preferredVoiceName);
         if (match) utter.voice = match;
       } else {
-        const natural = voices.find((v) => /natural|aria|jenny|zira/i.test(v.name) && /en/i.test(v.lang));
+        const natural =
+          voices.find((v) => /en-GB/i.test(v.lang) && /george|ryan|natural|hazel/i.test(v.name)) ||
+          voices.find((v) => /natural|aria|jenny|mark|david/i.test(v.name) && /en/i.test(v.lang));
         if (natural) utter.voice = natural;
       }
       utter.rate = 1.04;
@@ -443,6 +535,7 @@
         this.offlineSpeaking = false;
         this.onAmplitude(0);
         if (onDone) onDone();
+        if (this.onPlaybackEnded) this.onPlaybackEnded();
       };
       utter.onerror = () => {
         this.offlineSpeaking = false;

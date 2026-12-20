@@ -151,6 +151,33 @@
       border-radius: 6px;
       background: #0b1120;
     }
+    .wr-resize {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      width: 16px;
+      height: 16px;
+      cursor: nwse-resize;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      color: #64748b;
+      user-select: none;
+    }
+    .wr-resize:hover { color: #38bdf8; }
+    .wr-note-edit {
+      width: 100%;
+      min-height: 120px;
+      background: rgba(5, 9, 17, 0.9);
+      color: #e2e8f0;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 7px;
+      padding: 8px;
+      font-family: inherit;
+      font-size: 12.5px;
+      resize: vertical;
+    }
     .wr-card-body pre {
       background: rgba(2, 6, 23, 0.85);
       padding: 8px;
@@ -176,6 +203,9 @@
       <span class="pill" id="card-count">0 pinned</span>
     </div>
     <div class="controls">
+      <button id="btn-add-note" title="Add a quick sticky note card to this board">+ Note</button>
+      <button id="btn-open-builds" title="Open Documents\MrHandy-Builds folder">📁 Builds</button>
+      <button id="btn-export-board" title="Export current board as standalone HTML">📤 Export</button>
       <button id="btn-zoom-out" title="Zoom Out">−</button>
       <button id="btn-reset-view" title="Reset Pan & Zoom">Reset View</button>
       <button id="btn-zoom-in" title="Zoom In">+</button>

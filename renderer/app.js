@@ -83,11 +83,16 @@
   const inputGeminiKey = document.getElementById('input-gemini-key');
   const keyFeedback = document.getElementById('key-feedback');
   const selectExtProvider = document.getElementById('select-ext-provider');
+  const inputExtFastModel = document.getElementById('input-ext-fast-model');
+  const selectExtPriceFilter = document.getElementById('select-ext-price-filter');
+  const checkExtAutoRoute = document.getElementById('check-ext-autoroute');
   const inputExtModel = document.getElementById('input-ext-model');
   const inputExtUrl = document.getElementById('input-ext-url');
   const inputExtKey = document.getElementById('input-ext-key');
   const checkWakeWord = document.getElementById('check-wake-word');
   const inputWakePhrase = document.getElementById('input-wake-phrase');
+  const rangeWakeSens = document.getElementById('range-wake-sens');
+  const wakeSensVal = document.getElementById('wake-sens-val');
 
   const hotkeyDisplay = document.getElementById('hotkey-display');
   const hotkeyStatusBadge = document.getElementById('hotkey-status-badge');
@@ -113,6 +118,19 @@
   const inputMemDetails = document.getElementById('input-mem-details');
   const btnCancelAddMemory = document.getElementById('btn-cancel-add-memory');
   const memoryList = document.getElementById('memory-list');
+  const inputMemSearch = document.getElementById('input-mem-search');
+  const selectMemFilter = document.getElementById('select-mem-filter');
+  const memPendingPill = document.getElementById('mem-pending-pill');
+  const profLocation = document.getElementById('prof-location');
+  const profBrowser = document.getElementById('prof-browser');
+  const profMusic = document.getElementById('prof-music');
+  const profUnits = document.getElementById('prof-units');
+  const btnSaveProfile = document.getElementById('btn-save-profile');
+  const btnFetchExtModels = document.getElementById('btn-fetch-ext-models');
+  const selectExtFetchedModel = document.getElementById('select-ext-fetched-model');
+  const btnSetExtFast = document.getElementById('btn-set-ext-fast');
+  const btnSetExtSmart = document.getElementById('btn-set-ext-smart');
+  const extFetchFeedback = document.getElementById('ext-fetch-feedback');
   const selectGeminiVoice = document.getElementById('select-gemini-voice');
   const selectGeminiAccent = document.getElementById('select-gemini-accent');
   const selectOfflineVoice = document.getElementById('select-offline-voice');
@@ -129,6 +147,7 @@
   const checkMouseAbort = document.getElementById('check-mouse-abort');
   const checkQwenWeb = document.getElementById('check-qwen-web');
   const checkSmartEye = document.getElementById('check-smart-eye');
+  const checkActiveApp = document.getElementById('check-active-app');
   const inputSaveDir = document.getElementById('input-save-dir');
   const btnBrowseFolder = document.getElementById('btn-browse-folder');
   const selectMonitorMode = document.getElementById('select-monitor-mode');
@@ -147,8 +166,10 @@
   let lastScan = null;
   let currentView = settings.setupCompleted ? 'orb' : 'wizard';
   let liveConnected = false;
+  let autoMicActive = false;
   let offlineAutoActive = false;
   let wakeSessionActive = false;
+  let wakeAutoSleepTimer = null;
   let wakePriorVoiceMode = null;
   let connectingPromise = null;
   let pttDesired = false;
@@ -232,15 +253,22 @@
       setSpeakingButtons(false);
       if (orb.state === 'speaking') {
         const autoOn =
-          (settings.mode === 'gemini-live' && liveConnected && settings.voiceInputMode === 'handsfree') ||
-          (settings.mode === 'offline-local' && offlineAutoActive);
+          (settings.mode === 'gemini-live' && autoMicActive) ||
+          (settings.mode !== 'gemini-live' && offlineAutoActive);
         if (autoOn) {
           orb.setState('listening');
           showStatus(
-            settings.mode === 'offline-local' ? '● LOCAL AUTO LISTENING' : '● AUTO LISTENING',
+            settings.mode === 'gemini-live'
+              ? '● AUTO LISTENING'
+              : settings.mode === 'external-api'
+                ? '● EXTERNAL AUTO LISTENING'
+                : '● LOCAL AUTO LISTENING',
             0,
             { listening: true }
           );
+          if (wakeSessionActive) {
+            scheduleWakeAutoSleep(9000);
+          }
         } else {
           orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
           orbStatusPill.classList.add('hidden');
@@ -322,17 +350,31 @@
     await aura.setViewMode(mode);
   }
 
+  function formatShortStatus(raw) {
+    let s = String(raw || '').trim();
+    s = s.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+    if (/prepayment credits are depleted|quota|resource_exhausted/i.test(s)) {
+      return 'Gemini credits depleted (check Chat)';
+    }
+    if (s.length > 78) {
+      return `${s.slice(0, 75).trim()}…`;
+    }
+    return s;
+  }
+
   function showStatus(msg, autoClearMs = 4000, { listening = false } = {}) {
-    orbStatusPill.textContent = msg;
+    const shortMsg = formatShortStatus(msg);
+    orbStatusPill.textContent = shortMsg;
+    orbStatusPill.title = String(msg || '');
     orbStatusPill.classList.remove('hidden');
     orbStatusPill.classList.toggle('listening-live', Boolean(listening));
-    panelSubtitle.textContent = msg;
+    panelSubtitle.textContent = shortMsg;
     clearTimeout(statusClearTimer);
     if (autoClearMs > 0) {
       statusClearTimer = setTimeout(() => {
         const autoOn =
-          (settings.mode === 'gemini-live' && liveConnected && settings.voiceInputMode === 'handsfree') ||
-          (settings.mode === 'offline-local' && offlineAutoActive);
+          (settings.mode === 'gemini-live' && autoMicActive) ||
+          (settings.mode !== 'gemini-live' && offlineAutoActive);
         const busyState = ['thinking', 'searching', 'painting', 'acting', 'looking', 'connecting', 'speaking'].includes(
           orb.state
         );
@@ -346,11 +388,16 @@
 
   function refreshModeBadges() {
     const isOffline = settings.mode === 'offline-local';
+    const isExternal = settings.mode === 'external-api';
     const isPtt = settings.voiceInputMode !== 'handsfree';
     const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
 
-    btnMode.textContent = isOffline ? 'Local' : 'Online';
-    btnPanelMode.textContent = isOffline ? 'Local Qwen ($0)' : 'Online Gemini';
+    btnMode.textContent = isOffline ? 'Local' : isExternal ? 'External' : 'Online';
+    btnPanelMode.textContent = isOffline
+      ? 'Local Qwen ($0)'
+      : isExternal
+        ? `External (${(settings.externalModel || 'API').split('/').pop().slice(0, 14)})`
+        : 'Online Gemini';
 
     orbBadge.textContent = isPtt ? 'PTT' : 'AUTO';
     orbBadge.title = isPtt
@@ -360,7 +407,11 @@
     btnPttToggle.textContent = isPtt ? `PTT (${hk})` : 'AUTO Hands-Free';
 
     if (chatEmptyHint) {
-      const engine = isOffline ? 'Local Qwen4 ($0)' : 'Online Gemini Live';
+      const engine = isOffline
+        ? 'Local Qwen4 ($0)'
+        : isExternal
+          ? `External (${settings.externalModel || 'OpenRouter/OpenAI'})`
+          : 'Online Gemini Live';
       chatEmptyHint.innerHTML = isPtt
         ? `<strong>Mr. Handy (${engine})</strong> • Hold <strong>${hk}</strong> from any app to speak; release to send. Press <strong>Esc</strong> to silence.`
         : `<strong>Mr. Handy (${engine})</strong> • Hands-Free <strong>AUTO</strong> mode active. Click <strong>Start Auto</strong> to converse freely.`;
@@ -379,14 +430,16 @@
       }
       if (!pttRecording) orb.setState(isOffline ? 'offline' : 'idle');
     } else {
-      const activeAuto = isOffline ? offlineAutoActive : liveConnected;
+      const activeAuto = settings.mode !== 'gemini-live' ? offlineAutoActive : autoMicActive;
       if (activeAuto) {
         btnMic.classList.add('recording');
         btnPanelMic.classList.add('recording');
         btnPanelMic.textContent = '● Auto ON';
       } else {
         btnPanelMic.textContent = 'Start Auto';
-        orb.setState(isOffline ? 'offline' : 'idle');
+        if (!audio.isSpeakingOutput() && orb.state !== 'speaking' && orb.state !== 'thinking') {
+          orb.setState(isOffline ? 'offline' : 'idle');
+        }
       }
     }
   }
@@ -994,8 +1047,30 @@
     void setView('orb');
   });
 
+  function clearWakeAutoSleep() {
+    if (wakeAutoSleepTimer) {
+      clearTimeout(wakeAutoSleepTimer);
+      wakeAutoSleepTimer = null;
+    }
+  }
+
+  function scheduleWakeAutoSleep(delayMs = 9000) {
+    clearWakeAutoSleep();
+    if (!wakeSessionActive) return;
+    wakeAutoSleepTimer = setTimeout(() => {
+      wakeAutoSleepTimer = null;
+      if (!wakeSessionActive) return;
+      if (audio.isSpeakingOutput() || ['thinking', 'searching', 'painting', 'acting', 'speaking'].includes(orb.state)) {
+        scheduleWakeAutoSleep(6000);
+        return;
+      }
+      void sleepWakeSession();
+    }, delayMs);
+  }
+
   // ==================== OFFLINE WAV-BUFFER STT HANDLER ====================
   async function handleOfflineAudioCaptured(base64Pcm16k) {
+    clearWakeAutoSleep();
     if (!base64Pcm16k) {
       orb.setState(offlineAutoActive ? 'listening' : 'offline');
       showStatus('Too short — hold key while speaking', 2800);
@@ -1009,7 +1084,8 @@
     try {
       const res = await aura.offlineTranscribePcm(base64Pcm16k);
       if (!res.ok) {
-        showStatus(`Offline STT error: ${res.error || 'unknown'}`, 4500);
+        showStatus(`STT error: ${res.error || 'unknown'}`, 4500);
+        appendChat({ role: 'system', text: `Local STT error: ${res.error || 'unknown'}`, source: 'Speech Recognition' });
         orb.setState(offlineAutoActive ? 'listening' : 'offline');
         audio.setOfflinePaused(false);
         return;
@@ -1023,12 +1099,19 @@
       const heardClean = res.text.trim();
       const heardSnippet = heardClean.length > 54 ? `…${heardClean.slice(-53)}` : heardClean;
       showStatus(`Heard: "${heardSnippet}"`, 2500);
-      await handleUserPrompt(res.text, { forceLocal: true });
+      await handleUserPrompt(res.text, { forceLocal: settings.mode === 'offline-local' });
     } finally {
       audio.setOfflinePaused(false);
-      if (offlineAutoActive && settings.mode === 'offline-local') {
+      if (offlineAutoActive && settings.mode !== 'gemini-live') {
         orb.setState('listening');
-        showStatus('● LOCAL AUTO LISTENING', 0, { listening: true });
+        showStatus(
+          settings.mode === 'external-api' ? '● EXTERNAL AUTO LISTENING' : '● LOCAL AUTO LISTENING',
+          0,
+          { listening: true }
+        );
+        if (wakeSessionActive) {
+          scheduleWakeAutoSleep(9000);
+        }
       }
     }
   }
@@ -1061,6 +1144,7 @@
         liveConnected = true;
 
         const isPtt = settings.voiceInputMode !== 'handsfree';
+        if (!isPtt) autoMicActive = true;
         if (pendingLiveActivityStart) {
           pendingLiveActivityStart = false;
           if (isPtt) aura.liveActivityStart();
@@ -1085,8 +1169,35 @@
         pendingLiveChunks = [];
         pendingLiveSendEnd = false;
         audio.stopMic();
-        orb.setState('error');
         const msg = String(err?.message || err);
+        const isCreditOrQuota =
+          /prepayment credits are depleted|quota|resource_exhausted|code 1011|billing|429/i.test(msg);
+
+        // Automatic Credit-Depleted Failover: Gemini Live -> External (OpenRouter) or Local Qwen4!
+        if (isCreditOrQuota && settings.mode === 'gemini-live') {
+          const canFailoverExternal = Boolean(
+            settings.hasExternalApiKey && settings.externalProvider && settings.externalProvider !== 'none'
+          );
+          const nextMode = canFailoverExternal ? 'external-api' : 'offline-local';
+          settings = await aura.updateSettings({ mode: nextMode });
+          refreshModeBadges();
+          const label = canFailoverExternal
+            ? `External (${settings.externalFastModel || settings.externalModel || 'OpenRouter'})`
+            : 'Local Qwen4 ($0)';
+          appendChat({
+            role: 'system',
+            text: `Gemini AI Studio credits are depleted — automatically switched to ${label}. (Full error: ${msg})`,
+            source: 'Auto Failover',
+          });
+          orb.setState(canFailoverExternal ? 'idle' : 'offline');
+          showStatus(
+            canFailoverExternal ? 'Gemini out of credits → OpenRouter ✓' : 'Gemini out of credits → Local ($0) ✓',
+            4500
+          );
+          return 'failover';
+        }
+
+        orb.setState('error');
         showStatus(msg, 6000);
         appendChat({ role: 'system', text: msg, source: 'Connection' });
         return false;
@@ -1099,22 +1210,36 @@
   }
 
   async function sleepWakeSession() {
+    clearWakeAutoSleep();
     const restoreMode = wakePriorVoiceMode;
     wakeSessionActive = false;
     wakePriorVoiceMode = null;
+    autoMicActive = false;
+    offlineAutoActive = false;
     audio.playCue('stop');
-    await disconnectAllVoice();
+    audio.stopMic();
+    if (!audio.isSpeakingOutput() && orb.state !== 'speaking') {
+      await disconnectAllVoice();
+    } else {
+      refreshModeBadges();
+    }
     if (restoreMode && restoreMode !== settings.voiceInputMode) {
       settings = await aura.updateSettings({ voiceInputMode: restoreMode });
       audio.setPttMode(restoreMode !== 'handsfree');
       refreshModeBadges();
     }
-    aura.wakeSetPaused(false);
-    showStatus('Listening off • Say "Hey Handy" anytime', 3200);
+    if (!audio.isSpeakingOutput()) {
+      aura.wakeSetPaused(false);
+    }
+    showStatus(
+      audio.isSpeakingOutput() ? 'Mic off (finishing reply…)' : 'Listening off • Say "Hey Handy" anytime',
+      3200
+    );
   }
 
   async function disconnectAllVoice() {
     liveConnected = false;
+    autoMicActive = false;
     offlineAutoActive = false;
     wakeSessionActive = false;
     pttDesired = false;
@@ -1138,7 +1263,7 @@
     audio.interrupt();
     audio.setPttMode(true);
 
-    if (settings.mode === 'offline-local') {
+    if (settings.mode !== 'gemini-live') {
       audio.setOfflineMode(true);
       audio.setOfflinePaused(false);
       try {
@@ -1154,7 +1279,13 @@
       audio.setPttGate(true);
       orb.setState('listening');
       refreshModeBadges();
-      showStatus('● LISTENING LOCAL (release to send)', 0, { listening: true });
+      showStatus(
+        settings.mode === 'external-api'
+          ? '● LISTENING EXTERNAL (release to send)'
+          : '● LISTENING LOCAL (release to send)',
+        0,
+        { listening: true }
+      );
       return;
     }
 
@@ -1213,40 +1344,80 @@
   }
 
   async function toggleAutoHandsFree() {
-    if (settings.mode === 'offline-local') {
+    if (settings.mode !== 'gemini-live') {
       if (offlineAutoActive) {
         audio.playCue('stop');
         offlineAutoActive = false;
+        wakeSessionActive = false;
         audio.stopMic();
-        orb.setState('offline');
+        const stillSpeaking = audio.isSpeakingOutput() || orb.state === 'speaking';
+        if (!stillSpeaking) {
+          orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
+          aura.wakeSetPaused(false);
+        }
         refreshModeBadges();
-        showStatus('Local Auto OFF', 2500);
+        showStatus(settings.mode === 'external-api' ? 'External Auto OFF' : 'Local Auto OFF', 2500);
       } else {
         audio.setOfflineMode(true);
         audio.setPttMode(false);
         audio.setOfflinePaused(false);
         await audio.startMic();
         offlineAutoActive = true;
+        aura.wakeSetPaused(true);
         audio.playCue('start');
         orb.setState('listening');
         refreshModeBadges();
-        showStatus('● LOCAL AUTO LISTENING', 0, { listening: true });
+        showStatus(
+          settings.mode === 'external-api' ? '● EXTERNAL AUTO LISTENING' : '● LOCAL AUTO LISTENING',
+          0,
+          { listening: true }
+        );
       }
       return;
     }
 
-    if (liveConnected) {
+    if (autoMicActive) {
+      // Stop microphone input cleanly WITHOUT interrupting Mr. Handy's speech or killing the live session!
+      autoMicActive = false;
       audio.playCue('stop');
-      await disconnectAllVoice();
+      audio.stopMic();
+      const stillSpeaking = audio.isSpeakingOutput() || orb.state === 'speaking' || orb.state === 'thinking';
+      if (!stillSpeaking) {
+        orb.setState('idle');
+        aura.wakeSetPaused(false);
+      }
+      refreshModeBadges();
+      showStatus(stillSpeaking ? 'Mic muted (finishing reply…)' : 'Mic off', 2500);
     } else {
       audio.setOfflineMode(false);
       audio.setPttMode(false);
-      const ok = await ensureGeminiLiveConnected();
-      if (ok) {
-        audio.playCue('start');
-        orb.setState('listening');
-        refreshModeBadges();
-        showStatus('● AUTO LISTENING', 0, { listening: true });
+      if (liveConnected) {
+        try {
+          await audio.startMic();
+          autoMicActive = true;
+          audio.playCue('start');
+          if (!audio.isSpeakingOutput() && orb.state !== 'speaking') {
+            orb.setState('listening');
+          }
+          refreshModeBadges();
+          aura.wakeSetPaused(true);
+          showStatus('● AUTO LISTENING', 0, { listening: true });
+        } catch (err) {
+          showStatus(`Mic error: ${err?.message || err}`, 5000);
+        }
+      } else {
+        const ok = await ensureGeminiLiveConnected();
+        if (ok === 'failover') {
+          // Immediately continue opening the mic in the failed-over mode (OpenRouter or Local)!
+          await toggleAutoHandsFree();
+        } else if (ok) {
+          autoMicActive = true;
+          audio.playCue('start');
+          orb.setState('listening');
+          refreshModeBadges();
+          aura.wakeSetPaused(true);
+          showStatus('● AUTO LISTENING', 0, { listening: true });
+        }
       }
     }
   }
@@ -1327,12 +1498,23 @@
   }
 
   async function toggleMode() {
-    const next = settings.mode === 'gemini-live' ? 'offline-local' : 'gemini-live';
+    const canUseExternal = Boolean(settings.hasExternalApiKey && settings.externalProvider !== 'none');
+    const modes = canUseExternal
+      ? ['gemini-live', 'external-api', 'offline-local']
+      : ['gemini-live', 'offline-local'];
+    const idx = modes.indexOf(settings.mode);
+    const next = modes[(idx + 1) % modes.length];
     await disconnectAllVoice();
     settings = await aura.updateSettings({ mode: next });
-    audio.setOfflineMode(next === 'offline-local');
+    audio.setOfflineMode(next !== 'gemini-live');
     refreshModeBadges();
-    showStatus(next === 'offline-local' ? 'Local Qwen4 ($0)' : 'Online Gemini Live');
+    showStatus(
+      next === 'offline-local'
+        ? 'Local Qwen4 ($0)'
+        : next === 'external-api'
+          ? `External (${settings.externalModel || 'API'})`
+          : 'Online Gemini Live'
+    );
   }
 
   async function toggleVoiceInputMode() {
@@ -1378,22 +1560,68 @@
     if (!forceLocal && settings.mode === 'gemini-live') {
       const ok = await ensureGeminiLiveConnected();
       if (!ok) return;
-      try {
-        if (includeScreen) {
-          const shot = await aura.captureScreenPreview();
-          appendChat({ role: 'system', text: `Shared ${shot.displayLabel}`, source: 'Screen Vision', imageDataUrl: shot.dataUrl });
+      if (ok === true) {
+        try {
+          if (includeScreen) {
+            const shot = await aura.captureScreenPreview();
+            appendChat({ role: 'system', text: `Shared ${shot.displayLabel}`, source: 'Screen Vision', imageDataUrl: shot.dataUrl });
+          }
+          await aura.liveSendText(clean);
+          if (includeScreen) await aura.liveSendScreenFrame();
+          return;
+        } catch (err) {
+          liveConnected = false;
+          refreshModeBadges();
+          const msg = String(err?.message || err);
+          appendChat({ role: 'system', text: `Gemini Live error: ${msg}.`, source: 'Gemini Live' });
+          showStatus('Gemini Live error — try again', 5000);
+          return;
         }
-        await aura.liveSendText(clean);
-        if (includeScreen) await aura.liveSendScreenFrame();
-        return;
-      } catch (err) {
-        liveConnected = false;
-        refreshModeBadges();
-        const msg = String(err?.message || err);
-        appendChat({ role: 'system', text: `Gemini Live error: ${msg}.`, source: 'Gemini Live' });
-        showStatus('Gemini Live error — try again', 5000);
-        return;
       }
+      // ok === 'failover' -> falls through seamlessly to external-api or offline-local below!
+    }
+
+    if (!forceLocal && settings.mode === 'external-api') {
+      appendChat({ role: 'user', text: clean, source: 'Voice / Text' });
+      orb.setState('thinking');
+      showStatus(`External (${settings.externalModel || 'API'}) thinking…`, 0);
+      try {
+        const res = await aura.askExternal({
+          prompt: clean,
+          includeScreen: includeScreen || continuousEye,
+          history: chatHistory.slice(0, -1).slice(-8),
+        });
+        appendChat({
+          role: 'assistant',
+          text: res.text,
+          source: res.source,
+          imageDataUrl: res.imageDataUrl,
+        });
+        orb.setState('speaking');
+        setSpeakingButtons(true);
+        showStatus(`Speaking (${res.source || 'External'})`, 0);
+        await new Promise((resolve) => {
+          audio.speakOffline(res.text, settings.offlineVoiceName, () => {
+            setSpeakingButtons(false);
+            orb.setState(offlineAutoActive ? 'listening' : 'idle');
+            if (!offlineAutoActive) orbStatusPill.classList.add('hidden');
+            resolve();
+          });
+        });
+        // Auto-sleep mic immediately after starting music so song lyrics never feed back into the mic!
+        if (
+          (wakeSessionActive || offlineAutoActive) &&
+          (res.source === 'Instant Music ($0)' || /\b(started playing|auto-playing now)\b/i.test(res.text || ''))
+        ) {
+          await sleepWakeSession();
+        }
+      } catch (err) {
+        orb.setState('error');
+        const msg = String(err?.message || err);
+        appendChat({ role: 'system', text: msg, source: 'External Provider Error' });
+        showStatus(msg.slice(0, 65), 5500);
+      }
+      return;
     }
 
     appendChat({ role: 'user', text: clean, source: 'Local Voice / Text' });
@@ -1404,7 +1632,7 @@
       const res = await aura.askOfflineLocal({
         prompt: clean,
         includeScreen: includeScreen || continuousEye,
-        history: chatHistory.slice(-6),
+        history: chatHistory.slice(0, -1).slice(-6),
       });
       appendChat({
         role: 'assistant',
@@ -1424,6 +1652,12 @@
           resolve();
         });
       });
+      if (
+        (wakeSessionActive || offlineAutoActive) &&
+        (res.source === 'Instant Music ($0)' || /\b(started playing|auto-playing now)\b/i.test(res.text || ''))
+      ) {
+        await sleepWakeSession();
+      }
     } catch (err) {
       orb.setState('error');
       const msg = String(err?.message || err);
@@ -1939,15 +2173,46 @@
 
   // ==================== SETTINGS / SETUP WIZARD ====================
   function populateOfflineVoices() {
-    if (!('speechSynthesis' in window)) return;
-    const voices = window.speechSynthesis.getVoices();
-    selectOfflineVoice.innerHTML = '<option value="">Windows Auto Natural Voice</option>';
-    for (const v of voices) {
+    const neuralPresets = [
+      { value: 'en-GB-RyanNeural', label: 'British Gentleman — Ryan (Neural $0, Recommended)' },
+      { value: 'en-GB-ThomasNeural', label: 'British Classic Butler — Thomas (Neural $0)' },
+      { value: 'en-GB-SoniaNeural', label: 'British Refined — Sonia (Neural $0)' },
+      { value: 'en-US-GuyNeural', label: 'American Warm — Guy (Neural $0)' },
+      { value: 'en-US-AriaNeural', label: 'American Crisp — Aria (Neural $0)' },
+      { value: 'en-AU-WilliamNeural', label: 'Australian — William (Neural $0)' },
+    ];
+    selectOfflineVoice.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = 'Auto — British Gentleman Neural (Ryan, $0 + Offline Fallback)';
+    if (!settings.offlineVoiceName) autoOpt.selected = true;
+    selectOfflineVoice.appendChild(autoOpt);
+
+    const neuralGroup = document.createElement('optgroup');
+    neuralGroup.label = 'Natural Neural Voices ($0 — Recommended)';
+    for (const p of neuralPresets) {
       const opt = document.createElement('option');
-      opt.value = v.name;
-      opt.textContent = `${v.name} (${v.lang})`;
-      if (v.name === settings.offlineVoiceName) opt.selected = true;
-      selectOfflineVoice.appendChild(opt);
+      opt.value = p.value;
+      opt.textContent = p.label;
+      if (p.value === settings.offlineVoiceName) opt.selected = true;
+      neuralGroup.appendChild(opt);
+    }
+    selectOfflineVoice.appendChild(neuralGroup);
+
+    if ('speechSynthesis' in window) {
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length) {
+        const sapiGroup = document.createElement('optgroup');
+        sapiGroup.label = 'Offline Windows SAPI Voices (100% Air-Gapped)';
+        for (const v of voices) {
+          const opt = document.createElement('option');
+          opt.value = v.name;
+          opt.textContent = `${v.name} (${v.lang})`;
+          if (v.name === settings.offlineVoiceName) opt.selected = true;
+          sapiGroup.appendChild(opt);
+        }
+        selectOfflineVoice.appendChild(sapiGroup);
+      }
     }
   }
   if ('speechSynthesis' in window) {
@@ -1978,6 +2243,11 @@
     applyAvatarAppearance(selectAvatarStyle.value, selectAvatarSize.value)
   );
   rangeOpacity.addEventListener('input', () => applyPanelOpacity(rangeOpacity.value));
+  rangeWakeSens?.addEventListener('input', () => {
+    const pct = Number(rangeWakeSens.value) || 84;
+    const label = pct >= 88 ? 'Ultra-Strict' : pct >= 80 ? 'TV-Proof' : pct >= 72 ? 'Balanced' : 'Loose';
+    if (wakeSensVal) wakeSensVal.textContent = `${pct}% — ${label}`;
+  });
   rangeCollapse.addEventListener('input', () => applyCollapseLabel(rangeCollapse.value));
   btnBrowseFolder.addEventListener('click', async () => {
     const picked = await aura.pickFolder(inputSaveDir.value);
@@ -2044,6 +2314,10 @@
 
     lastScan = await aura.scanSystem();
 
+    const btnLmStart = document.getElementById('btn-start-lmserver');
+    const btnWmcpInstall = document.getElementById('btn-install-wmcp');
+    const btnHandyInstall = document.getElementById('btn-install-handy');
+
     if (lastScan.lmStudio.serverRunning) {
       lmStatus.className = 'badge ok';
       lmStatus.textContent = lastScan.lmStudio.hasQwen4 ? 'Qwen4 Ready ✓' : 'Server Running ✓';
@@ -2051,6 +2325,10 @@
         lastScan.lmStudio.models.length > 0
           ? `Detected models: ${lastScan.lmStudio.models.join(', ')}`
           : 'LM Studio server is up, but no model is loaded yet.';
+      if (btnLmStart) {
+        btnLmStart.className = 'btn-ghost tiny';
+        btnLmStart.textContent = 'Server Running ✓';
+      }
       if (lastScan.lmStudio.hasQwen4) {
         const qwenModel = lastScan.lmStudio.models.find((m) => m.toLowerCase().includes('qwen4'));
         if (qwenModel) inputLmModel.value = qwenModel;
@@ -2059,20 +2337,36 @@
       lmStatus.className = 'badge warn';
       lmStatus.textContent = 'Installed (Server Off)';
       lmDetail.textContent = 'Click "Start Local Server" below to wake LM Studio on port 1234.';
+      if (btnLmStart) {
+        btnLmStart.className = 'btn-accent tiny';
+        btnLmStart.textContent = 'Start Local Server';
+      }
     } else {
       lmStatus.className = 'badge warn';
       lmStatus.textContent = 'Not Found';
       lmDetail.textContent = 'Install LM Studio and download qwen/qwen4-35b-a3b for $0 local AI.';
+      if (btnLmStart) {
+        btnLmStart.className = 'btn-ghost tiny';
+        btnLmStart.textContent = 'Start Local Server';
+      }
     }
 
     if (lastScan.handy.installed) {
       handyStatus.className = 'badge ok';
       handyStatus.textContent = 'Handy + Win Mic ✓';
       handyDetail.textContent = `Pre-warmed Windows Offline Mic ready + Handy at ${lastScan.handy.installPath}`;
+      if (btnHandyInstall) {
+        btnHandyInstall.className = 'btn-ghost tiny';
+        btnHandyInstall.textContent = 'Installed ✓';
+      }
     } else {
       handyStatus.className = 'badge ok';
       handyStatus.textContent = 'Win Offline Mic ✓';
       handyDetail.textContent = 'Pre-warmed Windows offline mic works now (both PTT & AUTO).';
+      if (btnHandyInstall) {
+        btnHandyInstall.className = 'btn-accent tiny';
+        btnHandyInstall.textContent = 'Install Handy (winget)';
+      }
     }
 
     const agParts = [];
@@ -2084,6 +2378,10 @@
     agStatus.className = lastScan.antigravity.hasWindowsDesktopMcp ? 'badge ok' : 'badge warn';
     agStatus.textContent = lastScan.antigravity.hasWindowsDesktopMcp ? 'Direct Control ✓' : 'Install Ready';
     agDetail.textContent = agParts.join(' • ');
+    if (btnWmcpInstall) {
+      btnWmcpInstall.className = lastScan.antigravity.hasWindowsDesktopMcp ? 'btn-ghost tiny' : 'btn-accent tiny';
+      btnWmcpInstall.textContent = lastScan.antigravity.hasWindowsDesktopMcp ? 'Installed ✓' : 'Install Windows-MCP';
+    }
   }
 
   function selectWizardTab(tabName) {
@@ -2098,10 +2396,30 @@
 
   // ==================== EXPANDABLE PERSISTENT MEMORY MANAGER ====================
   async function refreshMemoryList() {
-    const list = await aura.listMemories();
-    if (!Array.isArray(list) || !list.length) {
+    const rawList = await aura.listMemories();
+    const allItems = Array.isArray(rawList) ? rawList : [];
+    const pendingCount = allItems.filter((m) => m.status === 'suggested').length;
+    if (memPendingPill) {
+      memPendingPill.textContent = String(pendingCount);
+      memPendingPill.classList.toggle('hidden', pendingCount === 0);
+    }
+
+    const q = (inputMemSearch?.value || '').trim().toLowerCase();
+    const filter = selectMemFilter?.value || 'all';
+    const list = allItems.filter((m) => {
+      if (filter === 'pending' && m.status !== 'suggested') return false;
+      if (filter !== 'all' && filter !== 'pending' && m.category !== filter) return false;
+      if (q && !`${m.title} ${m.details} ${m.category}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!allItems.length) {
       memoryList.innerHTML =
         '<div class="empty-hint">No persistent memories saved yet. Tell Mr. Handy <em>“Remember that I prefer Firefox”</em> or click <strong>+ Add Memory</strong> above!</div>';
+      return;
+    }
+    if (!list.length) {
+      memoryList.innerHTML = '<div class="empty-hint">No memories match your current search/filter.</div>';
       return;
     }
 
@@ -2145,6 +2463,7 @@
           btnApprove.addEventListener('click', async () => {
             await aura.approveMemory(m.id);
             await refreshMemoryList();
+    await refreshUserProfile();
           });
           acts.appendChild(btnApprove);
         }
@@ -2162,6 +2481,7 @@
         btnDel.addEventListener('click', async () => {
           await aura.removeMemory(m.id);
           await refreshMemoryList();
+    await refreshUserProfile();
         });
 
         acts.appendChild(btnEdit);
@@ -2206,6 +2526,7 @@
             details: detArea.value.trim(),
           });
           await refreshMemoryList();
+    await refreshUserProfile();
         });
 
         const btnCancel = document.createElement('button');
@@ -2228,6 +2549,137 @@
       memoryList.appendChild(item);
     }
   }
+
+  async function refreshUserProfile() {
+    const prof = await aura.getUserProfile();
+    if (!prof) return;
+    if (profLocation) profLocation.value = prof.location || '';
+    if (profBrowser) profBrowser.value = prof.browser || '';
+    if (profMusic) profMusic.value = prof.musicService || '';
+    if (profUnits) profUnits.value = prof.units || '°F / mph';
+  }
+
+  btnSaveProfile?.addEventListener('click', async () => {
+    await aura.updateUserProfile({
+      location: profLocation?.value || '',
+      browser: profBrowser?.value || '',
+      musicService: profMusic?.value || '',
+      units: profUnits?.value || '°F / mph',
+    });
+    showStatus('User Profile & Defaults saved!', 2600);
+  });
+
+  let cachedExternalModels = [];
+
+  function renderExternalModelDropdown() {
+    if (!selectExtFetchedModel) return 0;
+    const filter = selectExtPriceFilter ? selectExtPriceFilter.value : 'all';
+    const filtered = cachedExternalModels.filter((m) => {
+      if (filter === 'free') return Boolean(m.isFree);
+      if (filter === 'budget') return Boolean(m.isFree || (m.promptPerM !== null && m.promptPerM < 1));
+      return true;
+    });
+    selectExtFetchedModel.innerHTML = '';
+    const hdr = document.createElement('option');
+    hdr.value = '';
+    const filterLabel = filter === 'free' ? 'Free ($0)' : filter === 'budget' ? '<$1/M' : 'All';
+    hdr.textContent = filtered.length
+      ? `— Select from ${filtered.length} ${filterLabel} models —`
+      : `No models matched "${filterLabel}"`;
+    selectExtFetchedModel.appendChild(hdr);
+    for (const m of filtered) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      selectExtFetchedModel.appendChild(opt);
+    }
+    return filtered.length;
+  }
+
+  selectExtPriceFilter?.addEventListener('change', () => {
+    if (cachedExternalModels.length) {
+      const count = renderExternalModelDropdown();
+      if (extFetchFeedback) {
+        extFetchFeedback.className = 'feedback-line ok';
+        extFetchFeedback.textContent = `Showing ${count} models (${selectExtPriceFilter.value}) — pick one and click Use as Fast or Use as Smart.`;
+      }
+    }
+  });
+
+  btnSetExtFast?.addEventListener('click', () => {
+    const val = selectExtFetchedModel?.value;
+    if (!val) return;
+    if (inputExtFastModel) inputExtFastModel.value = val;
+    if (extFetchFeedback) {
+      extFetchFeedback.className = 'feedback-line ok';
+      extFetchFeedback.textContent = `Fast / Everyday Model set to: ${val}`;
+    }
+  });
+
+  btnSetExtSmart?.addEventListener('click', () => {
+    const val = selectExtFetchedModel?.value;
+    if (!val) return;
+    if (inputExtModel) inputExtModel.value = val;
+    if (extFetchFeedback) {
+      extFetchFeedback.className = 'feedback-line ok';
+      extFetchFeedback.textContent = `Smart / Deep Model set to: ${val}`;
+    }
+  });
+
+  selectExtProvider?.addEventListener('change', () => {
+    const p = selectExtProvider.value;
+    if (p === 'openrouter') {
+      inputExtUrl.value = 'https://openrouter.ai/api/v1';
+      if (inputExtFastModel && (!inputExtFastModel.value || inputExtFastModel.value.startsWith('gpt-'))) {
+        inputExtFastModel.value = 'openrouter/free';
+      }
+      if (!inputExtModel.value || inputExtModel.value.startsWith('gpt-')) {
+        inputExtModel.value = 'anthropic/claude-sonnet-4';
+      }
+    } else if (p === 'openai') {
+      inputExtUrl.value = 'https://api.openai.com/v1';
+      if (inputExtFastModel && (!inputExtFastModel.value || inputExtFastModel.value.includes('/'))) {
+        inputExtFastModel.value = 'gpt-4o-mini';
+      }
+      if (!inputExtModel.value || inputExtModel.value.includes('/')) {
+        inputExtModel.value = 'gpt-4.1';
+      }
+    }
+  });
+
+  inputMemSearch?.addEventListener('input', () => void refreshMemoryList());
+  selectMemFilter?.addEventListener('change', () => void refreshMemoryList());
+
+  btnFetchExtModels?.addEventListener('click', async () => {
+    btnFetchExtModels.textContent = 'Fetching…';
+    if (extFetchFeedback) {
+      extFetchFeedback.className = 'feedback-line';
+      extFetchFeedback.textContent = 'Fetching live model catalog & pricing…';
+    }
+    try {
+      const res = await aura.fetchExternalModels(inputExtUrl.value, inputExtKey.value);
+      if (res.ok && ((Array.isArray(res.detailed) && res.detailed.length) || (Array.isArray(res.models) && res.models.length))) {
+        cachedExternalModels =
+          Array.isArray(res.detailed) && res.detailed.length
+            ? res.detailed
+            : res.models.map((id) => ({ id, label: id, isFree: id.endsWith(':free'), promptPerM: null }));
+        const shown = renderExternalModelDropdown();
+        const freeCount = cachedExternalModels.filter((m) => m.isFree).length;
+        if (extFetchFeedback) {
+          extFetchFeedback.className = 'feedback-line ok';
+          extFetchFeedback.textContent = `Loaded ${cachedExternalModels.length} models (${freeCount} Free, ${shown} shown) — pick from dropdown and click Use as Fast / Smart!`;
+        }
+        selectExtFetchedModel?.focus();
+      } else {
+        if (extFetchFeedback) {
+          extFetchFeedback.className = 'feedback-line err';
+          extFetchFeedback.textContent = `Fetch failed: ${res.error || 'No models returned'}`;
+        }
+      }
+    } finally {
+      btnFetchExtModels.textContent = 'Fetch Models';
+    }
+  });
 
   btnOpenMemoryFolder.addEventListener('click', () => void aura.openMemoryFolder());
   btnToggleAddMemory.addEventListener('click', () => {
@@ -2252,6 +2704,7 @@
     inputMemDetails.value = '';
     memoryAddForm.classList.add('hidden');
     await refreshMemoryList();
+    await refreshUserProfile();
   });
 
   async function openWizard(initialTab = 'connections') {
@@ -2277,11 +2730,20 @@
     checkMouseAbort.checked = settings.mouseGrabAbort !== false;
     checkQwenWeb.checked = settings.localQwenWebSearch !== false;
     checkSmartEye.checked = settings.smartEyeDiff !== false;
+    checkActiveApp.checked = settings.activeAppContext !== false;
     checkWakeWord.checked = Boolean(settings.wakeWordEnabled);
     inputWakePhrase.value = settings.wakeWordPhrase || 'Hey Handy';
+    const wakePct = Math.round((settings.wakeWordSensitivity ?? 0.84) * 100);
+    if (rangeWakeSens) rangeWakeSens.value = String(wakePct);
+    if (wakeSensVal) {
+      const label = wakePct >= 88 ? 'Ultra-Strict' : wakePct >= 80 ? 'TV-Proof' : wakePct >= 72 ? 'Balanced' : 'Loose';
+      wakeSensVal.textContent = `${wakePct}% — ${label}`;
+    }
     selectExtProvider.value = settings.externalProvider || 'none';
     inputExtUrl.value = settings.externalBaseUrl || 'https://openrouter.ai/api/v1';
+    if (inputExtFastModel) inputExtFastModel.value = settings.externalFastModel || 'openrouter/free';
     inputExtModel.value = settings.externalModel || 'anthropic/claude-sonnet-4';
+    if (checkExtAutoRoute) checkExtAutoRoute.checked = settings.externalAutoRoute !== false;
     inputExtKey.value = '';
     inputExtKey.placeholder = settings.hasExternalApiKey
       ? `Saved (${settings.externalApiKeyMasked}) — paste new key to replace`
@@ -2306,6 +2768,7 @@
     await populateDisplays();
     await refreshHotkeyBadge();
     await refreshMemoryList();
+    await refreshUserProfile();
     await setView('wizard');
     void runSystemScan();
   }
@@ -2337,10 +2800,15 @@
   );
   document.getElementById('btn-install-handy').addEventListener('click', async () => {
     const detail = document.getElementById('detail-handy');
-    detail.textContent = 'Running winget install cjpais.Handy…';
+    detail.textContent = 'Checking / installing Handy via winget…';
     const res = await aura.installHandy();
-    detail.textContent = res.ok ? 'Handy installed! Click Rescan PC.' : `Install note: ${res.output.slice(0, 120)}`;
-    if (res.ok) void runSystemScan();
+    const out = String(res.output || '');
+    if (res.ok || /already installed|no available upgrade/i.test(out)) {
+      detail.textContent = 'Handy is already installed and up to date ✓';
+      void runSystemScan();
+    } else {
+      detail.textContent = `Install note: ${out.slice(0, 140)}`;
+    }
   });
   document.getElementById('btn-install-wmcp').addEventListener('click', async () => {
     const detail = document.getElementById('detail-antigravity');
@@ -2393,11 +2861,15 @@
       mouseGrabAbort: checkMouseAbort.checked,
       localQwenWebSearch: checkQwenWeb.checked,
       smartEyeDiff: checkSmartEye.checked,
+      activeAppContext: checkActiveApp.checked,
       wakeWordEnabled: checkWakeWord.checked,
       wakeWordPhrase: inputWakePhrase.value.trim() || 'Hey Handy',
+      wakeWordSensitivity: (Number(rangeWakeSens?.value) || 84) / 100,
       externalProvider: selectExtProvider.value,
       externalBaseUrl: inputExtUrl.value.trim() || 'https://openrouter.ai/api/v1',
+      externalFastModel: inputExtFastModel ? inputExtFastModel.value.trim() || 'openrouter/free' : 'openrouter/free',
       externalModel: inputExtModel.value.trim() || 'anthropic/claude-sonnet-4',
+      externalAutoRoute: checkExtAutoRoute ? checkExtAutoRoute.checked : true,
       imageSaveDir: inputSaveDir.value.trim(),
       monitorMode: selectMonitorMode.value,
       deepThinkerModel: selectDeepModel.value,
@@ -2423,7 +2895,7 @@
 
     audio.setDeviceId(settings.micDeviceId || '');
     audio.setHangoverMs(pauseToleranceToMs(settings.pauseTolerance));
-    audio.setOfflineMode(settings.mode === 'offline-local');
+    audio.setOfflineMode(settings.mode !== 'gemini-live');
     audio.setPttMode(settings.voiceInputMode !== 'handsfree');
     if (settings.voiceInputMode === 'ptt') audio.setPttGate(false);
     applyTheme(settings.theme);
@@ -2455,7 +2927,10 @@
   });
 
   aura.onState((state) => {
-    if (state === 'listening' && settings.voiceInputMode === 'ptt' && !pttRecording) {
+    const micMutedInCurrentMode =
+      (settings.voiceInputMode === 'ptt' && !pttRecording) ||
+      (settings.voiceInputMode === 'handsfree' && !autoMicActive && !offlineAutoActive);
+    if (state === 'listening' && micMutedInCurrentMode) {
       if (!audio.isSpeakingOutput()) {
         setSpeakingButtons(false);
         orb.setState(settings.mode === 'offline-local' ? 'offline' : 'idle');
@@ -2477,8 +2952,8 @@
       clearTimeout(statusClearTimer);
       statusClearTimer = setTimeout(() => {
         const autoOn =
-          (settings.mode === 'gemini-live' && liveConnected && settings.voiceInputMode === 'handsfree') ||
-          (settings.mode === 'offline-local' && offlineAutoActive);
+          (settings.mode === 'gemini-live' && autoMicActive) ||
+          (settings.mode !== 'gemini-live' && offlineAutoActive);
         if (!pttRecording && !autoOn && (orb.state === 'idle' || orb.state === 'offline')) {
           orbStatusPill.classList.add('hidden');
         }
@@ -2494,6 +2969,7 @@
 
   aura.onDisconnected((info) => {
     liveConnected = false;
+    autoMicActive = false;
     pttDesired = false;
     pttRecording = false;
     audio.setPttGate(false);
@@ -2518,7 +2994,7 @@
     if (settings.mode === 'gemini-live' && settings.hasGeminiApiKey) {
       try {
         const ok = await ensureGeminiLiveConnected();
-        if (ok) {
+        if (ok === true) {
           await aura.liveSendText(
             `Briefly tell the user out loud in your British butler voice that their background PC task just finished: ${summary}`,
             { silent: true }
@@ -2567,6 +3043,10 @@
   });
 
   aura.onAgentsUpdated((list) => renderAgentsList(list));
+  aura.onMemoryUpdated(() => {
+    void refreshMemoryList();
+    void refreshUserProfile();
+  });
 
   aura.onAgentCompleted(async ({ agent, summary }) => {
     showStatus(`Agent finished: ${agent.title}`, 5500);
@@ -2590,18 +3070,31 @@
     audio.interrupt();
     audio.playCue('start');
     orb.triggerFunEmote();
+    // Immediate visual registration BEFORE waiting on any network connection!
+    orb.setState('listening');
+    btnMic.classList.add('recording');
+    btnPanelMic.classList.add('recording');
+    btnPanelMic.textContent = '● Sleep Mic';
     wakeSessionActive = true;
-    showStatus(`Heard “${phrase}” — listening (click Mic or Esc to sleep)`, 0, { listening: true });
+    showStatus(`● Heard “${phrase}” — waking…`, 0, { listening: true });
 
-    if (settings.mode === 'offline-local') {
+    if (settings.mode !== 'gemini-live') {
       if (!offlineAutoActive) {
         await toggleAutoHandsFree();
       }
-      // Show red active Mic button so user can click it to turn listening OFF
+      if (!offlineAutoActive) {
+        wakeSessionActive = false;
+        btnMic.classList.remove('recording');
+        btnPanelMic.classList.remove('recording');
+        aura.wakeSetPaused(false);
+        return;
+      }
+      const modeTag = settings.mode === 'external-api' ? 'EXTERNAL' : 'LOCAL';
       btnMic.classList.add('recording');
       btnPanelMic.classList.add('recording');
       btnPanelMic.textContent = '● Sleep Mic';
-      showStatus(`● LISTENING LOCAL (click Mic or Esc to sleep)`, 0, { listening: true });
+      showStatus(`● LISTENING ${modeTag} (auto-sleeps after reply)`, 0, { listening: true });
+      scheduleWakeAutoSleep(12000);
     } else {
       // Online Gemini Live: if currently connected in PTT mode, reconnect in hands-free VAD mode so voice streams!
       if (settings.voiceInputMode !== 'handsfree') {
@@ -2614,15 +3107,33 @@
         audio.setPttMode(false);
         refreshModeBadges();
       }
-      if (!liveConnected) {
+      if (!liveConnected || !autoMicActive) {
         await toggleAutoHandsFree();
       } else {
         orb.setState('listening');
       }
+      // Check if toggleAutoHandsFree succeeded either in Online OR via automatic failover to External/Local!
+      const activeNow =
+        (settings.mode === 'gemini-live' && liveConnected && autoMicActive) ||
+        (settings.mode !== 'gemini-live' && offlineAutoActive);
+      if (!activeNow) {
+        wakeSessionActive = false;
+        btnMic.classList.remove('recording');
+        btnPanelMic.classList.remove('recording');
+        aura.wakeSetPaused(false);
+        return;
+      }
+      const modeTag =
+        settings.mode === 'gemini-live'
+          ? 'ONLINE'
+          : settings.mode === 'external-api'
+            ? 'EXTERNAL'
+            : 'LOCAL';
       btnMic.classList.add('recording');
       btnPanelMic.classList.add('recording');
       btnPanelMic.textContent = '● Sleep Mic';
-      showStatus(`● LISTENING ONLINE (click Mic or Esc to sleep)`, 0, { listening: true });
+      showStatus(`● LISTENING ${modeTag} (auto-sleeps after reply)`, 0, { listening: true });
+      scheduleWakeAutoSleep(12000);
     }
   });
 
@@ -2640,16 +3151,14 @@
   setSpeakingButtons = function (speaking) {
     origSetSpeakingButtons(speaking);
     if (settings.wakeWordEnabled) {
-      const handsFreeOpen =
-        offlineAutoActive ||
-        wakeSessionActive ||
-        (liveConnected && settings.voiceInputMode === 'handsfree');
+      const handsFreeOpen = offlineAutoActive || wakeSessionActive || autoMicActive;
       aura.wakeSetPaused(Boolean(speaking) || pttRecording || handsFreeOpen);
     }
   };
 
-  // Load persisted background agents on boot
+  // Load persisted background agents & memory pending count on boot
   renderAgentsList(await aura.listAgents());
+  void refreshMemoryList();
 
   // Boot into initial view
   refreshModeBadges();

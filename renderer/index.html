@@ -203,7 +203,7 @@
         <div class="wizard-logo">🤖</div>
         <div>
           <div class="brand-name">Mr. Handy — Settings &amp; Setup</div>
-          <div class="brand-sub">Alpha v0.4 • Smart Eye • Local Wake Word • $0 Qwen Web • OpenRouter</div>
+          <div class="brand-sub">Alpha v0.7 • The Workshop • Persistent Memory • Multi-Provider</div>
         </div>
       </div>
       <div class="panel-header-btns">
@@ -214,7 +214,7 @@
     <div class="wizard-tabs">
       <button class="wtab-btn active" data-wtab="connections">Connections &amp; API</button>
       <button class="wtab-btn" data-wtab="voice">Voice, Mic &amp; Persona</button>
-      <button class="wtab-btn" data-wtab="memory">Memory</button>
+      <button class="wtab-btn" data-wtab="memory">Memory <span id="mem-pending-pill" class="mem-pending-badge hidden" style="margin-left:4px">0</span></button>
       <button class="wtab-btn" data-wtab="appearance">Appearance, Paths &amp; AI</button>
       <button class="wtab-btn" data-wtab="guide">How to Use (Guide)</button>
     </div>
@@ -291,32 +291,57 @@
 
         <section class="wizard-section">
           <div class="section-head">
-            <h3>Extra AI Providers — OpenRouter / OpenAI <span class="badge warn" style="margin-left:6px">Untested</span></h3>
+            <h3>External AI Providers — OpenRouter / OpenAI <span class="badge ok" style="margin-left:6px">300+ Models</span></h3>
           </div>
           <p class="helper-text">
-            <strong>Experimental (Untested):</strong> Optionally plug in an <strong>OpenRouter</strong> key (access Claude, GPT, Meta Muse, DeepSeek, etc. with one balance) or direct <strong>OpenAI</strong> key for <em>Deep Thinker</em> &amp; <em>Background Agents</em>. Not yet verified with paid credits. Encrypted locally via Windows DPAPI.
+            Plug in an <strong>OpenRouter</strong> key (access 300+ free &amp; paid models — Claude, Gemini, GPT, DeepSeek, Llama — with one balance) or direct <strong>OpenAI</strong> key. Also serves as automatic failover if Gemini credits run low. Encrypted locally via Windows DPAPI.
           </p>
           <div class="form-grid">
             <label>
               <span>External Provider</span>
               <select id="select-ext-provider">
                 <option value="none">Disabled (Use Gemini + Local Qwen)</option>
-                <option value="openrouter">OpenRouter — Claude / GPT / Muse (Untested)</option>
-                <option value="openai">OpenAI Direct — ChatGPT / GPT (Untested)</option>
-                <option value="custom">Custom OpenAI-Compatible URL (Untested)</option>
+                <option value="openrouter">OpenRouter — 300+ Models (Free &amp; Paid)</option>
+                <option value="openai">OpenAI Direct — ChatGPT / GPT</option>
+                <option value="custom">Custom OpenAI-Compatible URL</option>
               </select>
-            </label>
-            <label>
-              <span>External Model ID</span>
-              <input id="input-ext-model" type="text" value="anthropic/claude-sonnet-4" placeholder="e.g. anthropic/claude-sonnet-4 or gpt-5" />
             </label>
             <label>
               <span>External API Base URL</span>
               <input id="input-ext-url" type="text" value="https://openrouter.ai/api/v1" />
             </label>
             <label>
+              <span>Fast / Everyday Model (Free or Cheap)</span>
+              <input id="input-ext-fast-model" type="text" value="openrouter/free" placeholder="e.g. openrouter/free or google/gemini-2.5-flash" />
+            </label>
+            <label>
+              <span>Smart / Deep Thinking Model (Code &amp; Analysis)</span>
+              <input id="input-ext-model" type="text" value="anthropic/claude-sonnet-4" placeholder="e.g. anthropic/claude-sonnet-4 or deepseek/deepseek-r1" />
+            </label>
+            <label style="grid-column: 1 / -1;">
+              <span>Browse Live Models &amp; Pricing</span>
+              <div class="input-with-btn" style="flex-wrap:wrap;gap:6px;">
+                <select id="select-ext-price-filter" style="flex:0 0 112px;width:112px;" title="Filter fetched models by price">
+                  <option value="all">All Prices</option>
+                  <option value="free">Free ($0)</option>
+                  <option value="budget">&lt;$1/M</option>
+                </select>
+                <button id="btn-fetch-ext-models" type="button" class="btn-accent tiny" title="Fetch live model list with pricing from provider">Fetch Models</button>
+                <select id="select-ext-fetched-model" style="flex:1 1 220px;min-width:180px;">
+                  <option value="">Click “Fetch Models” to browse live models &amp; prices…</option>
+                </select>
+                <button id="btn-set-ext-fast" type="button" class="btn-ghost tiny" title="Assign selected model to Fast / Everyday slot">Use as Fast</button>
+                <button id="btn-set-ext-smart" type="button" class="btn-ghost tiny" title="Assign selected model to Smart / Deep Thinking slot">Use as Smart</button>
+              </div>
+              <div id="ext-fetch-feedback" class="feedback-line" style="margin-top:4px;"></div>
+            </label>
+            <label>
               <span>External API Key (BYOK • Encrypted)</span>
               <input id="input-ext-key" type="password" placeholder="Paste OpenRouter (sk-or-...) or OpenAI (sk-...) key" />
+            </label>
+            <label class="toggle-row" style="align-self:end;padding-bottom:6px;display:flex;flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+              <input id="check-ext-autoroute" type="checkbox" checked style="width:auto;margin:0;flex-shrink:0;" />
+              <span style="font-size:12px;line-height:1.35;">Auto-Route Fast vs Smart (everyday chat uses Fast/Free; coding, vision &amp; deep analysis auto-escalate to Smart)</span>
             </label>
           </div>
         </section>
@@ -357,6 +382,10 @@
               <input id="input-wake-phrase" type="text" value="Hey Handy" placeholder="Hey Handy" />
             </label>
           </div>
+          <label style="display:block;margin-top:10px" title="Higher values reject TV/background chatter more aggressively">
+            <span>TV / Background Rejection Strictness (<span id="wake-sens-val">84% — TV-Proof</span>)</span>
+            <input id="range-wake-sens" type="range" min="60" max="95" step="1" value="84" />
+          </label>
         </section>
 
         <section class="wizard-section">
@@ -384,6 +413,7 @@
               <span>Default AI Engine</span>
               <select id="select-mode">
                 <option value="gemini-live">Online Gemini 4 Live (Smart Routing)</option>
+                <option value="external-api">External Provider (OpenRouter / OpenAI Main)</option>
                 <option value="offline-local">100% Local Offline (Windows Mic + Qwen4)</option>
               </select>
             </label>
@@ -461,6 +491,41 @@
             <span>Auto-inject compact persistent memory digest on session start</span>
           </label>
 
+          <div class="detect-card" style="margin-bottom:10px">
+            <div class="detect-row" style="margin-bottom:6px">
+              <strong>User Profile &amp; Defaults (Compact Shared Table)</strong>
+              <button id="btn-save-profile" type="button" class="btn-accent tiny">Save Profile</button>
+            </div>
+            <div class="form-grid">
+              <label>
+                <span>Location (City / ZIP)</span>
+                <input id="prof-location" type="text" placeholder="e.g. Tallahassee, FL" />
+              </label>
+              <label>
+                <span>Preferred Browser</span>
+                <input id="prof-browser" type="text" placeholder="e.g. Firefox, Chrome, Edge" />
+              </label>
+              <label>
+                <span>Music Service</span>
+                <select id="prof-music">
+                  <option value="">Ask me first</option>
+                  <option value="spotify">Spotify</option>
+                  <option value="youtube_music">YouTube Music</option>
+                  <option value="youtube">Free YouTube (Browser)</option>
+                  <option value="apple_music">Apple Music</option>
+                  <option value="amazon_music">Amazon Music</option>
+                </select>
+              </label>
+              <label>
+                <span>Units</span>
+                <select id="prof-units">
+                  <option value="°F / mph">Imperial (°F / mph)</option>
+                  <option value="°C / km/h">Metric (°C / km/h)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
           <form id="memory-add-form" class="mem-form hidden">
             <div class="form-grid">
               <label>
@@ -485,6 +550,17 @@
               <button id="btn-cancel-add-memory" type="button" class="btn-ghost tiny">Cancel</button>
             </div>
           </form>
+
+          <div class="row-gap" style="margin-bottom:8px">
+            <input id="input-mem-search" type="text" placeholder="Search memories…" style="flex:1;min-width:120px" />
+            <select id="select-mem-filter" style="width:auto">
+              <option value="all">All Categories</option>
+              <option value="pending">Pending Approval</option>
+              <option value="preference">Preferences</option>
+              <option value="project">Projects</option>
+              <option value="note">Notes</option>
+            </select>
+          </div>
 
           <div id="memory-list" class="mem-list">
             <div class="empty-hint">No persistent memories saved yet. Tell Mr. Handy <em>“Remember that I prefer Firefox”</em> or click <strong>+ Add Memory</strong> above!</div>
@@ -559,6 +635,10 @@
               <input id="check-smart-eye" type="checkbox" checked />
               <span>Smart Eye pixel-diff (saves ~80% vision tokens)</span>
             </label>
+            <label class="checkbox-row" title="Shares the focused Windows app title (without taking a screenshot) so Mr. Handy knows what app you are using">
+              <input id="check-active-app" type="checkbox" checked />
+              <span>Active-App Context (focused window title)</span>
+            </label>
           </div>
           <div class="input-with-btn">
             <input id="input-save-dir" type="text" placeholder="C:\Users\...\Pictures\MrHandy" />
@@ -623,61 +703,58 @@
       <div id="wtab-guide" class="wtab-pane">
         <section class="wizard-section">
           <div class="section-head">
-            <h3>Quick Controls</h3>
+            <h3>Quick Controls &amp; Voice Modes</h3>
           </div>
           <div class="guide-list">
             <div><strong>Hold Global Hotkey (default Ctrl+Space):</strong> True Hold-to-Talk from <em>any</em> Windows app. In PTT mode, Mr. Handy waits 100% until you release the key—even if you pause mid-sentence.</div>
-            <div><strong>Click PTT / AUTO Badge on Mr. Handy:</strong> Toggles Push-to-Talk vs. Hands-Free AUTO (adjust Pause Tolerance under <em>Voice, Mic &amp; Persona</em> if he responds too fast).</div>
-            <div><strong>Click Online / Local:</strong> Switches between Online <strong>Gemini 4 Live</strong> and 100% offline <strong>Local Qwen4 ($0)</strong>.</div>
-            <div><strong>Left-Click Mr. Handy:</strong> Always opens/closes Chat History &amp; Visuals (even while he is talking!).</div>
-            <div><strong>Stop Speech (🔇 Button or Esc):</strong> Click the <strong>🔇</strong> button on the floating bar or in the Chat header (or press <strong>Esc</strong>) to immediately silence the rest of Mr. Handy’s reply.</div>
-            <div><strong>Right-Click Mr. Handy:</strong> Poke him for 3 fun butler animations (360° barrel roll, polite British bow &amp; wink, or thruster hop &amp; wave)!</div>
-            <div><strong>Local Wake Word (“Hey Handy”):</strong> Enable under <em>Voice, Mic &amp; Persona</em> to wake Mr. Handy hands-free in both Online and Local modes. Click the glowing red <strong>Mic</strong> button (or press <strong>Esc</strong>) to put him back to sleep.</div>
+            <div><strong>Click PTT / AUTO Badge:</strong> Toggles Push-to-Talk vs. Hands-Free AUTO. In AUTO mode, toggling the Mic button off cleanly mutes your mic <em>without</em> cutting off Mr. Handy while he finishes speaking!</div>
+            <div><strong>Click Mode Badge (Online / External / Local):</strong> Cycles between <strong>Online Gemini 4 Live</strong>, optional <strong>External Provider</strong> (OpenRouter / OpenAI once keyed), and <strong>100% Local Qwen4 ($0)</strong>.</div>
+            <div><strong>Left-Click Mr. Handy:</strong> Opens/closes Chat History, Visuals, &amp; Agents (even while speaking). <strong>Right-Click</strong> for 3 fun butler animations!</div>
+            <div><strong>Stop Speech (■ Button or Esc):</strong> Immediately silences Mr. Handy’s current reply.</div>
+            <div><strong>Rapid / Terse Voice Mode:</strong> Toggle between <em>Classic British Butler</em> and snappy <em>Rapid / Terse</em> confirmations under <em>Voice, Mic &amp; Persona</em>.</div>
+            <div><strong>TV-Proof Local Wake Word (“Hey Handy” — $0 CPU):</strong> Enable under <em>Voice, Mic &amp; Persona</em> and tune the <strong>TV / Background Rejection Strictness</strong> slider (default 84% TV-Proof) so room audio doesn’t trigger him by mistake.</div>
           </div>
         </section>
 
         <section class="wizard-section">
           <div class="section-head">
-            <h3>Instant Quick Actions (&lt;150ms) &amp; Visual Cards</h3>
+            <h3>Instant Fast-Path Actions (&lt;350ms, $0) &amp; Music</h3>
           </div>
           <div class="guide-list">
-            <div><strong>Instant PC Controls ($0):</strong> Say <em>“Pause music”</em>, <em>“Skip track”</em>, <em>“Mute my PC”</em>, <em>“Turn volume up”</em>, <em>“Snap this window left”</em>, <em>“Show desktop”</em>, or <em>“What’s eating my RAM?”</em>—runs locally in ~150ms without launching the full desktop agent!</div>
-            <div><strong>Re-Openable Pop-Up Cards &amp; Charts:</strong> Ask for a recipe, checklist, comparison table, bar chart, or code snippet—Mr. Handy speaks a crisp 1-sentence summary and pops up a copyable card. Click <strong>✨ Open “…”</strong> inside Chat anytime to bring it back pinned open!</div>
+            <div><strong>Instant Weather &amp; Local Time:</strong> Ask <em>“What’s the temperature right now?”</em> or <em>“What time is it?”</em>—uses your saved Profile location and hits our &lt;350ms Open-Meteo API ($0). If your city isn’t set yet, he’ll ask first instead of searching blindly!</div>
+            <div><strong>Instant Music &amp; Now Playing:</strong> Say <em>“Play Ott”</em> (supports Spotify, YouTube Music, Apple Music, Amazon Music, or free YouTube auto-play) or <em>“What song is playing?”</em> (&lt;200ms Windows media check, $0).</div>
+            <div><strong>Instant App Launch &amp; PC Controls:</strong> Say <em>“Open Firefox / Calculator / Steam / Discord / VS Code”</em>, <em>“Pause music”</em>, <em>“Mute my PC”</em>, <em>“Maximize / Minimize / Close window”</em>, <em>“Snap left”</em>, <em>“Lock PC”</em>, or <em>“What’s eating my RAM?”</em>.</div>
+            <div><strong>Live Slickdeals &amp; Fast Web Search:</strong> Deal queries automatically blend live <strong>Slickdeals</strong> listings with fast minimal-thinking Google Search grounding (15s cap + $0 DuckDuckGo fallback).</div>
           </div>
         </section>
 
         <section class="wizard-section">
           <div class="section-head">
-            <h3>How to Make Mr. Handy Think Harder (Model Escalation)</h3>
+            <h3>The Workshop, Persistent Memory &amp; Background Builders</h3>
           </div>
           <div class="guide-list">
-            <div>Everyday voice chat runs on fast <strong>Gemini 4 Live</strong> to keep latency low and costs tiny. For complex coding, math, strategy, or tough troubleshooting, Mr. Handy automatically escalates upward to <strong>Gemini 4 Carbon</strong> (or <strong>Neon</strong>)—or just trigger it anytime by saying:</div>
+            <div><strong>The Workshop (🛠 Workshop):</strong> Infinite pan-and-zoom visual board with <strong>Named Project Boards</strong>, drag-to-resize cards, inline note editing (<strong>✎</strong>), <strong>+ Note</strong>, <strong>📁 Builds</strong>, and one-click <strong>📤 Export</strong> to standalone HTML. Say <em>“Open my PC Upgrade workshop”</em> or click <strong>🛠 Pin</strong> on any pop-up card!</div>
+            <div><strong>Persistent Memory &amp; User Profile (🧠 Memory):</strong> Store your Location, Browser, Music Service, and Units in one compact <strong>User Profile &amp; Defaults</strong> table, plus expandable Project &amp; Note cards (searchable &amp; filterable). Explicit <em>“Remember that…”</em> saves immediately; inferred facts queue as amber <strong>PENDING</strong> suggestions with one-click <strong>✓ Keep / ✕ Dismiss</strong>!</div>
+            <div><strong>Talker / Builder Split &amp; Orbiting Workers (Agents Tab):</strong> Ask Mr. Handy to build interactive HTML widgets (saved to <code>Documents\MrHandy-Builds</code> &amp; auto-pinned to The Workshop), run async research, or schedule recurring Slickdeals/news watchers—mini-drones orbit him while they run! Click <strong>⚡ Retry Smarter</strong> anytime to escalate a worker to <strong>Gemini 4 Carbon</strong>.</div>
+          </div>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Screen Co-Pilot, PC Control &amp; Deep Escalation</h3>
+          </div>
+          <div class="guide-list">
+            <div><strong>Glowing Screen Co-Pilot Highlights:</strong> Say <em>“Highlight where the settings button is”</em>—draws click-through neon boxes &amp; rings right over any app (double-tap <strong>Esc</strong> to clear).</div>
+            <div><strong>Direct PC Control + Live Steering &amp; Kill Switch:</strong> For multi-step UI tasks inside apps, talk mid-task to redirect him (<em>“Click Store instead”</em>), or grab &amp; move the mouse (&gt;140px) / double-tap <strong>Esc</strong> to stop immediately.</div>
+            <div><strong>Deep Reasoning &amp; Best Image Model:</strong> Say <em>“Think deeper”</em> / <em>“Use Carbon”</em> to escalate to <strong>Gemini 4 Carbon</strong> (or your External OpenRouter/OpenAI model), or say <em>“Use your best image model”</em> for <strong>Nano Banana 3</strong>!</div>
             <div class="guide-phrases">
               <span class="phrase-pill">“Think deeper about…”</span>
-              <span class="phrase-pill">“Think harder on this…”</span>
-              <span class="phrase-pill">“Use your smarter model…”</span>
-              <span class="phrase-pill">“Use a higher model…”</span>
-              <span class="phrase-pill">“Give me a deep dive on…”</span>
-              <span class="phrase-pill">“Really think about this…”</span>
-              <span class="phrase-pill">“Take your time on this…”</span>
-              <span class="phrase-pill">“Use Carbon / Use Neon…”</span>
+              <span class="phrase-pill">“Open my PC Upgrade workshop”</span>
+              <span class="phrase-pill">“Check Slickdeals for…”</span>
+              <span class="phrase-pill">“Build an interactive widget…”</span>
+              <span class="phrase-pill">“What song is playing?”</span>
+              <span class="phrase-pill">“Remember I prefer Firefox”</span>
             </div>
-          </div>
-        </section>
-
-        <section class="wizard-section">
-          <div class="section-head">
-            <h3>Everything Mr. Handy Can Do</h3>
-          </div>
-          <div class="guide-list">
-            <div><strong>Screen Co-Pilot Highlights (Skydive-Style):</strong> Say <em>“Highlight where the settings button is on my screen”</em> or <em>“Point at the search bar”</em>—Mr. Handy draws glowing, click-through boxes &amp; rings right over any Windows app! Double-tap <strong>Esc</strong> to clear anytime.</div>
-            <div><strong>Live Mid-Task PC Steering &amp; Kill Switch:</strong> While Mr. Handy is operating your PC, talk anytime to redirect him (<em>“Wait, click Store instead”</em>). Need control back? Deliberately grab &amp; move the mouse (&gt;140px — immune to optical jitter!) or double-tap <strong>Esc</strong> from any app.</div>
-            <div><strong>Persistent Background Agents &amp; Watchers (Agents Tab):</strong> Spin up async research workers, recurring deal/news watchers (<em>“Every 30 minutes check…”</em>), or spoken reminders (<em>“Remind me in 10 minutes…”</em>) without blocking your voice chat.</div>
-            <div><strong>Screen &amp; Clipboard Vision:</strong> Say <em>“Look at my screen”</em> (auto-tracks cursor monitor) or <em>“Check my clipboard”</em>.</div>
-            <div><strong>Recipes, Lists &amp; Custom Art:</strong> Say <em>“Show me a recipe for…”</em> for a copyable pop-up text card (with <strong>Keep Open</strong> &amp; <strong>Copy</strong>), or <em>“Generate a picture of…”</em> for custom Nano Banana artwork.</div>
-            <div><strong>Local Wake Word (“Hey Handy” — Off by Default):</strong> Turn on under <em>Voice, Mic &amp; Persona</em> to stay at $0 cloud cost while idle and wake Mr. Handy hands-free by saying <em>“Hey Handy”</em>.</div>
-            <div><strong>Zero-Cost Local AI + Free Web Search ($0):</strong> Flip to <strong>Local</strong> mode to run on LM Studio Qwen4—now with optional <strong>$0 DuckDuckGo live web search</strong> so you can look up news, prices, and facts without spending any Gemini credits!</div>
-            <div><strong>Smart Eye Vision &amp; Updates:</strong> Continuous <strong>Eye</strong> mode skips unchanged static frames (~80% fewer tokens), and <strong>Check Updates</strong> under <em>Connections &amp; API</em> checks GitHub Releases for new builds.</div>
           </div>
         </section>
       </div>

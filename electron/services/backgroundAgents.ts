@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { askDeepThinker, searchLiveWeb } from './mediaAndSearch';
-import { queryLocalLmStudio, searchDuckDuckGoFree } from './router';
+import { queryLocalLmStudio, searchDuckDuckGoFree, searchSlickdealsFree } from './router';
 import { SettingsStore } from './settingsStore';
 
 export type BackgroundAgentKind = 'research' | 'builder' | 'watcher' | 'reminder';
@@ -383,10 +383,24 @@ export class BackgroundAgentManager extends EventEmitter {
         let localPrompt = agent.prompt;
         if (settings.localQwenWebSearch !== false) {
           try {
-            const ddg = await searchDuckDuckGoFree(agent.prompt);
+            const wantsDeals = /\b(deal|deals|discount|sale|clearance|slickdeals)\b/i.test(agent.prompt);
+            const [ddg, sd] = await Promise.all([
+              searchDuckDuckGoFree(agent.prompt),
+              wantsDeals
+                ? searchSlickdealsFree(agent.prompt)
+                : Promise.resolve({ contextText: '', sources: [] }),
+            ]);
+            const extraBlocks: string[] = [];
+            if (sd.contextText) {
+              sources.push(...sd.sources);
+              extraBlocks.push(`[Live Slickdeals Feed ($0)]:\n${sd.contextText}`);
+            }
             if (ddg.contextText) {
-              sources = ddg.sources;
-              localPrompt = `${agent.prompt}\n\n[Live Web Search Snippets ($0 DuckDuckGo)]:\n${ddg.contextText}\n\nAnswer accurately using these fresh results.`;
+              sources.push(...ddg.sources);
+              extraBlocks.push(`[Live Web Search Snippets ($0 DuckDuckGo)]:\n${ddg.contextText}`);
+            }
+            if (extraBlocks.length) {
+              localPrompt = `${agent.prompt}\n\n${extraBlocks.join('\n\n')}\n\nAnswer accurately using these fresh results.`;
             }
           } catch {
             // offline fallback cleanly

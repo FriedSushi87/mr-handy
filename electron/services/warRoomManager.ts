@@ -1,7 +1,8 @@
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, shell } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 
 export type WarRoomCardKind = 'html' | 'note' | 'image' | 'widget';
@@ -330,6 +331,78 @@ export class WarRoomManager {
     card.y = Math.round(y);
     board.updatedAt = Date.now();
     this.save();
+    return true;
+  }
+
+  resizeCard(id: string, w: number, h: number): boolean {
+    const board = this.ensureDefaultBoard();
+    const card = board.cards.find((c) => c.id === id);
+    if (!card) return false;
+    card.w = Math.max(220, Math.min(1100, Math.round(w)));
+    card.h = Math.max(140, Math.min(900, Math.round(h)));
+    board.updatedAt = Date.now();
+    this.save();
+    return true;
+  }
+
+  updateCardContent(id: string, content: string, title?: string): boolean {
+    const board = this.ensureDefaultBoard();
+    const card = board.cards.find((c) => c.id === id);
+    if (!card) return false;
+    card.content = String(content ?? '');
+    if (title && title.trim()) card.title = title.trim().slice(0, 100);
+    board.updatedAt = Date.now();
+    this.save();
+    this.broadcast();
+    return true;
+  }
+
+  async exportBoardHtml(): Promise<{ ok: boolean; filePath: string }> {
+    const board = this.ensureDefaultBoard();
+    const outDir = path.join(os.homedir(), 'Documents', 'MrHandy-Workshop');
+    fs.mkdirSync(outDir, { recursive: true });
+    const slug =
+      board.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 36) || 'workshop';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filePath = path.join(outDir, `${slug}-${stamp}.html`);
+
+    const esc = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const sections = board.cards
+      .map((c) => {
+        let body = '';
+        if (c.kind === 'image') {
+          body = `<img src="${c.content}" style="max-width:100%;border-radius:8px"/>`;
+        } else if (c.kind === 'html') {
+          body = c.content;
+        } else if (c.kind === 'widget') {
+          body = `<iframe sandbox="allow-scripts" srcdoc="${esc(c.content)}" style="width:100%;height:${c.h}px;border:1px solid #334155;border-radius:8px;background:#0b1220"></iframe>`;
+        } else {
+          body = `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${esc(c.content)}</pre>`;
+        }
+        return `<section style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:16px"><h2 style="margin:0 0 10px;font-size:16px;color:#38bdf8">${esc(c.title)} <small style="opacity:.6;font-size:11px">[${esc(c.kind)}]</small></h2><div>${body}</div></section>`;
+      })
+      .join('\n');
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Mr. Handy Workshop — ${esc(board.name)}</title></head><body style="background:#060a14;color:#e2e8f0;font-family:'Segoe UI',system-ui,sans-serif;max-width:960px;margin:28px auto;padding:0 18px"><h1>🛠 Mr. Handy Workshop — ${esc(board.name)}</h1><p style="opacity:.7;font-size:13px">Exported ${new Date().toLocaleString()} • ${board.cards.length} item(s)</p>${sections || '<p>No cards on this board.</p>'}</body></html>`;
+    fs.writeFileSync(filePath, html, 'utf8');
+    await shell.openPath(filePath);
+    return { ok: true, filePath };
+  }
+
+  async openBuildsFolder(): Promise<boolean> {
+    const outDir = path.join(os.homedir(), 'Documents', 'MrHandy-Builds');
+    fs.mkdirSync(outDir, { recursive: true });
+    await shell.openPath(outDir);
     return true;
   }
 

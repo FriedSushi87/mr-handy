@@ -2,7 +2,7 @@
   <img src="build/icon.png" alt="Mr. Handy" width="140" />
 </p>
 
-<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.6)</h1>
+<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.7)</h1>
 
 <p align="center">
   <a href="https://github.com/FriedSushi87/mr-handy/releases"><img src="https://img.shields.io/github/downloads/FriedSushi87/mr-handy/total?style=flat-square&color=3be8b0" alt="GitHub Downloads" /></a>
@@ -12,8 +12,8 @@
 </p>
 
 <p align="center">
-  An open-source, <strong>Skydive-inspired</strong> voice &amp; vision desktop co-pilot for Windows—styled as a floating 3-armed British robot butler.<br/>
-  Draws <strong>glowing click-through highlights</strong> directly on your screen, controls Windows apps with <strong>live mid-task voice steering</strong> &amp; <strong>jitter-proof kill switch</strong>, runs <strong>persistent background agents &amp; watchers</strong>, escalates hard questions to <strong>Gemini 4 Carbon / Neon</strong>, and drops to <strong>100% offline ($0) local Qwen4</strong> in one click.
+  An open-source, <strong>Skydive-inspired</strong> voice, vision &amp; multi-agent desktop co-pilot for Windows—styled as a floating 3-armed British robot butler.<br/>
+  Features <strong>The Workshop</strong> infinite visual canvas, <strong>Talker/Builder</strong> orbiting background workers, <strong>Persistent Memory with Approval Guardrail</strong>, <strong>glowing click-through screen highlights</strong>, <strong>&lt;350ms instant Weather / Music / PC quick actions</strong>, <strong>Gemini 4 Live + OpenRouter/OpenAI</strong>, and <strong>100% offline ($0) local Qwen4</strong>.
 </p>
 
 ---
@@ -22,50 +22,46 @@
 
 Grab the latest pre-built binaries from the [**Releases page**](https://github.com/FriedSushi87/mr-handy/releases):
 
-- **`Mr. Handy Setup 0.6.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
-- **`Mr. Handy 0.6.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
+- **`Mr. Handy Setup 0.7.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
+- **`Mr. Handy 0.7.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
 
-> **Windows SmartScreen Note:** Because this early alpha `.exe` is not code-signed yet, Windows Defender SmartScreen will show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** to start Mr. Handy.
+> **Windows SmartScreen Note:** Because this early alpha `.exe` is unsigned, Windows Defender SmartScreen will show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** to start Mr. Handy.
 >
-> **BYOK Privacy:** Zero API keys or telemetry are bundled. Your Gemini Studio API key is encrypted locally via Windows DPAPI (`safeStorage`), or flip to **Local** mode for $0 offline use via LM Studio.
+> **BYOK Privacy:** Zero API keys or telemetry are bundled. Your API keys are encrypted locally via Windows DPAPI (`safeStorage`), or flip to **Local** mode for $0 offline use via LM Studio.
 
 ---
 
-## Why Mr. Handy? (Skydive-Style Co-Pilot Built for Windows)
+## Key Features
 
-While OpenAI’s **Skydive** is currently macOS-only and requires a $100–$500/mo subscription, **Mr. Handy** brings real-time voice, glowing on-screen visual guidance, and hands-free PC automation directly to **Windows 10/11**—free, open-source, and plug-and-play with a GUI installer:
+### Visual Stage, Persistent Memory & Background Agents
+- **The Workshop (`🛠 Workshop`) Infinite Visual Stage + Named Project Boards:** API-driven (`127.0.0.1:17890`) pan-and-zoom workbench where you and Mr. Handy pin live interactive HTML widgets, comparison tables, research cards, and notes side-by-side. Supports **Named Project Boards** by voice (*"Open my PC Upgrade workshop"*), drag-to-resize cards, inline note editing (`✎`), `+ Note`, `📁 Builds`, and one-click **`📤 Export`** to standalone HTML.
+- **Talker / Builder Split & Orbiting Worker Sprites:** Voice chat stays fast and uninterrupted while background **Builder** agents write code/interactive HTML widgets (saved to `Documents\MrHandy-Builds` and auto-pinned to The Workshop), **Research** agents dig online, and **Watchers/Reminders** run on schedule—with animated **orbiting mini-drones**, a live status ticker, formatted Markdown results + **Model** badges, and one-click **⚡ Retry Smarter** escalation to **Gemini 4 Carbon**.
+- **File-Backed Persistent Memory + User Profile Table (`🧠 Memory`):**
+  - Compact **User Profile & Defaults** table (`Location`, `Preferred Browser`, `Music Service`, `Units`) + searchable/filterable Project & Note accordion cards mirrored to `memory.md` and auto-injected into every session.
+  - **Suggested vs. Explicit Guardrail:** Explicit *"Remember that…"* saves immediately; inferred facts queue as amber **`PENDING`** suggestions with one-click **`✓ Keep` / `✕ Dismiss`** buttons right in Chat and Settings.
 
-- **The Workshop (`🛠 Workshop`) Infinite Visual Stage + Named Project Boards:** An API-driven (`127.0.0.1:17890`) pan-and-zoom visual workbench where you and Mr. Handy can pin live HTML widgets, comparison tables, research cards, and notes side-by-side. Create, switch, and persist multiple **Named Project Boards** by voice (*"Open my PC Upgrade workshop"*) or toolbar dropdown.
-- **Talker / Builder Split &amp; Orbiting Worker Sprites:** Voice chat stays fast and live while background **Builder** agents write code/interactive HTML widgets (saved to `Documents\MrHandy-Builds` and auto-pinned to The Workshop), **Research** agents dig online, and **Watchers/Reminders** run on schedule—complete with **orbiting mini-drone sprites**, a live status ticker under Mr. Handy, formatted Markdown results + assigned model badges, and one-click **⚡ Retry Smarter** escalation to Gemini 4 Carbon.
-- **File-Backed Persistent Memory with Approval Guardrail (`🧠 Memory` Tab):** Structured `memories.json` + readable `memory.md` auto-injected into Gemini Live &amp; Local Qwen4 prompts so important preferences and projects survive session expirations. Includes an expandable accordion UI (edit/delete) plus a **Suggested vs. Explicit Guardrail** (explicit *"Remember that…"* saves immediately; inferred facts queue as `PENDING` with one-click `✓ Keep` / `✕ Dismiss` in Chat &amp; Settings).
-- **Rapid / Terse Voice Mode:** Switch between `Classic British Butler` and snappy `Rapid / Terse` line-cook confirmations in Settings → Voice.
-- **Glowing On-Screen Co-Pilot Highlights (Skydive-Style):** Say *"Highlight where the settings button is on my screen"* or *"Point at the search bar"*—Mr. Handy renders glowing, **100% click-through** neon boxes, target rings, and callout labels directly over any Windows app or browser. Double-tap `Esc` to clear anytime.
-- **Direct Windows PC Control (`windows-mcp`) + Live Voice Steering:** Open Steam, navigate websites, switch accounts, organize files, or install apps by voice. Speak mid-task to redirect him (*"Wait, click Store instead"*), or reclaim control instantly with a **jitter-proof >140px mouse-grab** (immune to optical gaming mouse micro-jitter!) or global **double-`Esc`**.
-  - *Tip:* **Gemini 4 Neon** (default) is strongly recommended for accurate multi-step UI navigation; direct URL/Steam launches short-circuit in ~1–2 seconds with zero 10s MCP lockouts!
-- **Persistent Background Agents, Watchers &amp; Reminders (`Agents` Tab):** Spin up parallel async research workers, recurring deal/news monitors (*"Every 30 minutes check Steam for Star Trek deals"*), or spoken timers (*"Remind me in 10 minutes…"*)—persisted across restarts, without blocking your live voice chat.
-- **Anti-Cutoff Hold-to-Talk (`Ctrl+Space`) &amp; Hands-Free AUTO:** Hold your global hotkey from *any* app or game—in PTT mode, Mr. Handy waits 100% until you release the key (even if you pause mid-sentence). Includes a live **"Heard: …"** whisper pill, dedicated **Stop Voice (`■` / `Esc`)** button, and configurable AUTO Pause Tolerance (`Quick` / `Normal` / `Patient`).
-- **Smart Tiered Model Routing &amp; Cost Control:**
-  - Everyday British voice chat runs fast &amp; cheap on **Gemini 4 Live** with automatic **sliding-window context compression** (keeps follow-up context sharp without token bloat over long sessions).
-  - Hard coding/math/strategy—or saying *"think deeper"*, *"think harder"*, *"use your smarter model"*, or *"deep dive"*—escalates upward to **Gemini 4 Carbon** or **Neon**.
-  - **Live Web Search** with clickable source links + **Formatted Markdown &amp; Tables** in Chat.
-  - **Nano Banana** custom artwork generation (auto-saved to your Pictures folder) &amp; **copyable rich-text pop-cards** (recipes, lists, steps) with hover-pause, **Keep Open**, and one-click **Copy**.
-- **100% Offline Local Mode ($0):** Flip **Online → Local** to run completely privately using pre-warmed Windows offline speech recognition + **LM Studio** (tested with `qwen/qwen4-35b-a3b`).
-- **Animated 3-Armed Robot (or Fluid Glass Orb):** 60fps frameless overlay with distinct animations for *Thinking*, *Searching*, *Painting*, and *Operating PC*, plus **3 fun interactive butler emotes** on right-click!
+### Multi-Provider Engines & 12-Pattern Smart Routing
+- **3-Way Main Mode Cycling + Automatic Failover:** Switch effortlessly between **Online Gemini 4 Live**, **External Provider (OpenRouter / OpenAI with live priced 300+ Model Browser, Free / `<$1/M` filter, Dual-Tier Fast vs. Smart Auto-Routing & cross-provider tools)**, and **100% Offline Local Qwen4 ($0)** via LM Studio—with **automatic credit-depleted failover** from Gemini Live straight to OpenRouter or Local!
+- **Instant Fast-Path Engine (<350ms, $0):**
+  - **Instant Weather:** Pre-flight checks your Profile location (asks first if unknown!) and hits Open-Meteo in **<350ms ($0)**.
+  - **Instant Music & Now Playing:** *"Play Ott"* (Spotify, YouTube Music, Apple Music, Amazon Music, or free YouTube auto-play) and *"What song is playing?"* (**<200ms** Windows media check).
+  - **Instant App Launcher & Window Control:** Launch Firefox, Chrome, Steam, Discord, Spotify, Calculator, VS Code, Terminal, or control volume, media, snap/maximize/minimize/close windows, lock PC, check CPU/RAM vitals, and local time—all in **<150ms** without touching the screenshot agent.
+  - **Slickdeals + Fast Web Search:** Deal/discount queries automatically blend live **Slickdeals** listings with minimal-thinking Google Search grounding (15s cap + `$0` DuckDuckGo fallback).
+- **Skydive-Style Glowing Screen Highlights & Live PC Control:** Draw click-through neon highlights over any Windows app (*"Point at the settings button"*), or let **Gemini 4 Neon** + **Windows-MCP** (UIA Turbo + Set-of-Mark + Batched Actions) operate apps with live voice steering, jitter-proof >140px mouse-grab abort, and double-`Esc` kill switch.
+- **Local Whisper Dictation, Natural British Neural Voice & TV-Proof Wake Word:** True Hold-to-Talk (`Ctrl+Space`), Hands-Free AUTO (muting mic lets Mr. Handy finish speaking!), **100% Local Neural Whisper STT (`faster-whisper`)** with 450ms pre-roll buffer, **natural `$0` British Neural TTS (`en-GB-RyanNeural` / `ThomasNeural`)** for Local & External modes, **Rapid / Terse Voice Mode**, and a **$0 Local Wake Word (`"Hey Handy"`)** with TV-Proof Strictness slider and automatic mic sleep after music starts or 9s of silence.
+- **Typed Pop-Up Cards & Nano Banana Art:** Copyable recipes, checklists, comparison tables, bar charts, and code cards (re-openable from Chat), plus **Nano Banana 2.1 / 3** custom artwork (say *"use your best image model"* for Nano Banana 3, auto-saved to `Pictures\MrHandy`).
 
 ---
 
 ## Quick Start
 
-1. Launch Mr. Handy and open **Connections &amp; API** (opens automatically on first run).
-2. Click **Open Google AI Studio ↗**, paste your Gemini API key, and click **Test Key**.
-3. Pick your microphone and test the live meter under **Voice, Mic &amp; Persona**.
-4. *(Optional)* Click **Install Windows-MCP** for hands-free PC control, or start **LM Studio** (`qwen/qwen4-35b-a3b`) for $0 offline AI.
-5. Click **Save &amp; Launch Mr. Handy**!
+1. Launch Mr. Handy and open **Connections & API** (opens automatically on first run).
+2. Paste your **Gemini Studio API key** (and/or optional **OpenRouter / OpenAI key**), or start **LM Studio** (`qwen/qwen4-35b-a3b`) for $0 offline AI.
+3. *(Optional)* Fill in your **Location** & **Music Service** under **Settings → Memory → User Profile & Defaults**, and click **Install Windows-MCP** for hands-free PC control.
+4. Click **Save & Launch Mr. Handy**!
    - **Hold `Ctrl+Space`** (any app) to speak; release to send.
-   - **Click `PTT` / `AUTO`** badge on Mr. Handy to switch Push-to-Talk vs. Hands-Free.
-   - **Left-click** Mr. Handy anytime to open/close Chat History, Visuals, &amp; Agents.
-   - **Click `■` / `■ Stop Voice` (or press `Esc`)** to stop him talking immediately.
-   - **Right-click** Mr. Handy for 3 fun butler animations.
+   - **Click `PTT` / `AUTO`** badge to switch Push-to-Talk vs. Hands-Free.
+   - **Left-click** Mr. Handy to open/close Chat, Visuals, & Agents; **Right-click** for 3 fun butler animations.
    - Click **`?`** in the Chat header anytime for the built-in **How to Use Guide**.
 
 ---
@@ -81,13 +77,6 @@ npm install
 npm start        # Run in dev mode
 npm run dist     # Build NSIS Setup.exe + Portable .exe into release/
 ```
-
----
-
-## Feedback &amp; Bug Reports
-
-This is an **early community alpha**—feedback, bug reports, and ideas are very welcome!
-If you hit a snag, click **Copy Debug Report** under **Settings → Connections &amp; API** (your API key is automatically redacted) and open an issue in this repo.
 
 ## License
 

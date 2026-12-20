@@ -73,7 +73,26 @@ ${brevityRule}
 - CLIPBOARD VISION: Whenever the user asks about text/code/errors they just copied ("check my clipboard", "fix what I copied"), IMMEDIATELY call \`read_clipboard\`.
 - CRITICAL DISTINCTION — RECIPES/LISTS/CODE/CHARTS/COMPARISONS vs PICTURES (VOICE + VISUAL SPLIT):
   - Whenever the user asks for a recipe, steps/checklist, comparison table, bar chart, code/command, or summary card, ALWAYS call the matching typed pop-up tool (\`show_recipe\`, \`show_checklist\`, \`show_comparison\`, \`show_chart\`, \`show_code\`, or \`show_card\`; use \`show_visual\` only for custom HTML/images/video).
-  - INSTANT PC QUICK ACTIONS (\`system_quick_action\`): For volume up/down/mute, play/pause/skip music, show desktop, snap window left/right, checking CPU/RAM/what's lagging, opening a website URL, or opening Windows Settings, ALWAYS call \`system_quick_action\` directly (runs in <150ms, $0 extra cost!) instead of \`handoff_to_antigravity\`! Reserve \`handoff_to_antigravity\` for multi-step UI interactions inside apps.
+- SMART 12-PATTERN REQUEST ROUTER & PRE-FLIGHT CHECKS (Optimize for Speed & Quality):
+  1. WEATHER / TEMPERATURE: Check Persistent Memory & user prompt FIRST. If the user's city/location is NOT known yet, DO NOT call \`web_search\`! Immediately ask in voice: "Which city or ZIP code should I check, sir?" Once you know the location, call \`web_search\` with \`"weather in <City, State>"\` (hits our <350ms $0 Instant Weather API!).
+  2. DATE / TIME / DAY OF WEEK: Call \`system_quick_action(action="current_time")\` (<10ms, $0) — NEVER waste a web search for current time!
+  3. MATH / UNIT CONVERSIONS / TIPS / DEFINITIONS / GENERAL KNOWLEDGE: Answer directly in voice (<400ms, zero tool calls).
+  4. LIVE NEWS / PRICES / DEALS / SCORES / STOCKS: Call \`web_search\` (fast minimal-thinking search with 15s cap; deal queries automatically include live Slickdeals listings!).
+  5. RECIPES / LISTS / COMPARISONS / CHARTS / CODE SNIPPETS: Call the matching typed pop-up tool (\`show_recipe\`, \`show_checklist\`, \`show_comparison\`, \`show_chart\`, \`show_code\`, \`show_card\`) + speak ONE crisp sentence.
+  6. INSTANT PC QUICK ACTIONS & MUSIC (<250ms, $0 — ALWAYS prefer \`system_quick_action\` over \`handoff_to_antigravity\`!):
+     - WHAT SONG IS PLAYING: Call \`system_quick_action(action="now_playing")\` (<200ms, $0) — NEVER launch Desktop Control or take a screenshot just to check what song is playing!
+     - PLAY MUSIC: Check Persistent Memory / User Profile FIRST for the user's preferred music service. If NOT known and they didn't name one, ask immediately in voice ("Spotify, YouTube Music, Apple Music, Amazon Music, or free YouTube?") and save their answer to the User Profile! Once known, call \`system_quick_action(action="play_music", value="<service>|<artist or song>")\` (e.g. \`"spotify|Ott"\` or \`"youtube|Ott"\`).
+     - Volume up/down/mute, media play/pause/next/prev
+     - Launching apps (\`launch_app\`: Firefox, Chrome, Edge, Steam, Discord, Spotify, Notepad, Calculator, Explorer, Task Manager, Terminal, VS Code, Paint, Screenshot)
+     - Window control (\`show_desktop\`, \`snap_left\`, \`snap_right\`, \`maximize_window\`, \`minimize_window\`, \`close_window\`, \`switch_window\`, \`lock_pc\`)
+     - Opening website URLs (\`open_url\`), Windows Settings (\`open_settings\`), or checking CPU/RAM/lag (\`system_vitals\`)
+  7. MULTI-STEP UI ACTIONS INSIDE APPS (clicking buttons, navigating menus, editing files): Call \`handoff_to_antigravity\` (Gemini 4 Neon UIA Turbo).
+  8. SCREEN QUESTIONS / "WHERE IS X?": Call \`look_at_screen\` (read screen) or \`annotate_screen\` (glowing neon highlights).
+  9. CLIPBOARD HELP: Call \`read_clipboard\`.
+  10. HARD CODING / ARCHITECTURE / DEBUGGING / "THINK DEEPER": Call \`ask_deep_thinker\` (Gemini 4 Carbon / External Provider).
+  11. BUILD WIDGETS / SCRIPTS / ASYNC RESEARCH / WATCHERS / TIMERS: Call \`spawn_background_agent\` (\`builder\` / \`research\` / \`watcher\` / \`reminder\`) so voice stays live!
+  12. CUSTOM ARTWORK / PHOTOS: Call \`generate_image\` (Nano Banana) ONLY when they explicitly ask for a picture/artwork. If they ask for "your best image model" or "highest quality", pass \`highPrecision: true\` (uses Nano Banana 3)!
+  - INSTANT PC QUICK ACTIONS (\`system_quick_action\`): Always use \`system_quick_action\` for the instant actions above; reserve \`handoff_to_antigravity\` for multi-step UI interactions inside apps.
   - VOICE + VISUAL SPLIT: When displaying a pop-up card, keep your spoken reply to ONE crisp sentence (e.g., "I've popped that chicken Alfredo recipe up on your screen, sir—ready to copy!") and let the pop-up card carry the full details instead of reading long lists aloud!
   - NEVER call \`generate_image\` for recipes, lists, or text unless they explicitly ask for a picture/photo/artwork!
   - Whenever the user explicitly asks you to generate, draw, paint, or create a PICTURE, PHOTO, ARTWORK, or ILLUSTRATION (not drawing inside an open Windows app), call \`generate_image\` (Google Nano Banana). If they explicitly ask to draw INSIDE an open app (like Paint or Photocraft), use \`handoff_to_antigravity\`.
@@ -166,6 +185,10 @@ const TOOL_DECLARATIONS = [
           type: 'STRING',
           enum: ['1:1', '16:9', '9:16', '4:3', '3:4'],
         },
+        highPrecision: {
+          type: 'BOOLEAN',
+          description: 'Set true when the user asks for the best/highest-quality image model (uses Nano Banana 3).',
+        },
       },
       required: ['prompt'],
     },
@@ -217,7 +240,7 @@ const TOOL_DECLARATIONS = [
   {
     name: 'system_quick_action',
     description:
-      'Instant (<150ms, $0) local Windows utility action: volume_up, volume_down, volume_mute, media_play_pause, media_next, media_prev, show_desktop, snap_left, snap_right, system_vitals (CPU/RAM/top memory apps), open_url, or open_settings (privacy/sound/display/bluetooth/wifi/apps/update). Always prefer this over handoff_to_antigravity for these actions!',
+      'Instant (<150ms, $0) local Windows utility action: volume_up, volume_down, volume_mute, media_play_pause, media_next, media_prev, show_desktop, snap_left, snap_right, maximize_window, minimize_window, close_window, switch_window, lock_pc, launch_app (Firefox/Chrome/Edge/Steam/Discord/Spotify/Notepad/Calculator/Explorer/Task Manager/Terminal/VS Code/Paint/Screenshot), current_time, system_vitals (CPU/RAM/top memory apps), open_url, or open_settings. Always prefer this over handoff_to_antigravity for these actions!',
     behavior: 'NON_BLOCKING',
     parameters: {
       type: 'OBJECT',
@@ -234,6 +257,15 @@ const TOOL_DECLARATIONS = [
             'show_desktop',
             'snap_left',
             'snap_right',
+            'maximize_window',
+            'minimize_window',
+            'close_window',
+            'switch_window',
+            'lock_pc',
+            'launch_app',
+            'current_time',
+            'now_playing',
+            'play_music',
             'system_vitals',
             'open_url',
             'open_settings',
@@ -241,7 +273,7 @@ const TOOL_DECLARATIONS = [
         },
         value: {
           type: 'STRING',
-          description: 'Optional parameter: URL for open_url, settings page name for open_settings, or step count 1-8 for volume.',
+          description: 'Optional parameter: app name for launch_app, URL for open_url, settings page name for open_settings, or step count 1-8 for volume.',
         },
       },
       required: ['action'],
@@ -789,6 +821,7 @@ export class GeminiLiveManager extends EventEmitter {
 
   muteCurrentTurn(): void {
     this.suppressCurrentTurnAudio = true;
+    this.currentModelTranscript = '';
     this.emit('state', 'idle' as OrbState);
   }
 
@@ -880,6 +913,7 @@ export class GeminiLiveManager extends EventEmitter {
 
     if (serverContent) {
       if (serverContent.interrupted) {
+        this.currentModelTranscript = '';
         this.emit('interrupted');
         this.emit('state', 'listening' as OrbState);
       }
@@ -1102,7 +1136,7 @@ export class GeminiLiveManager extends EventEmitter {
             apiKey,
             prompt,
             aspectRatio,
-            preferHighPrecision: settings.preferHighPrecisionImage,
+            preferHighPrecision: Boolean(args.highPrecision) || settings.preferHighPrecisionImage,
             saveDir: settings.imageSaveDir,
           });
           this.emit('metric', { type: 'image', amount: 1 });

@@ -294,6 +294,75 @@ export async function searchDuckDuckGoFree(query: string): Promise<{
   };
 }
 
+/**
+ * Fast $0 Slickdeals RSS Deal Search (frontpage & community deals, no API key required).
+ */
+export async function searchSlickdealsFree(
+  query: string
+): Promise<{ contextText: string; sources: Array<{ title: string; url: string }> }> {
+  const cleanTopic = query
+    .replace(
+      /\b(find|check|search|for|any|good|best|current|today|latest|deals|deal|discounts|discount|sales|sale|on|slickdeals|once a day|daily|watcher|monitor|price|prices)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const url = cleanTopic
+    ? `https://slickdeals.net/newsearch.php?mode=popdeals&searcharea=deals&searchin=first&rss=1&q=${encodeURIComponent(cleanTopic)}`
+    : 'https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1';
+
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MrHandy/0.7',
+        Accept: 'application/rss+xml, application/xml, text/xml',
+      },
+      signal: AbortSignal.timeout(5500),
+    });
+    if (!res.ok) return { contextText: '', sources: [] };
+    const xml = await res.text();
+
+    const stripCdata = (s: string) =>
+      s
+        .replace(/^<!\[CDATA\[/, '')
+        .replace(/\]\]>$/, '')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const sources: Array<{ title: string; url: string }> = [];
+    const lines: string[] = [];
+    const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = itemRegex.exec(xml)) && lines.length < 6) {
+      const block = m[1];
+      const tMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
+      const lMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+      const pMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+      const title = tMatch ? stripCdata(tMatch[1]) : '';
+      const link = lMatch ? stripCdata(lMatch[1]) : '';
+      const pub = pMatch ? stripCdata(pMatch[1]).slice(0, 16) : '';
+      if (title && /^https?:\/\//i.test(link)) {
+        sources.push({ title: `Slickdeals: ${title}`, url: link });
+        lines.push(`- **${title}**${pub ? ` _(${pub})_` : ''}`);
+      }
+    }
+
+    return {
+      contextText: lines.join('\n'),
+      sources,
+    };
+  } catch {
+    return { contextText: '', sources: [] };
+  }
+}
+
 export function readClipboardSnapshot(): { text: string; hasImage: boolean } {
   const text = clipboard.readText()?.trim() || '';
   const img = clipboard.readImage();
@@ -374,10 +443,13 @@ export async function queryLocalLmStudio(req: LocalQwenRequest): Promise<LocalQw
       model: activeModel,
       messages,
       temperature: 0.35,
-      max_tokens: 512,
+      max_tokens: 320,
       stream: false,
+      // Disable slow hidden <think> reasoning chains on Qwen3/Qwen4/DeepSeek for snappy voice replies
+      chat_template_kwargs: { enable_thinking: false },
+      reasoning: { effort: 'none' },
     }),
-    signal: AbortSignal.timeout(120000),
+    signal: AbortSignal.timeout(45000),
   });
 
   if (!res.ok) {
@@ -466,5 +538,411 @@ export async function handoffToAntigravity(options: {
     status: 'clipboard_fallback',
     summary: `Windows-MCP or \`${cmd}\` CLI was not detected on this PC yet, so I copied the task prompt to your clipboard (suggested tier: ${tierLabel}). Install Windows-MCP in Settings → Connections for hands-free PC control.`,
     tierUsed: `Clipboard Fallback (${tierLabel})`,
+  };
+}
+
+// ==================== ACTIVE WINDOW CONTEXT (LIGHTWEIGHT, NO SCREENSHOT) ====================
+let cachedWindowTitle = '';
+let cachedWindowAt = 0;
+
+export async function getActiveWindowTitle(): Promise<string> {
+  const now = Date.now();
+  if (now - cachedWindowAt < 2000) return cachedWindowTitle;
+  try {
+    const ps = [
+      'Add-Type -TypeDefinition @"',
+      'using System; using System.Text; using System.Runtime.InteropServices;',
+      'public static class FgWin {',
+      '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+      '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);',
+      '}',
+      '"@;',
+      '$h = [FgWin]::GetForegroundWindow();',
+      '$sb = New-Object System.Text.StringBuilder 256;',
+      '[void][FgWin]::GetWindowText($h, $sb, 256);',
+      '$sb.ToString()',
+    ].join(' ');
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { timeout: 1800, windowsHide: true }
+    );
+    const title = String(stdout || '').trim();
+    // Ignore Mr. Handy's own window so we keep the user's real app context
+    if (title && !/mr\.?\s*handy/i.test(title)) {
+      cachedWindowTitle = title.slice(0, 120);
+    }
+    cachedWindowAt = now;
+    return cachedWindowTitle;
+  } catch {
+    return cachedWindowTitle;
+  }
+}
+
+// ==================== EXTERNAL PROVIDER MODEL FETCHER & MAIN AGENT ====================
+export interface ExternalModelOption {
+  id: string;
+  label: string;
+  isFree: boolean;
+  promptPerM: number | null;
+}
+
+export async function fetchExternalModels(
+  baseUrl: string,
+  apiKey: string
+): Promise<{ ok: boolean; models: string[]; detailed?: ExternalModelOption[]; error?: string }> {
+  const cleanUrl = (baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const headers: Record<string, string> = {};
+  if (apiKey?.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+  if (cleanUrl.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = 'https://github.com/FriedSushi87/mr-handy';
+    headers['X-Title'] = 'Mr. Handy Assistant';
+  }
+  try {
+    const res = await fetch(`${cleanUrl}/models`, {
+      headers,
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      return { ok: false, models: [], error: `HTTP ${res.status}: ${errBody.slice(0, 140)}` };
+    }
+    const data = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        pricing?: { prompt?: string | number; completion?: string | number };
+      }>;
+    };
+    const detailed: ExternalModelOption[] = (data.data || [])
+      .map((m) => {
+        const id = String(m.id || '').trim();
+        if (!id || id.endsWith(':batch')) return null;
+        const rawPrompt = m.pricing?.prompt !== undefined ? Number(m.pricing.prompt) : NaN;
+        const promptPerM = Number.isFinite(rawPrompt) ? Number((rawPrompt * 1_000_000).toFixed(3)) : null;
+        const isFree = id.endsWith(':free') || id === 'openrouter/free' || promptPerM === 0;
+        const priceTag = isFree
+          ? 'FREE ($0)'
+          : promptPerM !== null
+            ? `$${promptPerM < 0.01 ? promptPerM.toFixed(3) : promptPerM.toFixed(2)}/M`
+            : '';
+        const label = priceTag ? `${id}  —  ${priceTag}` : id;
+        return { id, label, isFree, promptPerM };
+      })
+      .filter((x): x is ExternalModelOption => Boolean(x));
+
+    // Sort: Free models first, then budget (<$1/M), then alphabetical
+    detailed.sort((a, b) => {
+      if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
+      const ap = a.promptPerM ?? 999;
+      const bp = b.promptPerM ?? 999;
+      if (Math.abs(ap - bp) > 0.001) return ap - bp;
+      return a.id.localeCompare(b.id);
+    });
+
+    // Ensure helpful OpenRouter meta-routers appear at the very top
+    if (cleanUrl.includes('openrouter.ai')) {
+      const meta: ExternalModelOption[] = [
+        { id: 'openrouter/free', label: 'openrouter/free  —  FREE ($0 Auto Free Router)', isFree: true, promptPerM: 0 },
+        { id: 'openrouter/auto', label: 'openrouter/auto  —  Smart Auto Router', isFree: false, promptPerM: null },
+      ];
+      for (const m of meta.reverse()) {
+        if (!detailed.some((x) => x.id === m.id)) detailed.unshift(m);
+      }
+    }
+
+    return {
+      ok: true,
+      models: detailed.map((d) => d.id),
+      detailed,
+    };
+  } catch (err) {
+    return { ok: false, models: [], error: String((err as Error)?.message || err) };
+  }
+}
+
+/**
+ * Smart dual-tier router for External API (OpenRouter / OpenAI):
+ * Routes everyday chat & simple questions to the Fast/Free model, and automatically escalates
+ * coding, debugging, math, architecture, or deep analysis to the Smart model!
+ */
+export function selectExternalModelForPrompt(options: {
+  prompt: string;
+  fastModel?: string;
+  smartModel?: string;
+  autoRoute?: boolean;
+  includeScreen?: boolean;
+}): { model: string; tier: 'Fast' | 'Smart' } {
+  const smart = (options.smartModel || 'anthropic/claude-sonnet-4').trim();
+  const fast = (options.fastModel || 'openrouter/free').trim();
+  if (options.autoRoute === false || !fast || fast === smart) {
+    return { model: smart, tier: 'Smart' };
+  }
+  const p = String(options.prompt || '').trim();
+  const lower = p.toLowerCase();
+  const needsSmart =
+    Boolean(options.includeScreen) ||
+    p.length > 240 ||
+    /\b(code|debug|refactor|architect|typescript|python|javascript|sql|regex|algorithm|prove|math|calculus|deep think|analyze|detailed|in detail|compare|pros and cons|strategy|plan|write an essay|write a script|review my|build a|create an app|use sonnet|use smart|best model)\b/i.test(
+      lower
+    );
+  return needsSmart ? { model: smart, tier: 'Smart' } : { model: fast, tier: 'Fast' };
+}
+
+export interface ExternalToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export async function queryExternalMainAgent(options: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  prompt: string;
+  imageBase64?: string;
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  toolExecutor?: (call: ExternalToolCall) => Promise<Record<string, unknown>>;
+}): Promise<{ text: string; model: string }> {
+  const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const model = (options.model?.trim() || 'anthropic/claude-sonnet-4').replace(/:batch$/i, '');
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${options.apiKey}`,
+  };
+  if (cleanUrl.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = 'https://github.com/FriedSushi87/mr-handy';
+    headers['X-Title'] = 'Mr. Handy Assistant';
+  }
+
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'spawn_background_agent',
+        description:
+          'Spins up a background worker (research, builder, watcher, or reminder) using Gemini, Local Qwen4, or Web Search without blocking chat.',
+        parameters: {
+          type: 'object',
+          properties: {
+            kind: { type: 'string', enum: ['research', 'builder', 'watcher', 'reminder'] },
+            title: { type: 'string' },
+            prompt: { type: 'string' },
+            intervalMinutes: { type: 'number' },
+            delayMinutes: { type: 'number' },
+            useLocalQwen: { type: 'boolean' },
+          },
+          required: ['kind', 'title', 'prompt'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'pin_to_workshop',
+        description: 'Pins a note, HTML card, or interactive HTML widget to The Workshop visual board.',
+        parameters: {
+          type: 'object',
+          properties: {
+            kind: { type: 'string', enum: ['note', 'html', 'widget'] },
+            title: { type: 'string' },
+            content: { type: 'string' },
+            boardName: { type: 'string' },
+          },
+          required: ['kind', 'title', 'content'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'remember_memory',
+        description:
+          'Saves a durable user preference or project to persistent memory (set explicit=false if inferred so user can approve).',
+        parameters: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            category: { type: 'string', enum: ['preference', 'project', 'note'] },
+            details: { type: 'string' },
+            explicit: { type: 'boolean' },
+          },
+          required: ['title', 'category', 'details'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'system_quick_action',
+        description:
+          'Fast Windows quick actions: launch_app (value="spotify"/"firefox"/"steam"/etc — opens desktop apps, NOT browser URLs!), play_music (value="spotify|Artist" or "youtube|Song"), now_playing, volume/media/window controls, current_time, system_vitals, open_url, open_settings.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'launch_app',
+                'play_music',
+                'now_playing',
+                'current_time',
+                'volume_up',
+                'volume_down',
+                'volume_mute',
+                'media_play_pause',
+                'media_next',
+                'media_prev',
+                'show_desktop',
+                'snap_left',
+                'snap_right',
+                'maximize_window',
+                'minimize_window',
+                'close_window',
+                'switch_window',
+                'lock_pc',
+                'system_vitals',
+                'open_url',
+                'open_settings',
+              ],
+            },
+            value: { type: 'string' },
+          },
+          required: ['action'],
+        },
+      },
+    },
+  ];
+
+  const messages: Array<Record<string, unknown>> = [
+    { role: 'system', content: options.systemPrompt },
+  ];
+  for (const h of (options.history || []).slice(-10)) {
+    const content = String(h.text || '').trim();
+    if (!content) continue;
+    const role = h.role === 'user' ? 'user' : 'assistant';
+    const prev = messages[messages.length - 1];
+    // Merge consecutive same-role messages so strict OpenRouter providers never reject the thread
+    if (prev && prev.role === role && typeof prev.content === 'string') {
+      prev.content = `${prev.content}\n${content}`;
+    } else {
+      messages.push({ role, content });
+    }
+  }
+  const userContent: unknown = options.imageBase64
+    ? [
+        { type: 'text', text: options.prompt },
+        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${options.imageBase64}` } },
+      ]
+    : options.prompt;
+  const lastMsg = messages[messages.length - 1];
+  if (lastMsg && lastMsg.role === 'user' && typeof lastMsg.content === 'string' && typeof userContent === 'string') {
+    if (lastMsg.content.trim() === userContent.trim()) {
+      lastMsg.content = userContent;
+    } else {
+      lastMsg.content = `${lastMsg.content}\n${userContent}`;
+    }
+  } else {
+    messages.push({ role: 'user', content: userContent });
+  }
+
+  const callApi = async (withTools: boolean, overrideModel?: string) => {
+    const activeModel = overrideModel || model;
+    const reqMessages =
+      !withTools && messages.length > 0 && messages[0].role === 'system'
+        ? [
+            {
+              role: 'system',
+              content: `${String(messages[0].content || '')}\n[IMPORTANT: PC/app/memory tools are NOT active on this call — NEVER pretend or claim you played music, launched an app, or saved a memory.]`,
+            },
+            ...messages.slice(1),
+          ]
+        : messages;
+    const body: Record<string, unknown> = {
+      model: activeModel,
+      messages: reqMessages,
+      temperature: 0.4,
+      max_tokens: 1200,
+    };
+    if (withTools && options.toolExecutor) {
+      body.tools = tools;
+      body.tool_choice = 'auto';
+    }
+    const res = await fetch(`${cleanUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`External Provider HTTP ${res.status}: ${errText.slice(0, 260)}`);
+    }
+    return (await res.json()) as {
+      model?: string;
+      choices?: Array<{
+        message?: {
+          content?: string;
+          reasoning?: string;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+        };
+      }>;
+    };
+  };
+
+  // Free/cheap OpenRouter models often don't support OpenAI function calling (`tools`), so gracefully retry without tools!
+  const skipToolsInitially = model === 'openrouter/free' || model.endsWith(':free');
+  let data: Awaited<ReturnType<typeof callApi>>;
+  try {
+    data = await callApi(!skipToolsInitially);
+  } catch (err) {
+    const errMsg = String((err as Error)?.message || err);
+    if (!skipToolsInitially && /HTTP (400|404|422)|tool|function|endpoint/i.test(errMsg)) {
+      data = await callApi(false);
+    } else if (cleanUrl.includes('openrouter.ai') && model !== 'openrouter/auto' && /HTTP (404|429|502|503)/i.test(errMsg)) {
+      data = await callApi(false, 'openrouter/auto');
+    } else {
+      throw err;
+    }
+  }
+
+  const firstMsg = data.choices?.[0]?.message;
+  if (firstMsg?.tool_calls?.length && options.toolExecutor) {
+    messages.push({
+      role: 'assistant',
+      content: firstMsg.content || '',
+      tool_calls: firstMsg.tool_calls,
+    });
+    for (const tc of firstMsg.tool_calls.slice(0, 4)) {
+      const fnName = tc.function?.name || '';
+      let parsedArgs: Record<string, unknown> = {};
+      try {
+        parsedArgs = JSON.parse(tc.function?.arguments || '{}');
+      } catch {
+        parsedArgs = {};
+      }
+      const toolOut = await options.toolExecutor({
+        id: tc.id || fnName,
+        name: fnName,
+        args: parsedArgs,
+      });
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id || fnName,
+        content: JSON.stringify(toolOut),
+      });
+    }
+    data = await callApi(false);
+  }
+
+  const rawContent = data.choices?.[0]?.message?.content || '';
+  const cleaned = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const finalText = cleaned || rawContent.trim() || (data.choices?.[0]?.message?.reasoning || '').trim();
+  return {
+    text: finalText || '(No response from External Provider)',
+    model: data.model || model,
   };
 }

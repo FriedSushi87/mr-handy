@@ -29,16 +29,26 @@ import {
   stopOfflineSpeech,
   transcribeOfflinePcm16k,
 } from './services/offlineSpeech';
+import {
+  prewarmNeuralTts,
+  stopNeuralTts,
+  synthesizeNeuralTts,
+} from './services/neuralTts';
 import { ScreenOverlayManager } from './services/overlayManager';
+import { QuickActionKind, runQuickSystemAction, tryInstantFastPath } from './services/quickActions';
 import {
   capturePrimaryScreen,
   captureSmartEyeFrame,
+  fetchExternalModels,
+  getActiveWindowTitle,
   handoffToAntigravity,
   listAvailableDisplays,
+  queryExternalMainAgent,
   queryLocalLmStudio,
   readClipboardSnapshot,
   resetSmartEyeCache,
   searchDuckDuckGoFree,
+  selectExternalModelForPrompt,
   testGeminiApiKey,
 } from './services/router';
 import {
@@ -162,7 +172,7 @@ function startGlobalPttWatcher(requested?: string): { ok: boolean; shortcut: str
 function syncWakeWordSetting() {
   const raw = settingsStore.getRaw();
   if (raw.wakeWordEnabled) {
-    wakeWord.start(raw.wakeWordPhrase || 'Hey Handy');
+    wakeWord.start(raw.wakeWordPhrase || 'Hey Handy', raw.wakeWordSensitivity ?? 0.84);
   } else {
     wakeWord.stop();
   }
@@ -243,6 +253,7 @@ function createWindow() {
     liveManager.disconnect();
     globalPtt.stop();
     stopOfflineSpeech();
+    stopNeuralTts();
     shutdownDesktopAgent();
     mainWindow = null;
   });
@@ -318,6 +329,7 @@ function wireLiveEvents() {
 
   agentManager.on('updated', (list) => sendToRenderer('aura:agents-updated', list));
   agentManager.on('metric', (m) => sendToRenderer('aura:metric', m));
+  memoryStore.on('updated', () => sendToRenderer('memory:updated'));
   agentManager.on(
     'completed',
     (payload: {
@@ -425,7 +437,11 @@ function registerIpc() {
     if (typeof patch.avatarSize === 'string' && currentViewMode === 'orb') {
       setWindowViewMode('orb');
     }
-    if (typeof patch.wakeWordEnabled === 'boolean' || typeof patch.wakeWordPhrase === 'string') {
+    if (
+      typeof patch.wakeWordEnabled === 'boolean' ||
+      typeof patch.wakeWordPhrase === 'string' ||
+      typeof patch.wakeWordSensitivity === 'number'
+    ) {
       syncWakeWordSetting();
     }
     return updated;
@@ -534,6 +550,12 @@ function registerIpc() {
   ipcMain.on('live:mute-turn', () => liveManager.muteCurrentTurn());
   ipcMain.on('live:audio-in', (_e, base64Pcm16k: string) => liveManager.sendAudioChunk(base64Pcm16k));
   ipcMain.on('live:audio-end', () => liveManager.sendAudioStreamEnd());
+
+  ipcMain.handle(
+    'tts:synthesize',
+    (_e, payload: { text: string; voice?: string }) =>
+      synthesizeNeuralTts(payload?.text || '', payload?.voice)
+  );
 
   ipcMain.handle('ai:deep-think', async (_e, question: string) => {
     const raw = settingsStore.getRaw();
@@ -677,6 +699,10 @@ function registerIpc() {
 
   // Persistent Memory Manager IPC
   ipcMain.handle('memory:list', () => memoryStore.list());
+  ipcMain.handle('memory:get-profile', () => memoryStore.getProfile());
+  ipcMain.handle('memory:update-profile', (_e, patch: Record<string, string>) =>
+    memoryStore.updateProfile(patch)
+  );
   ipcMain.handle(
     'memory:upsert',
     (_e, payload: { id?: string; title: string; category?: MemoryCategory; details: string }) =>
@@ -714,11 +740,191 @@ function registerIpc() {
   ipcMain.handle('warroom:move', (_e, payload: { id: string; x: number; y: number }) =>
     warRoom.moveCard(payload.id, payload.x, payload.y)
   );
+  ipcMain.handle('warroom:resize', (_e, payload: { id: string; w: number; h: number }) =>
+    warRoom.resizeCard(payload.id, payload.w, payload.h)
+  );
+  ipcMain.handle(
+    'warroom:update-card',
+    (_e, payload: { id: string; content: string; title?: string }) =>
+      warRoom.updateCardContent(payload.id, payload.content, payload.title)
+  );
+  ipcMain.handle('warroom:export', () => warRoom.exportBoardHtml());
+  ipcMain.handle('warroom:open-builds', () => warRoom.openBuildsFolder());
   ipcMain.handle('warroom:remove', (_e, id: string) => warRoom.removeCard(id));
   ipcMain.handle('warroom:clear', () => {
     warRoom.clear();
     return true;
   });
+
+  // External Provider (OpenRouter / OpenAI / Custom) Model Fetcher & 3rd Main Mode
+  ipcMain.handle(
+    'external:fetch-models',
+    async (_e, payload: { baseUrl: string; apiKey?: string }) => {
+      const key = payload.apiKey?.trim() || settingsStore.getExternalApiKey();
+      return fetchExternalModels(payload.baseUrl, key);
+    }
+  );
+
+  ipcMain.handle(
+    'external:ask',
+    async (
+      _e,
+      payload: {
+        prompt: string;
+        includeScreen?: boolean;
+        history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      }
+    ) => {
+      const settings = settingsStore.getRaw();
+      const extKey = settingsStore.getExternalApiKey();
+      if (!extKey || settings.externalProvider === 'none') {
+        throw new Error(
+          'No External Provider API key configured. Open Settings → Connections to add your OpenRouter or OpenAI key.'
+        );
+      }
+      const prompt = String(payload.prompt || '').trim();
+      const lower = prompt.toLowerCase();
+
+      // Universal <300ms ($0) Instant Fast-Path before calling External LLM
+      if (!payload.includeScreen) {
+        const fast = await tryInstantFastPath(prompt, memoryStore.getProfile(), (patch) =>
+          memoryStore.updateProfile(patch)
+        );
+        if (fast.handled && fast.text) {
+          return {
+            text: fast.text,
+            source: fast.source || 'Instant Action ($0)',
+            routedTo: 'fast-path',
+          };
+        }
+      }
+
+      let effectivePrompt = prompt;
+
+      if (settings.activeAppContext !== false) {
+        const activeWin = await getActiveWindowTitle();
+        if (activeWin) {
+          effectivePrompt = `[Focused Windows App: ${activeWin}]\n${effectivePrompt}`;
+        }
+      }
+      if (/\b(clipboard|what i copied|copied text)\b/.test(lower)) {
+        const clip = readClipboardSnapshot();
+        if (clip.text) {
+          effectivePrompt = `${effectivePrompt}\n\n[User Clipboard Content]:\n${clip.text}`;
+        }
+      }
+
+      const autoLook =
+        Boolean(payload.includeScreen) ||
+        /\b(look at my screen|on my screen|check my screen|see my screen|read this error|what is on my screen)\b/.test(
+          lower
+        );
+      let shotDataUrl: string | undefined;
+      let imageBase64: string | undefined;
+      if (autoLook) {
+        const shot = await capturePrimaryScreen(960, 540, settings.monitorMode);
+        imageBase64 = shot.base64Jpeg;
+        shotDataUrl = shot.dataUrl;
+      }
+
+      const memDigest =
+        settings.memoryAutoInject !== false ? memoryStore.buildCompactInjection(800) : '';
+      const brevityNote =
+        settings.voiceBrevity === 'terse'
+          ? '\nKeep replies ultra-short and snappy ("On it, sir.", "Done.").'
+          : '\nKeep spoken replies concise, warm, and clear.';
+
+      const routed = selectExternalModelForPrompt({
+        prompt,
+        fastModel: settings.externalFastModel,
+        smartModel: settings.externalModel,
+        autoRoute: settings.externalAutoRoute !== false,
+        includeScreen: autoLook,
+      });
+
+      const reply = await queryExternalMainAgent({
+        baseUrl: settings.externalBaseUrl,
+        apiKey: extKey,
+        model: routed.model,
+        systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), and run instant Windows quick actions.`,
+        prompt: effectivePrompt,
+        imageBase64,
+        history: payload.history,
+        toolExecutor: async (call) => {
+          const a = call.args || {};
+          if (call.name === 'spawn_background_agent') {
+            const kind =
+              a.kind === 'builder' || a.kind === 'watcher' || a.kind === 'reminder'
+                ? a.kind
+                : 'research';
+            const rec = agentManager.create({
+              kind,
+              title: String(a.title || a.prompt || 'Background Agent'),
+              prompt: String(a.prompt || a.title || ''),
+              intervalMinutes: typeof a.intervalMinutes === 'number' ? a.intervalMinutes : undefined,
+              delayMinutes: typeof a.delayMinutes === 'number' ? a.delayMinutes : undefined,
+              useLocalQwen: Boolean(a.useLocalQwen),
+            });
+            sendToRenderer('aura:chat', {
+              role: 'system',
+              text: `Started background ${rec.kind} agent: "${rec.title}"`,
+              source: 'Background Agents',
+            });
+            return { ok: true, id: rec.id, title: rec.title, model: rec.modelUsed };
+          }
+          if (call.name === 'pin_to_workshop') {
+            const card = warRoom.pinCard({
+              kind: (a.kind as WarRoomCardKind) || 'html',
+              title: String(a.title || 'Pinned Card'),
+              content: String(a.content || ''),
+              boardName: a.boardName ? String(a.boardName) : undefined,
+            });
+            warRoom.open();
+            sendToRenderer('aura:chat', {
+              role: 'system',
+              text: `Pinned "${card.title}" to The Workshop.`,
+              source: 'The Workshop',
+            });
+            return { ok: true, cardId: card.id };
+          }
+          if (call.name === 'remember_memory') {
+            const isSuggested = a.explicit === false;
+            const saved = memoryStore.upsert({
+              title: String(a.title || 'Note'),
+              category: (a.category as MemoryCategory) || 'note',
+              details: String(a.details || ''),
+              status: isSuggested ? 'suggested' : 'confirmed',
+            });
+            sendToRenderer('aura:chat', {
+              role: 'system',
+              text: isSuggested
+                ? `Suggested memory [${saved.category}]: "${saved.title}" — ${saved.details}`
+                : `Saved memory [${saved.category}]: "${saved.title}"`,
+              source: isSuggested ? 'Memory Suggestion' : 'Persistent Memory',
+              memorySuggestionId: isSuggested ? saved.id : undefined,
+            });
+            return { ok: true, id: saved.id, status: saved.status };
+          }
+          if (call.name === 'system_quick_action') {
+            const res = await runQuickSystemAction(
+              String(a.action || '') as QuickActionKind,
+              a.value !== undefined ? String(a.value) : undefined
+            );
+            return { ok: res.ok, message: res.message };
+          }
+          return { ok: false, error: 'Unknown tool' };
+        },
+      });
+
+      sendToRenderer('aura:metric', { type: 'deep-think', amount: 1 });
+      return {
+        text: reply.text,
+        source: `External (${routed.tier}) • ${reply.model}`,
+        routedTo: 'external',
+        imageDataUrl: shotDataUrl,
+      };
+    }
+  );
 
   ipcMain.handle(
     'antigravity:handoff',
@@ -782,6 +988,20 @@ function registerIpc() {
       const prompt = String(payload.prompt || '').trim();
       const lower = prompt.toLowerCase();
 
+      // Universal <300ms ($0) Instant Fast-Path before calling Local Qwen4
+      if (!payload.includeScreen) {
+        const fast = await tryInstantFastPath(prompt, memoryStore.getProfile(), (patch) =>
+          memoryStore.updateProfile(patch)
+        );
+        if (fast.handled && fast.text) {
+          return {
+            text: fast.text,
+            source: fast.source || 'Instant Action ($0)',
+            routedTo: 'fast-path',
+          };
+        }
+      }
+
       const wantsPcControl =
         /\b(antigravity|take control|click on|control my screen|open steam|maximize|edit my file|run a script|install )\b/.test(
           lower
@@ -810,6 +1030,12 @@ function registerIpc() {
       }
 
       let effectivePrompt = prompt;
+      if (settings.activeAppContext !== false) {
+        const activeWin = await getActiveWindowTitle();
+        if (activeWin) {
+          effectivePrompt = `[Focused Windows App: ${activeWin}]\n${effectivePrompt}`;
+        }
+      }
       let freeWebSources: Array<{ title: string; url: string }> = [];
       if (/\b(clipboard|what i copied|copied text)\b/.test(lower)) {
         const clip = readClipboardSnapshot();
@@ -892,6 +1118,7 @@ app.whenReady().then(() => {
   createWindow();
   setupTray();
   prewarmOfflineSpeech();
+  prewarmNeuralTts();
   prewarmDesktopAgent();
   syncWakeWordSetting();
 
@@ -913,6 +1140,7 @@ app.on('will-quit', () => {
   globalPtt?.stop();
   wakeWord?.stop();
   stopOfflineSpeech();
+  stopNeuralTts();
   shutdownDesktopAgent();
   agentManager?.shutdown();
   warRoom?.shutdown();

@@ -129,43 +129,219 @@ export async function generateCustomImage(options: {
   throw new Error(`Image generation failed across Nano Banana models. Last error: ${lastError}`);
 }
 
+import { searchDuckDuckGoFree, searchSlickdealsFree } from './router';
+
+const WMO_WEATHER_LABELS: Record<number, string> = {
+  0: 'Clear sky',
+  1: 'Mainly clear',
+  2: 'Partly cloudy',
+  3: 'Overcast',
+  45: 'Foggy',
+  48: 'Freezing fog',
+  51: 'Light drizzle',
+  53: 'Drizzle',
+  55: 'Heavy drizzle',
+  61: 'Light rain',
+  63: 'Rain',
+  65: 'Heavy rain',
+  71: 'Light snow',
+  73: 'Snow',
+  75: 'Heavy snow',
+  80: 'Rain showers',
+  81: 'Moderate rain showers',
+  82: 'Heavy rain showers',
+  95: 'Thunderstorm',
+  96: 'Thunderstorm with hail',
+  99: 'Severe thunderstorm',
+};
+
 /**
- * Live Web Search powered by Gemini 4 Hydrogen + Google Search Grounding
+ * Ultra-fast (<350ms, $0) live weather via Open-Meteo Geocoding + Forecast API (no API key required).
+ */
+export async function fetchInstantWeather(location: string): Promise<WebSearchResult | null> {
+  const cleanLoc = location.replace(/[?!.,]+$/g, '').trim();
+  if (!cleanLoc || cleanLoc.length < 2) return null;
+
+  try {
+    const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanLoc)}&count=1&language=en&format=json`;
+    const geoRes = await fetch(geoUrl, { signal: AbortSignal.timeout(4000) });
+    if (!geoRes.ok) return null;
+    const geo = (await geoRes.json()) as {
+      results?: Array<{
+        name: string;
+        admin1?: string;
+        country?: string;
+        latitude: number;
+        longitude: number;
+      }>;
+    };
+    const place = geo.results?.[0];
+    if (!place) return null;
+
+    const wxUrl =
+      `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
+      `&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m` +
+      `&daily=temperature_2m_max,temperature_2m_min&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=1`;
+    const wxRes = await fetch(wxUrl, { signal: AbortSignal.timeout(4000) });
+    if (!wxRes.ok) return null;
+    const wx = (await wxRes.json()) as {
+      current?: {
+        temperature_2m?: number;
+        apparent_temperature?: number;
+        relative_humidity_2m?: number;
+        weather_code?: number;
+        wind_speed_10m?: number;
+      };
+      daily?: {
+        temperature_2m_max?: number[];
+        temperature_2m_min?: number[];
+      };
+    };
+    const cur = wx.current;
+    if (!cur || typeof cur.temperature_2m !== 'number') return null;
+
+    const tempF = Math.round(cur.temperature_2m);
+    const tempC = Math.round(((cur.temperature_2m - 32) * 5) / 9);
+    const feelsF = typeof cur.apparent_temperature === 'number' ? Math.round(cur.apparent_temperature) : tempF;
+    const hum = typeof cur.relative_humidity_2m === 'number' ? Math.round(cur.relative_humidity_2m) : null;
+    const wind = typeof cur.wind_speed_10m === 'number' ? Math.round(cur.wind_speed_10m) : null;
+    const cond = WMO_WEATHER_LABELS[Number(cur.weather_code ?? -1)] || 'Clear';
+    const hiF = wx.daily?.temperature_2m_max?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_max[0]) : null;
+    const loF = wx.daily?.temperature_2m_min?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_min[0]) : null;
+
+    const placeLabel = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
+    const lines = [
+      `**Current Weather — ${placeLabel}**`,
+      `- **Temperature:** ${tempF}°F (${tempC}°C)${feelsF !== tempF ? ` • Feels like ${feelsF}°F` : ''}`,
+      `- **Conditions:** ${cond}`,
+    ];
+    if (hum !== null) lines.push(`- **Humidity:** ${hum}%`);
+    if (wind !== null) lines.push(`- **Wind:** ${wind} mph`);
+    if (hiF !== null && loF !== null) lines.push(`- **Today's Range:** High ${hiF}°F / Low ${loF}°F`);
+
+    return {
+      answer: lines.join('\n'),
+      sources: [{ title: 'Open-Meteo Live Weather', url: 'https://open-meteo.com/' }],
+      modelUsed: 'Instant Weather API ($0 • <350ms)',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractWeatherLocation(query: string): string | null {
+  const q = query.trim();
+  if (!/\b(weather|temperature|temp|forecast|rain|snow|humid|degrees)\b/i.test(q)) return null;
+  // Match "weather in Tallahassee, FL" / "temperature for New York" / "Tallahassee weather"
+  const m1 = q.match(/\b(?:in|for|at|near)\s+([a-zA-Z0-9\s,.-]{2,48}?)(?:\s+(?:right now|today|tonight|now|currently))?[?!.]*$/i);
+  if (m1 && m1[1]) return m1[1].trim();
+  const m2 = q.match(/^([a-zA-Z\s,.-]{2,40}?)\s+(?:weather|temperature|forecast)\b/i);
+  if (m2 && m2[1] && !/^(what|whats|what's|current|today|local|the|my)$/i.test(m2[1].trim())) {
+    return m2[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Live Web Search powered by Instant Weather fast-path (<350ms, $0) + Gemini 4 Hydrogen (minimal thinking, 15s cap)
+ * with automatic DuckDuckGo fallback so searches never hang for a minute.
  */
 export async function searchLiveWeb(options: {
   apiKey: string;
   query: string;
 }): Promise<WebSearchResult> {
-  const genaiMod = await loadGenAI();
-  const ai = new genaiMod.GoogleGenAI({ apiKey: options.apiKey });
+  // Fast-path #1: Instant Weather (<350ms, $0)
+  const weatherLoc = extractWeatherLocation(options.query);
+  if (weatherLoc) {
+    const instant = await fetchInstantWeather(weatherLoc);
+    if (instant) return instant;
+  }
 
-  const model = 'gemini-4-hydrogen';
-  const res = await ai.models.generateContent({
-    model,
-    contents: `Search the live web and give a clear, accurate, concise answer (prefer crisp bullet points or a compact list) to: ${options.query}`,
-    config: {
-      thinkingConfig: { thinkingLevel: 'low' },
-      tools: [{ googleSearch: {} }],
-    },
-  });
+  // Fast-path #2: Slickdeals live deal feed for deal/discount/Slickdeals queries
+  const wantsDeals = /\b(deal|deals|discount|discounts|sale|sales|clearance|promo|coupon|slickdeals)\b/i.test(
+    options.query
+  );
+  const slickdealsPromise = wantsDeals
+    ? searchSlickdealsFree(options.query).catch(() => ({ contextText: '', sources: [] }))
+    : null;
 
-  const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-  const sources: Array<{ title: string; url: string }> = [];
-  const seen = new Set<string>();
-  for (const ch of chunks) {
-    const uri = ch?.web?.uri;
-    const title = ch?.web?.title || uri || 'Source';
-    if (uri && !seen.has(uri)) {
-      seen.add(uri);
-      sources.push({ title, url: uri });
+  if (wantsDeals && /\bslickdeals\b/i.test(options.query) && slickdealsPromise) {
+    const sd = await slickdealsPromise;
+    if (sd.contextText) {
+      return {
+        answer: `**Live Slickdeals Results**\n${sd.contextText}`,
+        sources: sd.sources.slice(0, 6),
+        modelUsed: 'Slickdeals Live Feed ($0)',
+      };
     }
   }
 
-  return {
-    answer: (res.text || 'No web search results found.').trim(),
-    sources: sources.slice(0, 5),
-    modelUsed: model,
-  };
+  const genaiMod = await loadGenAI();
+  const ai = new genaiMod.GoogleGenAI({
+    apiKey: options.apiKey,
+    httpOptions: { timeout: 15_000 },
+  });
+
+  const model = 'gemini-4-hydrogen';
+  try {
+    const res = await Promise.race([
+      ai.models.generateContent({
+        model,
+        contents: `Search the live web and give a clear, accurate, concise answer (prefer crisp bullet points or a compact list) to: ${options.query}`,
+        config: {
+          thinkingConfig: { thinkingLevel: 'minimal' },
+          tools: [{ googleSearch: {} }],
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Live search timed out after 15s')), 15_000)
+      ),
+    ]);
+
+    const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    const sources: Array<{ title: string; url: string }> = [];
+    const seen = new Set<string>();
+    for (const ch of chunks) {
+      const uri = ch?.web?.uri;
+      const title = ch?.web?.title || uri || 'Source';
+      if (uri && !seen.has(uri)) {
+        seen.add(uri);
+        sources.push({ title, url: uri });
+      }
+    }
+
+    let answerText = (res.text || 'No web search results found.').trim();
+    const mergedSources = [...sources];
+    if (slickdealsPromise) {
+      const sd = await slickdealsPromise;
+      if (sd.contextText) {
+        answerText = `${answerText}\n\n### Slickdeals Live Feed\n${sd.contextText}`;
+        for (const s of sd.sources) {
+          if (!seen.has(s.url)) {
+            seen.add(s.url);
+            mergedSources.push(s);
+          }
+        }
+      }
+    }
+
+    return {
+      answer: answerText,
+      sources: mergedSources.slice(0, 8),
+      modelUsed: model,
+    };
+  } catch {
+    // Fast DuckDuckGo $0 fallback if Gemini Search grounding stalls
+    const ddg = await searchDuckDuckGoFree(options.query);
+    if (ddg.contextText) {
+      return {
+        answer: ddg.contextText,
+        sources: ddg.sources,
+        modelUsed: 'DuckDuckGo Instant Fallback ($0)',
+      };
+    }
+    throw new Error('Live web search timed out. Please try again.');
+  }
 }
 
 export async function askExternalOpenAiCompatible(options: {

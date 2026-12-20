@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export type AssistantMode = 'gemini-live' | 'offline-local';
+export type AssistantMode = 'gemini-live' | 'external-api' | 'offline-local';
 export type AntigravityApproval = 'ask' | 'auto';
 export type VoiceInputMode = 'ptt' | 'handsfree';
 export type ThemePreset = 'nebula' | 'emerald' | 'solar' | 'crimson' | 'slate';
@@ -31,11 +31,15 @@ export interface AuraSettings {
   externalProvider: ExternalProvider;
   externalApiKeyEncrypted?: string;
   externalBaseUrl: string;
+  externalFastModel: string;
   externalModel: string;
+  externalAutoRoute: boolean;
   wakeWordEnabled: boolean;
   wakeWordPhrase: string;
+  wakeWordSensitivity: number; // 0.60 (loose) to 0.95 (strict TV-proof)
   localQwenWebSearch: boolean;
   smartEyeDiff: boolean;
+  activeAppContext: boolean;
   geminiVoice: string;
   geminiAccent: string; // 'en-GB' | 'en-US' | 'en-AU' | 'auto'
   voiceBrevity: VoiceBrevity;
@@ -107,11 +111,15 @@ const DEFAULT_SETTINGS: AuraSettings = {
   mediaAutoCollapseSec: 8,
   externalProvider: 'none',
   externalBaseUrl: 'https://openrouter.ai/api/v1',
+  externalFastModel: 'openrouter/free',
   externalModel: 'anthropic/claude-sonnet-4',
+  externalAutoRoute: true,
   wakeWordEnabled: false,
   wakeWordPhrase: 'Hey Handy',
+  wakeWordSensitivity: 0.84,
   localQwenWebSearch: true,
   smartEyeDiff: true,
+  activeAppContext: true,
   geminiVoice: 'Charon',
   geminiAccent: 'en-GB',
   voiceBrevity: 'classic',
@@ -178,7 +186,9 @@ export class SettingsStore {
       if (fs.existsSync(this.filePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
         const merged: AuraSettings = { ...DEFAULT_SETTINGS, ...parsed };
-        if (!merged.imageSaveDir) merged.imageSaveDir = DEFAULT_SAVE_DIR;
+        if (!merged.imageSaveDir || /[\\/]Pictures[\\/]Aura[\\/]?$/i.test(merged.imageSaveDir)) {
+          merged.imageSaveDir = DEFAULT_SAVE_DIR;
+        }
         if (!merged.customPersona) merged.customPersona = DEFAULT_PERSONA;
         return merged;
       }

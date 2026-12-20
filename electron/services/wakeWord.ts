@@ -14,13 +14,20 @@ export class LocalWakeWordEngine extends EventEmitter {
   private lastTriggerMs = 0;
   private phrase = 'Hey Handy';
 
-  start(customPhrase?: string): boolean {
+  start(customPhrase?: string, minConfidence = 0.84): boolean {
     this.stop();
     const clean = String(customPhrase || 'Hey Handy')
       .replace(/[^a-zA-Z0-9\s'-]/g, '')
       .trim()
       .slice(0, 32);
     this.phrase = clean || 'Hey Handy';
+    const clampedConf = Math.max(0.55, Math.min(0.96, Number(minConfidence) || 0.80));
+    // Because DictationGrammar ('noise') already absorbs non-wake TV speech, calibrate the
+    // 'wake' threshold slightly lower (-0.12) so "Hey Handy" fires reliably on the 1st try!
+    const confThreshold = Math.max(0.48, clampedConf - 0.12).toFixed(2);
+    const dictConfThreshold = Math.max(0.40, clampedConf - 0.25).toFixed(2);
+    // Keep noise-absorber weight gentle (0.10..0.38) so it catches TV chatter without starving "Hey Handy"
+    const noiseWeight = Math.max(0.10, Math.min(0.38, 0.10 + ((clampedConf - 0.6) / 0.35) * 0.28)).toFixed(2);
 
     const variants = Array.from(
       new Set([
@@ -28,10 +35,16 @@ export class LocalWakeWordEngine extends EventEmitter {
         'Hey Handy',
         'Hey Mister Handy',
         'Okay Handy',
+        'OK Handy',
       ])
     );
     const psChoices = variants.map((v) => `'${v.replace(/'/g, "''")}'`).join(',');
+    const escapedCustomRegex = this.phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const wakeRegex = `(?i)\\b((hey|okay|ok)\\s+(mister\\s+|mr\\.?\\s+)?handy|${escapedCustomRegex})\\b`;
 
+    // Give 'wake' higher Priority + Weight than the background DictationGrammar ('noise') so
+    // "Hey Handy" triggers reliably, while TV / room chatter is absorbed by 'noise' and ignored.
+    // Also rescue exact wake-phrase hits decoded inside 'noise' (e.g. "Hey Handy what's the weather").
     const script = `
 Add-Type -AssemblyName System.Speech
 try {
@@ -41,19 +54,35 @@ try {
   $gb = New-Object System.Speech.Recognition.GrammarBuilder
   $gb.Append($choices)
   $grammar = New-Object System.Speech.Recognition.Grammar($gb)
+  $grammar.Name = 'wake'
+  $grammar.Priority = 10
+  $grammar.Weight = 1.0
   $rec.LoadGrammar($grammar)
+
+  $noiseGrammar = New-Object System.Speech.Recognition.DictationGrammar
+  $noiseGrammar.Name = 'noise'
+  $noiseGrammar.Weight = ${noiseWeight}
+  $rec.LoadGrammar($noiseGrammar)
+
   $rec.SetInputToDefaultAudioDevice()
   $rec.BabbleTimeout = [TimeSpan]::FromSeconds(0)
   $rec.InitialSilenceTimeout = [TimeSpan]::FromSeconds(0)
+  $rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(350)
+  $rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(450)
 
   [Console]::Out.WriteLine("WAKE_READY")
   [Console]::Out.Flush()
 
   while ($true) {
     $res = $rec.Recognize([TimeSpan]::FromSeconds(4))
-    if ($res -ne $null -and $res.Confidence -ge 0.72) {
-      [Console]::Out.WriteLine("WAKE_HIT:" + $res.Text + "|" + [math]::Round($res.Confidence, 2))
-      [Console]::Out.Flush()
+    if ($res -ne $null -and $res.Grammar -ne $null) {
+      if ($res.Grammar.Name -eq 'wake' -and $res.Confidence -ge ${confThreshold}) {
+        [Console]::Out.WriteLine("WAKE_HIT:" + $res.Text + "|" + [math]::Round($res.Confidence, 2))
+        [Console]::Out.Flush()
+      } elseif ($res.Grammar.Name -eq 'noise' -and $res.Confidence -ge ${dictConfThreshold} -and $res.Text -match '${wakeRegex.replace(/'/g, "''")}') {
+        [Console]::Out.WriteLine("WAKE_HIT:" + $res.Text + "|" + [math]::Round($res.Confidence, 2))
+        [Console]::Out.Flush()
+      }
     }
   }
 } catch {
