@@ -86,6 +86,73 @@
     }
 
     /**
+     * Sets active background worker drones to orbit Mr. Handy on screen (up to 4 sprites).
+     */
+    setWorkerSprites(workers) {
+      this.workerSprites = Array.isArray(workers) ? workers.slice(0, 4) : [];
+    }
+
+    renderWorkerSprites() {
+      const list = this.workerSprites;
+      if (!list || !list.length) return;
+      const ctx = this.ctx;
+      const cx = this.canvas.width / 2;
+      const cy = this.canvas.height / 2;
+      const orbitRx = this.canvas.width * 0.41;
+      const orbitRy = this.canvas.height * 0.36;
+
+      list.forEach((w, idx) => {
+        const angle = this.time * 1.15 + (idx * Math.PI * 2) / list.length;
+        const x = cx + Math.cos(angle) * orbitRx;
+        const y = cy + Math.sin(angle) * orbitRy * 0.85 - 4;
+        const isRunning = w.status === 'running';
+        const isBuilder = w.kind === 'builder';
+
+        const color = isRunning
+          ? isBuilder
+            ? [192, 132, 252]
+            : [56, 189, 248]
+          : [251, 191, 36];
+
+        // Soft glow halo
+        const glow = ctx.createRadialGradient(x, y, 2, x, y, 16);
+        glow.addColorStop(0, rgba(color, isRunning ? 0.65 : 0.35));
+        glow.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(x, y, 16, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Tiny thruster flicker underneath
+        if (isRunning) {
+          const flame = 5 + Math.sin(this.time * 14 + idx) * 2.5;
+          ctx.fillStyle = rgba(color, 0.85);
+          ctx.beginPath();
+          ctx.moveTo(x - 3, y + 6);
+          ctx.lineTo(x + 3, y + 6);
+          ctx.lineTo(x, y + 6 + flame);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Mini chrome drone body
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.arc(x, y, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = rgba(color, 0.95);
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        // Glowing eye dot
+        ctx.fillStyle = rgba(color, 1);
+        ctx.beginPath();
+        ctx.arc(x + Math.cos(angle) * 2, y - 1, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    /**
      * Triggers 1 of 3 fun interactive butler animations (cycles randomly without repeating twice in a row)
      */
     triggerFunEmote() {
@@ -142,6 +209,7 @@
       } else {
         this.renderMrHandy();
       }
+      this.renderWorkerSprites();
     }
 
     // ==================== ANIMATED 3-ARMED MR. HANDY BUTLER ROBOT ====================

@@ -7,8 +7,10 @@ import {
   steerDesktopAgent,
 } from './desktopAgent';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './mediaAndSearch';
+import { MemoryCategory, MemoryStore } from './memoryStore';
 import { ScreenOverlayManager } from './overlayManager';
 import { QuickActionKind, runQuickSystemAction } from './quickActions';
+import { WarRoomCardKind, WarRoomManager } from './warRoomManager';
 import {
   capturePrimaryScreen,
   handoffToAntigravity,
@@ -50,12 +52,20 @@ export interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
 }
 
-function buildSystemInstruction(persona: string): string {
+function buildSystemInstruction(
+  persona: string,
+  options?: { voiceBrevity?: 'classic' | 'terse'; memoryDigest?: string }
+): string {
   const basePersona = (persona || DEFAULT_PERSONA).trim();
-  return `${basePersona}
+  const brevityRule =
+    options?.voiceBrevity === 'terse'
+      ? '- RAPID / TERSE VOICE MODE ENABLED: Use ultra-short, snappy line-cook confirmations ("On it, sir.", "Heard.", "Done.", "Spun up a builder."). Skip long polite preambles and get straight to the point!'
+      : '- Speak concisely and naturally because your replies are spoken aloud in real time.';
+  const memBlock = options?.memoryDigest || '';
+  return `${basePersona}${memBlock}
 
 Operating Guidelines:
-- Speak concisely and naturally because your replies are spoken aloud in real time.
+${brevityRule}
 - VERBAL NOD BEFORE SLOW TOOLS: Whenever you are about to call a slower tool (\`ask_deep_thinker\`, \`web_search\`, \`generate_image\`, \`handoff_to_antigravity\`, \`annotate_screen\`, or \`ask_local_qwen\`), ALWAYS speak a brief 1-second polite British acknowledgment right away (e.g., "One moment, consulting the heavy thinker...", "Searching the web now, sir...", "Highlighting that on your screen now!", or "Painting that up for you right away!") so the user knows you heard them and are actively working.
 - DEEP REASONING ESCALATION (\`ask_deep_thinker\`): Automatically escalate to \`ask_deep_thinker\` (Gemini 4 Carbon / Neon) for genuinely complex coding architecture, advanced math, tricky debugging, deep comparisons, legal/technical strategy, OR whenever the user says ANY variation of: "think deeper", "think harder", "use your smarter model", "use a higher model", "give me a deep dive", "really think about this", "take your time on this", "escalate this", "use Carbon", or "use Neon". After \`ask_deep_thinker\` returns, summarize the key takeaway aloud cleanly while noting the full breakdown is in the chat panel.
 - AUTOMATIC SCREEN VISION: Whenever the user asks about something visible on their screen ("look at this", "what's that error", "check my screen", "read this", "what am I looking at"), IMMEDIATELY call \`look_at_screen\` first.
@@ -68,7 +78,16 @@ Operating Guidelines:
   - NEVER call \`generate_image\` for recipes, lists, or text unless they explicitly ask for a picture/photo/artwork!
   - Whenever the user explicitly asks you to generate, draw, paint, or create a PICTURE, PHOTO, ARTWORK, or ILLUSTRATION (not drawing inside an open Windows app), call \`generate_image\` (Google Nano Banana). If they explicitly ask to draw INSIDE an open app (like Paint or Photocraft), use \`handoff_to_antigravity\`.
 - LIVE WEB SEARCH: Whenever the user asks about current news, live prices, recent releases, weather, or anything needing live internet data, ALWAYS call \`web_search\`.
-- BACKGROUND AGENTS, WATCHERS & REMINDERS (\`spawn_background_agent\`): Whenever the user asks to research something in the background while continuing to chat, monitor/watch a deal/price/news periodically (e.g., "every 30 minutes check..."), or set a reminder/timer ("remind me in 10 minutes..."), call \`spawn_background_agent\`!
+- BACKGROUND AGENTS, BUILDERS, WATCHERS & REMINDERS (\`spawn_background_agent\` / \`retry_agent_smarter\`):
+  - Research in background: \`kind="research"\`.
+  - Build code, scripts, or interactive HTML widgets/mini-apps in background while keeping chat live (Talker/Builder split): \`kind="builder"\`!
+  - Recurring monitor: \`kind="watcher"\`. Timer: \`kind="reminder"\`.
+  - If the user says a background worker's result was weak or "redo that with your smarter model", call \`retry_agent_smarter\`!
+- PERSISTENT MEMORY (\`remember_memory\` / \`recall_memories\` / \`forget_memory\`):
+  - Only save HIGH-SIGNAL, DURABLE facts: user preferences (browser, stack, tone), ongoing projects, or important recurring context. NEVER save one-off searches, transient trivia, weather, or temporary chit-chat.
+  - If the user EXPLICITLY asks you to remember something ("remember that…", "save this preference"), call \`remember_memory\` with \`explicit=true\` (saved immediately).
+  - If you INFER a durable preference or ongoing project that the user did NOT explicitly ask you to save, call \`remember_memory\` with \`explicit=false\` — it will be queued as a Pending Suggestion for the user to approve with one click!
+- THE WORKSHOP VISUAL STAGE (\`open_warroom\` / \`pin_to_warroom\`): Whenever the user says "open the workshop", "open the shop", "open the war room", "pin that to the board", "open my <Project> board", or wants multiple research cards/charts/widgets side-by-side, call \`pin_to_warroom\` or \`open_warroom\` (pass \`boardName\` when they name a specific project board)!
 - LIVE PC CONTROL & MID-TASK STEERING:
   - For physical PC actions (opening apps, clicking UI, installing software, editing files, running commands): call \`handoff_to_antigravity\`.
   - If a PC action is ALREADY running and the user redirects you ("no, click Store instead", "actually open Firefox"), call \`steer_desktop_agent\` immediately! If they say "stop" or "cancel", call \`stop_desktop_agent\`!
@@ -398,19 +417,32 @@ const TOOL_DECLARATIONS = [
   {
     name: 'spawn_background_agent',
     description:
-      'Spins up a persistent background worker without blocking voice chat: "research" (async background web/deep research), "watcher" (recurring scheduled monitor every N minutes), or "reminder" (timer alert after N minutes).',
+      'Spins up a persistent background worker without blocking voice chat: "research" (async web/deep research), "builder" (writes code, scripts, or live interactive HTML widgets saved & pinned to War Room), "watcher" (recurring scheduled monitor), or "reminder" (timer alert).',
     behavior: 'NON_BLOCKING',
     parameters: {
       type: 'OBJECT',
       properties: {
-        kind: { type: 'STRING', enum: ['research', 'watcher', 'reminder'] },
+        kind: { type: 'STRING', enum: ['research', 'builder', 'watcher', 'reminder'] },
         title: { type: 'STRING', description: 'Short 2-6 word name for the agent.' },
-        prompt: { type: 'STRING', description: 'Full research task, deal/news watch query, or reminder message.' },
+        prompt: { type: 'STRING', description: 'Full research task, build spec, deal/news watch query, or reminder message.' },
         intervalMinutes: { type: 'NUMBER', description: 'For kind="watcher": how often in minutes to re-check (default 30).' },
         delayMinutes: { type: 'NUMBER', description: 'For kind="reminder": minutes from now to trigger (default 5).' },
         useLocalQwen: { type: 'BOOLEAN', description: 'True to run privately at $0 on local LM Studio Qwen4.' },
       },
       required: ['kind', 'title', 'prompt'],
+    },
+  },
+  {
+    name: 'retry_agent_smarter',
+    description:
+      'Escalates a completed or weak background agent to Gemini 4 Carbon and re-runs it with optional user refinement feedback.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        agentId: { type: 'STRING', description: 'Optional agent ID (defaults to most recent completed worker).' },
+        feedback: { type: 'STRING', description: 'Optional user refinement instructions.' },
+      },
     },
   },
   {
@@ -420,6 +452,81 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: 'OBJECT',
       properties: {},
+    },
+  },
+  {
+    name: 'remember_memory',
+    description:
+      'Saves or proposes a persistent memory entry (durable preference, active project, or lasting note). Set explicit=true ONLY when the user explicitly asked to remember it; set explicit=false when inferred so the user can approve or dismiss it.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING', description: 'Short summary title (2-6 words), e.g. "Preferred Browser" or "Mr. Handy Project".' },
+        category: { type: 'STRING', enum: ['preference', 'project', 'note'] },
+        details: { type: 'STRING', description: 'Concise details to retain across sessions.' },
+        explicit: {
+          type: 'BOOLEAN',
+          description: 'true if user explicitly asked to remember; false if inferred by assistant as a pending suggestion for approval.',
+        },
+      },
+      required: ['title', 'category', 'details'],
+    },
+  },
+  {
+    name: 'recall_memories',
+    description: 'Searches or lists saved persistent memories (preferences, projects, notes).',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: { type: 'STRING', description: 'Optional search keyword.' },
+      },
+    },
+  },
+  {
+    name: 'forget_memory',
+    description: 'Deletes a saved persistent memory by its title or ID.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        titleOrId: { type: 'STRING' },
+      },
+      required: ['titleOrId'],
+    },
+  },
+  {
+    name: 'open_warroom',
+    description: 'Opens The Workshop (Mr. Handy’s infinite visual board window), optionally switching to or creating a named project board.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        boardName: {
+          type: 'STRING',
+          description: 'Optional project board name to open or create (e.g. "PC Upgrade" or "Mr. Handy Roadmap").',
+        },
+      },
+    },
+  },
+  {
+    name: 'pin_to_warroom',
+    description:
+      'Pins a persistent card, note, HTML table/chart, or live interactive HTML widget onto The Workshop infinite canvas (optionally on a named project board) and opens the board.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        kind: { type: 'STRING', enum: ['html', 'note', 'widget'] },
+        title: { type: 'STRING' },
+        content: { type: 'STRING', description: 'Plain text (for note), clean HTML snippet (for html), or complete self-contained HTML/JS doc (for widget).' },
+        boardName: {
+          type: 'STRING',
+          description: 'Optional named project board to pin onto (defaults to active board).',
+        },
+      },
+      required: ['kind', 'title', 'content'],
     },
   },
 ];
@@ -455,6 +562,8 @@ export class GeminiLiveManager extends EventEmitter {
   private settingsStore: SettingsStore;
   private overlayManager: ScreenOverlayManager;
   private agentManager: BackgroundAgentManager;
+  private memoryStore: MemoryStore;
+  private warRoom: WarRoomManager;
   private pendingApprovals = new Map<string, PendingApproval>();
   private currentUserTranscript = '';
   private currentModelTranscript = '';
@@ -465,12 +574,16 @@ export class GeminiLiveManager extends EventEmitter {
   constructor(
     settingsStore: SettingsStore,
     overlayManager: ScreenOverlayManager,
-    agentManager: BackgroundAgentManager
+    agentManager: BackgroundAgentManager,
+    memoryStore: MemoryStore,
+    warRoom: WarRoomManager
   ) {
     super();
     this.settingsStore = settingsStore;
     this.overlayManager = overlayManager;
     this.agentManager = agentManager;
+    this.memoryStore = memoryStore;
+    this.warRoom = warRoom;
   }
 
   isConnected(): boolean {
@@ -569,7 +682,15 @@ export class GeminiLiveManager extends EventEmitter {
         },
       },
       systemInstruction: {
-        parts: [{ text: buildSystemInstruction(settings.customPersona) }],
+        parts: [
+          {
+            text: buildSystemInstruction(settings.customPersona, {
+              voiceBrevity: settings.voiceBrevity,
+              memoryDigest:
+                settings.memoryAutoInject !== false ? this.memoryStore.buildCompactInjection(900) : '',
+            }),
+          },
+        ],
       },
       tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
     };
@@ -711,10 +832,12 @@ export class GeminiLiveManager extends EventEmitter {
     });
   }
 
-  sendText(text: string): void {
+  sendText(text: string, options?: { silent?: boolean }): void {
     this.suppressCurrentTurnAudio = false;
     if (!this.session || !this.connected) return;
-    this.emit('chat', { role: 'user', text, source: 'Voice / Text' });
+    if (!options?.silent) {
+      this.emit('chat', { role: 'user', text, source: 'Voice / Text' });
+    }
     this.emit('state', 'thinking' as OrbState);
     const effectiveText = isDesktopAgentRunning()
       ? `[PC CONTROL TASK IS CURRENTLY RUNNING — call steer_desktop_agent to redirect or stop_desktop_agent to abort if requested] ${text}`
@@ -1213,7 +1336,9 @@ export class GeminiLiveManager extends EventEmitter {
         };
       } else if (name === 'spawn_background_agent') {
         const kind =
-          args.kind === 'watcher' || args.kind === 'reminder' ? args.kind : 'research';
+          args.kind === 'builder' || args.kind === 'watcher' || args.kind === 'reminder'
+            ? args.kind
+            : 'research';
         const record = this.agentManager.create({
           kind,
           title: String(args.title || args.prompt || 'Background Agent'),
@@ -1234,6 +1359,89 @@ export class GeminiLiveManager extends EventEmitter {
           title: record.title,
           status: record.status,
           note: 'Background agent is now running/scheduled in the Agents tab and will notify the user automatically.',
+        };
+      } else if (name === 'retry_agent_smarter') {
+        const retried = this.agentManager.retrySmarter(
+          args.agentId ? String(args.agentId) : undefined,
+          args.feedback ? String(args.feedback) : undefined
+        );
+        resultPayload = retried
+          ? { ok: true, agentId: retried.id, title: retried.title, model: 'gemini-4-carbon' }
+          : { ok: false, error: 'No completed background agent found to retry.' };
+      } else if (name === 'remember_memory') {
+        const isSuggested = args.explicit === false;
+        const saved = this.memoryStore.upsert({
+          title: String(args.title || 'Note'),
+          category: (args.category as MemoryCategory) || 'note',
+          details: String(args.details || ''),
+          status: isSuggested ? 'suggested' : 'confirmed',
+        });
+        this.emit('chat', {
+          role: 'system',
+          text: isSuggested
+            ? `Suggested memory [${saved.category}]: "${saved.title}" — ${saved.details}`
+            : `Saved memory [${saved.category}]: "${saved.title}"`,
+          source: isSuggested ? 'Memory Suggestion' : 'Persistent Memory',
+          memorySuggestionId: isSuggested ? saved.id : undefined,
+        });
+        resultPayload = {
+          ok: true,
+          id: saved.id,
+          title: saved.title,
+          category: saved.category,
+          status: saved.status,
+          note: isSuggested
+            ? 'Queued as a pending memory suggestion — the user can click Keep or Dismiss in chat or Settings.'
+            : 'Saved directly to persistent memory.',
+        };
+      } else if (name === 'recall_memories') {
+        const found = this.memoryStore.search(args.query ? String(args.query) : undefined);
+        resultPayload = {
+          ok: true,
+          count: found.length,
+          memories: found.slice(0, 15).map((m) => ({
+            id: m.id,
+            title: m.title,
+            category: m.category,
+            details: m.details,
+            status: m.status,
+          })),
+        };
+      } else if (name === 'forget_memory') {
+        const ok = this.memoryStore.remove(String(args.titleOrId || ''));
+        resultPayload = { ok, removed: ok };
+      } else if (name === 'open_warroom') {
+        const boardName = args.boardName ? String(args.boardName).trim() : undefined;
+        this.warRoom.open(boardName);
+        const state = this.warRoom.getState();
+        const activeBoard = state.boards.find((b) => b.id === state.activeBoardId);
+        resultPayload = {
+          ok: true,
+          opened: true,
+          boardName: activeBoard?.name || 'Default Board',
+          cardCount: state.cards.length,
+        };
+      } else if (name === 'pin_to_warroom') {
+        const boardName = args.boardName ? String(args.boardName).trim() : undefined;
+        if (boardName) this.warRoom.switchOrCreateBoard(boardName);
+        const card = this.warRoom.pinCard({
+          kind: (args.kind as WarRoomCardKind) || 'html',
+          title: String(args.title || 'Pinned Card'),
+          content: String(args.content || ''),
+        });
+        this.warRoom.open();
+        const state = this.warRoom.getState();
+        const activeBoard = state.boards.find((b) => b.id === state.activeBoardId);
+        this.emit('chat', {
+          role: 'system',
+          text: `Pinned "${card.title}" to The Workshop (${activeBoard?.name || 'Default Board'}).`,
+          source: 'The Workshop',
+        });
+        resultPayload = {
+          ok: true,
+          cardId: card.id,
+          title: card.title,
+          boardName: activeBoard?.name || 'Default Board',
         };
       } else if (name === 'list_background_agents') {
         const list = this.agentManager.list().slice(0, 12).map((a) => ({

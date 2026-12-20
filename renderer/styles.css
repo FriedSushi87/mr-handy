@@ -1416,3 +1416,156 @@ select:focus {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* Live Thinking / Worker Ticker under Orb */
+.orb-ticker {
+  margin-top: 4px;
+  max-width: 230px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(8, 13, 24, 0.86);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* Expandable Persistent Memory Accordion */
+.mem-form {
+  background: rgba(8, 13, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 10px;
+  margin-bottom: 10px;
+}
+
+.mem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mem-item {
+  background: rgba(12, 18, 32, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.mem-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mem-head:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.mem-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mem-chevron {
+  font-size: 10px;
+  opacity: 0.75;
+  transition: transform 0.15s ease;
+}
+
+.mem-item.expanded .mem-chevron {
+  transform: rotate(90deg);
+}
+
+.mem-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mem-cat {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+
+.mem-cat.project {
+  background: rgba(168, 85, 247, 0.22);
+  color: #d8b4fe;
+}
+
+.mem-cat.note {
+  background: rgba(52, 211, 153, 0.18);
+  color: #6ee7b7;
+}
+
+.mem-body {
+  display: none;
+  padding: 0 11px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.mem-item.expanded .mem-body {
+  display: block;
+}
+
+.mem-details-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #dbeafe;
+  margin: 8px 0;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.mem-edit-area {
+  width: 100%;
+  margin: 6px 0;
+  background: rgba(5, 9, 17, 0.85);
+  color: var(--text-main);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.mem-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mem-item.pending {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.mem-pending-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.24);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.5);
+}

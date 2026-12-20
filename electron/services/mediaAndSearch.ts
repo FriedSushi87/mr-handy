@@ -105,11 +105,11 @@ export async function generateCustomImage(options: {
       }
 
       if (imgData) {
-        const outDir = options.saveDir?.trim() || path.join(os.homedir(), 'Pictures', 'Aura');
+        const outDir = options.saveDir?.trim() || path.join(os.homedir(), 'Pictures', 'MrHandy');
         fs.mkdirSync(outDir, { recursive: true });
         const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const filePath = path.join(outDir, `aura-${stamp}.${ext}`);
+        const filePath = path.join(outDir, `mr-handy-${stamp}.${ext}`);
         fs.writeFileSync(filePath, Buffer.from(imgData, 'base64'));
 
         return {

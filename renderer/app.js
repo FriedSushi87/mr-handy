@@ -13,6 +13,7 @@
   const orbWrapper = document.getElementById('orb-wrapper');
   const orbCanvas = document.getElementById('orb-canvas');
   const orbStatusPill = document.getElementById('orb-status-pill');
+  const orbTicker = document.getElementById('orb-ticker');
   const orbBadge = document.getElementById('orb-badge');
 
   const btnMic = document.getElementById('btn-mic');
@@ -27,6 +28,7 @@
   const mediaCaption = document.getElementById('media-caption');
   const mediaProgress = document.getElementById('media-progress');
   const btnMediaCopy = document.getElementById('btn-media-copy');
+  const btnMediaWarroom = document.getElementById('btn-media-warroom');
   const btnMediaFolder = document.getElementById('btn-media-folder');
   const btnMediaPin = document.getElementById('btn-media-pin');
   const btnMediaExpand = document.getElementById('btn-media-expand');
@@ -38,6 +40,7 @@
   const btnPanelMic = document.getElementById('btn-panel-mic');
   const btnPanelStopSpeech = document.getElementById('btn-panel-stop-speech');
   const btnPanelEye = document.getElementById('btn-panel-eye');
+  const btnPanelWarroom = document.getElementById('btn-panel-warroom');
   const btnPanelHelp = document.getElementById('btn-panel-help');
   const btnPanelClear = document.getElementById('btn-panel-clear');
   const btnPanelSettings = document.getElementById('btn-panel-settings');
@@ -100,6 +103,16 @@
   const selectMode = document.getElementById('select-mode');
   const selectVoiceMode = document.getElementById('select-voice-mode');
   const selectPauseTolerance = document.getElementById('select-pause-tolerance');
+  const selectVoiceBrevity = document.getElementById('select-voice-brevity');
+  const checkMemoryInject = document.getElementById('check-memory-inject');
+  const btnOpenMemoryFolder = document.getElementById('btn-open-memory-folder');
+  const btnToggleAddMemory = document.getElementById('btn-toggle-add-memory');
+  const memoryAddForm = document.getElementById('memory-add-form');
+  const inputMemTitle = document.getElementById('input-mem-title');
+  const selectMemCategory = document.getElementById('select-mem-category');
+  const inputMemDetails = document.getElementById('input-mem-details');
+  const btnCancelAddMemory = document.getElementById('btn-cancel-add-memory');
+  const memoryList = document.getElementById('memory-list');
   const selectGeminiVoice = document.getElementById('select-gemini-voice');
   const selectGeminiAccent = document.getElementById('select-gemini-accent');
   const selectOfflineVoice = document.getElementById('select-offline-voice');
@@ -145,6 +158,7 @@
   let statusClearTimer = null;
   let currentApprovalId = null;
   let currentMediaFilePath = '';
+  let currentVisualPayload = null;
   let recordingHotkey = false;
   let testingMic = false;
   let pendingHotkey = settings.pttHotkey || 'CommandOrControl+Space';
@@ -643,7 +657,7 @@
   }
 
   function appendChat(
-    { role = 'assistant', text = '', source = '', imageDataUrl, links, visualPayload },
+    { role = 'assistant', text = '', source = '', imageDataUrl, links, visualPayload, memorySuggestionId },
     { skipPersist = false } = {}
   ) {
     const empty = chatFeed.querySelector('.empty-hint');
@@ -720,6 +734,33 @@
       );
       cardBtnWrap.appendChild(openBtn);
       el.appendChild(cardBtnWrap);
+    }
+
+    if (memorySuggestionId) {
+      const memWrap = document.createElement('div');
+      memWrap.className = 'msg-links';
+
+      const btnKeep = document.createElement('button');
+      btnKeep.className = 'source-link';
+      btnKeep.textContent = '✓ Keep Memory';
+      btnKeep.addEventListener('click', async () => {
+        await aura.approveMemory(memorySuggestionId);
+        memWrap.innerHTML = '<span style="font-size:11px;color:#6ee7b7">✓ Saved to persistent memory</span>';
+        void refreshMemoryList();
+      });
+
+      const btnDismiss = document.createElement('button');
+      btnDismiss.className = 'source-link';
+      btnDismiss.textContent = '✕ Dismiss';
+      btnDismiss.addEventListener('click', async () => {
+        await aura.removeMemory(memorySuggestionId);
+        memWrap.innerHTML = '<span style="font-size:11px;opacity:.7">Dismissed</span>';
+        void refreshMemoryList();
+      });
+
+      memWrap.appendChild(btnKeep);
+      memWrap.appendChild(btnDismiss);
+      el.appendChild(memWrap);
     }
 
     if (imageDataUrl) {
@@ -817,6 +858,7 @@
   async function showVisualPopCard(payload) {
     stopMediaTimer();
     mediaPinned = false;
+    currentVisualPayload = payload;
     btnMediaCopy.textContent = '📋 Copy';
 
     currentMediaFilePath = payload.filePath || '';
@@ -908,6 +950,19 @@
   btnMediaFolder.addEventListener('click', () => {
     if (currentMediaFilePath) void aura.showInFolder(currentMediaFilePath);
   });
+  btnMediaWarroom.addEventListener('click', async () => {
+    if (!currentVisualPayload) return;
+    const isImg = currentVisualPayload.kind === 'image' && currentVisualPayload.src;
+    await aura.warRoomPin({
+      kind: isImg ? 'image' : currentVisualPayload.html ? 'html' : 'note',
+      title: currentVisualPayload.title || 'Pinned Card',
+      content: isImg
+        ? currentVisualPayload.src
+        : currentVisualPayload.html || currentVisualPayload.caption || '',
+    });
+    showStatus('Pinned to The Workshop!', 2600);
+  });
+  btnPanelWarroom.addEventListener('click', () => void aura.warRoomOpen());
   btnMediaPin.addEventListener('click', () => {
     mediaPinned = !mediaPinned;
     if (!mediaPinned && mediaRemainingMs <= 0) {
@@ -1438,7 +1493,7 @@
   // ==================== PERSISTENT BACKGROUND AGENTS TAB ====================
   function updateAgentMinutesVisibility() {
     const k = agentKind.value;
-    agentMinutes.classList.toggle('hidden', k === 'research');
+    agentMinutes.classList.toggle('hidden', k === 'research' || k === 'builder');
     if (k === 'reminder') {
       agentMinutes.value = agentMinutes.value || '10';
       agentMinutes.title = 'Delay in minutes before reminder fires';
@@ -1452,8 +1507,25 @@
 
   function renderAgentsList(list) {
     const items = Array.isArray(list) ? list : [];
-    const activeCount = items.filter((a) => a.status === 'running' || a.status === 'scheduled').length;
-    agentsCount.textContent = String(activeCount || items.length);
+    const runningItems = items.filter((a) => a.status === 'running');
+    const activeItems = items.filter((a) => a.status === 'running' || a.status === 'scheduled');
+    agentsCount.textContent = String(activeItems.length || items.length);
+
+    // Update orbiting mini-drone worker sprites around Mr. Handy & live thinking ticker!
+    orb.setWorkerSprites(activeItems);
+    if (orbTicker) {
+      if (runningItems.length) {
+        const first = runningItems[0];
+        const tag = first.kind === 'builder' ? '🛠 Builder' : '⚙ Worker';
+        orbTicker.textContent =
+          runningItems.length > 1
+            ? `${tag} (${runningItems.length} active): ${first.title}`
+            : `${tag}: ${first.title}`;
+        orbTicker.classList.remove('hidden');
+      } else {
+        orbTicker.classList.add('hidden');
+      }
+    }
 
     if (!items.length) {
       agentsList.innerHTML =
@@ -1492,7 +1564,8 @@
       const meta = document.createElement('div');
       meta.className = 'agent-card-meta';
       const parts = [a.kind.toUpperCase()];
-      if (a.useLocalQwen) parts.push('Local Qwen ($0)');
+      if (a.modelUsed) parts.push(`Model: ${a.modelUsed}`);
+      else if (a.useLocalQwen) parts.push('Model: Local Qwen4 ($0)');
       if (a.runCount) parts.push(`Runs: ${a.runCount}`);
       if (a.nextRunAt && a.status === 'scheduled') {
         const mins = Math.max(1, Math.round((a.nextRunAt - Date.now()) / 60000));
@@ -1504,7 +1577,11 @@
       if (a.lastSummary || a.lastError) {
         const sum = document.createElement('div');
         sum.className = 'agent-card-summary';
-        sum.textContent = a.lastError ? `Error: ${a.lastError}` : a.lastSummary;
+        if (a.lastError) {
+          sum.textContent = `Error: ${a.lastError}`;
+        } else {
+          sum.innerHTML = renderLightMarkdown(a.lastSummary);
+        }
         card.appendChild(sum);
       }
 
@@ -1516,6 +1593,17 @@
       btnRun.textContent = '▶ Run Now';
       btnRun.addEventListener('click', () => void aura.runAgentNow(a.id));
 
+      actions.appendChild(btnRun);
+
+      if (a.status === 'completed' || a.status === 'error') {
+        const btnSmarter = document.createElement('button');
+        btnSmarter.className = 'btn-ghost tiny';
+        btnSmarter.textContent = '⚡ Retry Smarter';
+        btnSmarter.title = 'Re-run this worker on Gemini 4 Carbon';
+        btnSmarter.addEventListener('click', () => void aura.retryAgentSmarter(a.id));
+        actions.appendChild(btnSmarter);
+      }
+
       const btnPause = document.createElement('button');
       btnPause.className = 'btn-ghost tiny';
       btnPause.textContent = a.status === 'paused' ? 'Resume' : 'Pause';
@@ -1526,7 +1614,6 @@
       btnDel.textContent = 'Delete';
       btnDel.addEventListener('click', () => void aura.removeAgent(a.id));
 
-      actions.appendChild(btnRun);
       actions.appendChild(btnPause);
       actions.appendChild(btnDel);
       card.appendChild(actions);
@@ -2009,11 +2096,171 @@
     });
   }
 
+  // ==================== EXPANDABLE PERSISTENT MEMORY MANAGER ====================
+  async function refreshMemoryList() {
+    const list = await aura.listMemories();
+    if (!Array.isArray(list) || !list.length) {
+      memoryList.innerHTML =
+        '<div class="empty-hint">No persistent memories saved yet. Tell Mr. Handy <em>“Remember that I prefer Firefox”</em> or click <strong>+ Add Memory</strong> above!</div>';
+      return;
+    }
+
+    memoryList.innerHTML = '';
+    for (const m of list) {
+      const isPending = m.status === 'suggested';
+      const item = document.createElement('div');
+      item.className = isPending ? 'mem-item pending expanded' : 'mem-item';
+
+      const head = document.createElement('div');
+      head.className = 'mem-head';
+      head.innerHTML =
+        `<div class="mem-head-left">` +
+        `<span class="mem-chevron">▸</span>` +
+        `<span class="mem-title">${escapeHtml(m.title)}</span>` +
+        `</div>` +
+        `<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">` +
+        (isPending ? `<span class="mem-pending-badge">PENDING</span>` : '') +
+        `<span class="mem-cat ${escapeHtml(m.category)}">${escapeHtml(m.category)}</span>` +
+        `</div>`;
+      head.addEventListener('click', () => item.classList.toggle('expanded'));
+
+      const body = document.createElement('div');
+      body.className = 'mem-body';
+
+      const renderViewMode = () => {
+        body.innerHTML = '';
+        const p = document.createElement('div');
+        p.className = 'mem-details-text';
+        p.textContent = m.details || '(No details)';
+        body.appendChild(p);
+
+        const acts = document.createElement('div');
+        acts.className = 'mem-actions';
+
+        if (isPending) {
+          const btnApprove = document.createElement('button');
+          btnApprove.type = 'button';
+          btnApprove.className = 'btn-accent tiny';
+          btnApprove.textContent = '✓ Keep';
+          btnApprove.addEventListener('click', async () => {
+            await aura.approveMemory(m.id);
+            await refreshMemoryList();
+          });
+          acts.appendChild(btnApprove);
+        }
+
+        const btnEdit = document.createElement('button');
+        btnEdit.type = 'button';
+        btnEdit.className = 'btn-ghost tiny';
+        btnEdit.textContent = '✎ Edit';
+        btnEdit.addEventListener('click', () => renderEditMode());
+
+        const btnDel = document.createElement('button');
+        btnDel.type = 'button';
+        btnDel.className = 'btn-ghost tiny';
+        btnDel.textContent = isPending ? '✕ Dismiss' : '🗑 Delete';
+        btnDel.addEventListener('click', async () => {
+          await aura.removeMemory(m.id);
+          await refreshMemoryList();
+        });
+
+        acts.appendChild(btnEdit);
+        acts.appendChild(btnDel);
+        body.appendChild(acts);
+      };
+
+      const renderEditMode = () => {
+        body.innerHTML = '';
+        const titleInput = document.createElement('input');
+        titleInput.type = 'text';
+        titleInput.className = 'mem-edit-area';
+        titleInput.value = m.title;
+
+        const catSel = document.createElement('select');
+        catSel.className = 'mem-edit-area';
+        for (const c of ['preference', 'project', 'note']) {
+          const opt = document.createElement('option');
+          opt.value = c;
+          opt.textContent = c.charAt(0).toUpperCase() + c.slice(1);
+          if (c === m.category) opt.selected = true;
+          catSel.appendChild(opt);
+        }
+
+        const detArea = document.createElement('textarea');
+        detArea.className = 'mem-edit-area';
+        detArea.rows = 3;
+        detArea.value = m.details;
+
+        const acts = document.createElement('div');
+        acts.className = 'mem-actions';
+
+        const btnSave = document.createElement('button');
+        btnSave.type = 'button';
+        btnSave.className = 'btn-accent tiny';
+        btnSave.textContent = 'Save';
+        btnSave.addEventListener('click', async () => {
+          await aura.upsertMemory({
+            id: m.id,
+            title: titleInput.value.trim() || m.title,
+            category: catSel.value,
+            details: detArea.value.trim(),
+          });
+          await refreshMemoryList();
+        });
+
+        const btnCancel = document.createElement('button');
+        btnCancel.type = 'button';
+        btnCancel.className = 'btn-ghost tiny';
+        btnCancel.textContent = 'Cancel';
+        btnCancel.addEventListener('click', () => renderViewMode());
+
+        acts.appendChild(btnSave);
+        acts.appendChild(btnCancel);
+        body.appendChild(titleInput);
+        body.appendChild(catSel);
+        body.appendChild(detArea);
+        body.appendChild(acts);
+      };
+
+      renderViewMode();
+      item.appendChild(head);
+      item.appendChild(body);
+      memoryList.appendChild(item);
+    }
+  }
+
+  btnOpenMemoryFolder.addEventListener('click', () => void aura.openMemoryFolder());
+  btnToggleAddMemory.addEventListener('click', () => {
+    memoryAddForm.classList.toggle('hidden');
+    if (!memoryAddForm.classList.contains('hidden')) inputMemTitle.focus();
+  });
+  btnCancelAddMemory.addEventListener('click', () => memoryAddForm.classList.add('hidden'));
+  memoryAddForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const title = inputMemTitle.value.trim();
+    const details = inputMemDetails.value.trim();
+    if (!title) {
+      inputMemTitle.focus();
+      return;
+    }
+    await aura.upsertMemory({
+      title,
+      category: selectMemCategory.value,
+      details: details || title,
+    });
+    inputMemTitle.value = '';
+    inputMemDetails.value = '';
+    memoryAddForm.classList.add('hidden');
+    await refreshMemoryList();
+  });
+
   async function openWizard(initialTab = 'connections') {
     settings = await aura.getSettings();
     selectMode.value = settings.mode;
     selectVoiceMode.value = settings.voiceInputMode || 'ptt';
     selectPauseTolerance.value = settings.pauseTolerance || 'normal';
+    selectVoiceBrevity.value = settings.voiceBrevity || 'classic';
+    checkMemoryInject.checked = settings.memoryAutoInject !== false;
     selectGeminiVoice.value = settings.geminiVoice || 'Charon';
     selectGeminiAccent.value = settings.geminiAccent || 'en-GB';
     inputPersona.value = settings.customPersona || '';
@@ -2058,6 +2305,7 @@
     await populateMicDevices();
     await populateDisplays();
     await refreshHotkeyBadge();
+    await refreshMemoryList();
     await setView('wizard');
     void runSystemScan();
   }
@@ -2118,6 +2366,8 @@
     const liveConfigChanged =
       selectVoiceMode.value !== settings.voiceInputMode ||
       selectPauseTolerance.value !== (settings.pauseTolerance || 'normal') ||
+      selectVoiceBrevity.value !== (settings.voiceBrevity || 'classic') ||
+      checkMemoryInject.checked !== (settings.memoryAutoInject !== false) ||
       selectGeminiVoice.value !== settings.geminiVoice ||
       selectGeminiAccent.value !== settings.geminiAccent ||
       inputPersona.value.trim() !== (settings.customPersona || '').trim();
@@ -2127,6 +2377,8 @@
       mode: selectMode.value,
       voiceInputMode: selectVoiceMode.value,
       pauseTolerance: selectPauseTolerance.value,
+      voiceBrevity: selectVoiceBrevity.value,
+      memoryAutoInject: checkMemoryInject.checked,
       micDeviceId: selectMicDevice.value,
       geminiVoice: selectGeminiVoice.value,
       geminiAccent: selectGeminiAccent.value,
@@ -2268,7 +2520,8 @@
         const ok = await ensureGeminiLiveConnected();
         if (ok) {
           await aura.liveSendText(
-            `Briefly tell the user out loud in your British butler voice that their background PC task just finished: ${summary}`
+            `Briefly tell the user out loud in your British butler voice that their background PC task just finished: ${summary}`,
+            { silent: true }
           );
           return;
         }
@@ -2320,7 +2573,8 @@
     if (settings.mode === 'gemini-live' && settings.hasGeminiApiKey && liveConnected) {
       try {
         await aura.liveSendText(
-          `Briefly announce aloud in your British butler voice that your background ${agent.kind} agent "${agent.title}" just finished: ${summary.slice(0, 320)}`
+          `Briefly announce aloud in your British butler voice that your background ${agent.kind} agent "${agent.title}" just finished: ${summary.slice(0, 320)}`,
+          { silent: true }
         );
         return;
       } catch {

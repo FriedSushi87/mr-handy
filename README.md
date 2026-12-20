@@ -2,7 +2,7 @@
   <img src="build/icon.png" alt="Mr. Handy" width="140" />
 </p>
 
-<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.5)</h1>
+<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.6)</h1>
 
 <p align="center">
   <a href="https://github.com/FriedSushi87/mr-handy/releases"><img src="https://img.shields.io/github/downloads/FriedSushi87/mr-handy/total?style=flat-square&color=3be8b0" alt="GitHub Downloads" /></a>
@@ -22,8 +22,8 @@
 
 Grab the latest pre-built binaries from the [**Releases page**](https://github.com/FriedSushi87/mr-handy/releases):
 
-- **`Mr. Handy Setup 0.5.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
-- **`Mr. Handy 0.5.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
+- **`Mr. Handy Setup 0.6.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
+- **`Mr. Handy 0.6.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
 
 > **Windows SmartScreen Note:** Because this early alpha `.exe` is not code-signed yet, Windows Defender SmartScreen will show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** to start Mr. Handy.
 >
@@ -35,6 +35,10 @@ Grab the latest pre-built binaries from the [**Releases page**](https://github.c
 
 While OpenAI’s **Skydive** is currently macOS-only and requires a $100–$500/mo subscription, **Mr. Handy** brings real-time voice, glowing on-screen visual guidance, and hands-free PC automation directly to **Windows 10/11**—free, open-source, and plug-and-play with a GUI installer:
 
+- **The Workshop (`🛠 Workshop`) Infinite Visual Stage + Named Project Boards:** An API-driven (`127.0.0.1:17890`) pan-and-zoom visual workbench where you and Mr. Handy can pin live HTML widgets, comparison tables, research cards, and notes side-by-side. Create, switch, and persist multiple **Named Project Boards** by voice (*"Open my PC Upgrade workshop"*) or toolbar dropdown.
+- **Talker / Builder Split &amp; Orbiting Worker Sprites:** Voice chat stays fast and live while background **Builder** agents write code/interactive HTML widgets (saved to `Documents\MrHandy-Builds` and auto-pinned to The Workshop), **Research** agents dig online, and **Watchers/Reminders** run on schedule—complete with **orbiting mini-drone sprites**, a live status ticker under Mr. Handy, formatted Markdown results + assigned model badges, and one-click **⚡ Retry Smarter** escalation to Gemini 4 Carbon.
+- **File-Backed Persistent Memory with Approval Guardrail (`🧠 Memory` Tab):** Structured `memories.json` + readable `memory.md` auto-injected into Gemini Live &amp; Local Qwen4 prompts so important preferences and projects survive session expirations. Includes an expandable accordion UI (edit/delete) plus a **Suggested vs. Explicit Guardrail** (explicit *"Remember that…"* saves immediately; inferred facts queue as `PENDING` with one-click `✓ Keep` / `✕ Dismiss` in Chat &amp; Settings).
+- **Rapid / Terse Voice Mode:** Switch between `Classic British Butler` and snappy `Rapid / Terse` line-cook confirmations in Settings → Voice.
 - **Glowing On-Screen Co-Pilot Highlights (Skydive-Style):** Say *"Highlight where the settings button is on my screen"* or *"Point at the search bar"*—Mr. Handy renders glowing, **100% click-through** neon boxes, target rings, and callout labels directly over any Windows app or browser. Double-tap `Esc` to clear anytime.
 - **Direct Windows PC Control (`windows-mcp`) + Live Voice Steering:** Open Steam, navigate websites, switch accounts, organize files, or install apps by voice. Speak mid-task to redirect him (*"Wait, click Store instead"*), or reclaim control instantly with a **jitter-proof >140px mouse-grab** (immune to optical gaming mouse micro-jitter!) or global **double-`Esc`**.
   - *Tip:* **Gemini 4 Neon** (default) is strongly recommended for accurate multi-step UI navigation; direct URL/Steam launches short-circuit in ~1–2 seconds with zero 10s MCP lockouts!

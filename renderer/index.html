@@ -10,6 +10,7 @@
   <!-- COMPACT FLOATING MR. HANDY STAGE -->
   <div id="orb-stage" class="orb-stage">
     <div id="orb-status-pill" class="status-pill hidden">Ready</div>
+    <div id="orb-ticker" class="orb-ticker hidden"></div>
 
     <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Open Chat History • Right-click: Fun emote • Drag to move">
       <canvas id="orb-canvas" width="240" height="240"></canvas>
@@ -57,6 +58,7 @@
       </div>
       <div class="card-actions">
         <button id="btn-media-copy" class="pill-btn tiny-pill" title="Copy card text to clipboard">📋 Copy</button>
+        <button id="btn-media-warroom" class="pill-btn tiny-pill" title="Pin this card onto The Workshop visual board">🛠 Pin</button>
         <button id="btn-media-pin" class="pill-btn tiny-pill" title="Stop auto-close countdown and keep card open">Keep Open</button>
         <button id="btn-media-folder" class="icon-btn hidden" title="Show saved image in folder">📁</button>
         <button id="btn-media-expand" class="icon-btn" title="Open full History panel">⤢</button>
@@ -87,6 +89,7 @@
         <button id="btn-panel-mic" class="pill-btn" title="Hold to talk (PTT) or click (AUTO)">Hold PTT</button>
         <button id="btn-panel-stop-speech" class="pill-btn stop-speech-pill hidden" title="Stop Mr. Handy speaking (Esc)">■ Stop Voice</button>
         <button id="btn-panel-eye" class="pill-btn" title="Toggle Continuous Screen Vision">Eye</button>
+        <button id="btn-panel-warroom" class="pill-btn" title="Open The Workshop Visual Board">🛠 Workshop</button>
         <button id="btn-panel-help" class="icon-btn" title="How to Use Mr. Handy (Guide)">?</button>
         <button id="btn-panel-clear" class="icon-btn" title="Clear chat history">🗑</button>
         <button id="btn-panel-settings" class="icon-btn" title="Settings & Setup">⚙</button>
@@ -147,6 +150,7 @@
         <div class="agents-composer-row">
           <select id="agent-kind">
             <option value="research">Background Research</option>
+            <option value="builder">Builder (Code / Widget)</option>
             <option value="watcher">Recurring Watcher</option>
             <option value="reminder">Timer / Reminder</option>
           </select>
@@ -210,6 +214,7 @@
     <div class="wizard-tabs">
       <button class="wtab-btn active" data-wtab="connections">Connections &amp; API</button>
       <button class="wtab-btn" data-wtab="voice">Voice, Mic &amp; Persona</button>
+      <button class="wtab-btn" data-wtab="memory">Memory</button>
       <button class="wtab-btn" data-wtab="appearance">Appearance, Paths &amp; AI</button>
       <button class="wtab-btn" data-wtab="guide">How to Use (Guide)</button>
     </div>
@@ -398,6 +403,13 @@
               </select>
             </label>
             <label>
+              <span>Voice Style / Brevity</span>
+              <select id="select-voice-brevity">
+                <option value="classic">Classic British Butler (warm &amp; witty)</option>
+                <option value="terse">Rapid / Terse (“On it, sir” — fastest hands-free)</option>
+              </select>
+            </label>
+            <label>
               <span>Gemini Live Voice</span>
               <select id="select-gemini-voice">
                 <option value="Charon">Charon (Dignified Male — Butler Default)</option>
@@ -431,7 +443,56 @@
         </section>
       </div>
 
-      <!-- TAB 3: APPEARANCE, PATHS, MONITORS & AI -->
+      <!-- TAB 3: PERSISTENT MEMORY MANAGER -->
+      <div id="wtab-memory" class="wtab-pane">
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Persistent Memory (Preferences &amp; Projects)</h3>
+            <div class="row-gap">
+              <button id="btn-open-memory-folder" class="btn-ghost tiny" type="button">📁 Open Folder</button>
+              <button id="btn-toggle-add-memory" class="btn-accent tiny" type="button">+ Add Memory</button>
+            </div>
+          </div>
+          <p class="hint">
+            Short-lived chat sessions expire automatically to keep API costs and latency low. Important preferences, active projects, and notes saved here are injected as a tiny digest on every launch—and mirrored to <code>memory.md</code>. Click any title below to expand, edit, or delete.
+          </p>
+          <label class="checkbox-row" style="margin-bottom:10px">
+            <input id="check-memory-inject" type="checkbox" checked />
+            <span>Auto-inject compact persistent memory digest on session start</span>
+          </label>
+
+          <form id="memory-add-form" class="mem-form hidden">
+            <div class="form-grid">
+              <label>
+                <span>Summary Title</span>
+                <input id="input-mem-title" type="text" placeholder="e.g. Preferred Browser, Active Side Project…" />
+              </label>
+              <label>
+                <span>Category</span>
+                <select id="select-mem-category">
+                  <option value="preference">Preference</option>
+                  <option value="project">Project</option>
+                  <option value="note">Note</option>
+                </select>
+              </label>
+            </div>
+            <label style="display:block;margin-top:8px">
+              <span>Details</span>
+              <textarea id="input-mem-details" rows="2" placeholder="Concise details Mr. Handy should always remember…"></textarea>
+            </label>
+            <div class="row-gap" style="margin-top:8px">
+              <button type="submit" class="btn-accent tiny">Save Memory</button>
+              <button id="btn-cancel-add-memory" type="button" class="btn-ghost tiny">Cancel</button>
+            </div>
+          </form>
+
+          <div id="memory-list" class="mem-list">
+            <div class="empty-hint">No persistent memories saved yet. Tell Mr. Handy <em>“Remember that I prefer Firefox”</em> or click <strong>+ Add Memory</strong> above!</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 4: APPEARANCE, PATHS, MONITORS & AI -->
       <div id="wtab-appearance" class="wtab-pane">
         <section class="wizard-section">
           <div class="section-head">

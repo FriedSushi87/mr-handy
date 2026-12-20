@@ -1,12 +1,13 @@
 import { app, Notification } from 'electron';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { askDeepThinker, searchLiveWeb } from './mediaAndSearch';
 import { queryLocalLmStudio, searchDuckDuckGoFree } from './router';
 import { SettingsStore } from './settingsStore';
 
-export type BackgroundAgentKind = 'research' | 'watcher' | 'reminder';
+export type BackgroundAgentKind = 'research' | 'builder' | 'watcher' | 'reminder';
 export type BackgroundAgentStatus = 'running' | 'scheduled' | 'paused' | 'completed' | 'error';
 
 export interface BackgroundAgentRecord {
@@ -18,6 +19,10 @@ export interface BackgroundAgentRecord {
   intervalMinutes?: number; // for 'watcher'
   delayMinutes?: number; // for 'reminder'
   useLocalQwen?: boolean;
+  modelOverride?: 'gemini-4-carbon' | 'gemini-4-neon';
+  modelUsed?: string;
+  artifactPath?: string;
+  artifactHtml?: string;
   createdAt: number;
   lastRunAt?: number;
   nextRunAt?: number;
@@ -104,16 +109,31 @@ export class BackgroundAgentManager extends EventEmitter {
     const now = Date.now();
     const id = `agent-${now}-${Math.random().toString(36).slice(2, 6)}`;
     const kind: BackgroundAgentKind =
-      input.kind === 'watcher' || input.kind === 'reminder' ? input.kind : 'research';
+      input.kind === 'builder' || input.kind === 'watcher' || input.kind === 'reminder'
+        ? input.kind
+        : 'research';
 
     const intervalMinutes =
       kind === 'watcher' ? Math.max(1, Math.min(1440, Number(input.intervalMinutes) || 30)) : undefined;
     const delayMinutes =
       kind === 'reminder' ? Math.max(0.1, Math.min(1440, Number(input.delayMinutes) || 5)) : undefined;
 
+    const settings = this.settingsStore.getRaw();
+    const assignedModel =
+      kind === 'reminder'
+        ? 'Local Timer'
+        : input.useLocalQwen || settings.mode === 'offline-local'
+          ? `Local ${settings.lmStudioModel || 'Qwen4'}`
+          : kind === 'builder'
+            ? settings.deepThinkerModel || 'gemini-4-carbon'
+            : kind === 'watcher'
+              ? 'gemini-4-neon (Web Search)'
+              : settings.deepThinkerModel || 'gemini-4-neon';
+
     const record: BackgroundAgentRecord = {
       id,
       title: String(input.title || input.prompt || 'Background Agent').trim().slice(0, 72),
+      modelUsed: assignedModel,
       prompt: String(input.prompt || input.title || '').trim(),
       kind,
       status: kind === 'research' ? 'running' : 'scheduled',
@@ -237,6 +257,27 @@ export class BackgroundAgentManager extends EventEmitter {
     return found;
   }
 
+  /**
+   * Escalates a finished/weak worker to Gemini 4 Carbon and re-runs it in the background.
+   */
+  retrySmarter(id?: string, feedback?: string): BackgroundAgentRecord | null {
+    const target = id
+      ? this.agents.find((a) => a.id === id)
+      : this.agents.find((a) => a.status === 'completed' || a.status === 'error');
+    if (!target) return null;
+
+    target.useLocalQwen = false;
+    target.modelOverride = 'gemini-4-carbon';
+    if (feedback && feedback.trim()) {
+      target.prompt = `${target.prompt}\n\n[User Refinement]: ${feedback.trim()}`;
+    }
+    target.status = 'running';
+    target.lastError = undefined;
+    this.emitUpdated();
+    void this.executeAgent(target.id);
+    return target;
+  }
+
   remove(id: string): boolean {
     this.clearTimer(id);
     const before = this.agents.length;
@@ -271,9 +312,74 @@ export class BackgroundAgentManager extends EventEmitter {
 
     try {
       let answer = '';
+      let modelUsed = agent.modelUsed || '';
       let sources: Array<{ title: string; url: string }> = [];
+      let artifactPath: string | undefined;
+      let artifactHtml: string | undefined;
 
-      if (agent.useLocalQwen || settings.mode === 'offline-local' || !apiKey) {
+      if (agent.kind === 'builder') {
+        const buildPrompt = `You are Mr. Handy's autonomous Builder Subagent (running in the background while the Talker keeps conversing).\nTask: ${agent.prompt}\n\nOutput:\n1. A 1-2 sentence summary of what you built.\n2. If this is a visual widget, dashboard, calculator, game, or interactive app, provide ONE complete self-contained \`\`\`html ... \`\`\` block (dark modern theme, inline CSS & JS, zero external CDN links).\n3. If this is a script/utility, provide ONE complete fenced code block (\`\`\`python / \`\`\`js / \`\`\`powershell).`;
+
+        if (agent.useLocalQwen || settings.mode === 'offline-local' || !apiKey) {
+          const qwenRes = await queryLocalLmStudio({
+            prompt: buildPrompt,
+            baseUrl: settings.lmStudioBaseUrl,
+            model: settings.lmStudioModel,
+          });
+          answer = qwenRes.text;
+          modelUsed = `Local ${qwenRes.model || settings.lmStudioModel || 'Qwen4'}`;
+          this.emit('metric', { type: 'qwen', amount: 1 });
+        } else {
+          const deepRes = await askDeepThinker({
+            apiKey,
+            question: buildPrompt,
+            model: agent.modelOverride || settings.deepThinkerModel || 'gemini-4-carbon',
+            externalConfig: {
+              provider: settings.externalProvider,
+              baseUrl: settings.externalBaseUrl,
+              apiKey: this.settingsStore.getExternalApiKey(),
+              model: settings.externalModel,
+            },
+          });
+          answer = deepRes.answer;
+          modelUsed = deepRes.modelUsed;
+          this.emit('metric', { type: 'deep-think', amount: 1 });
+        }
+
+        // Save built code/widget artifact cleanly to ~/Documents/MrHandy-Builds
+        const fence = answer.match(/```(\w+)?\s*\n([\s\S]*?)```/);
+        if (fence && fence[2]) {
+          const lang = (fence[1] || 'html').toLowerCase();
+          const code = fence[2].trim();
+          const extMap: Record<string, string> = {
+            html: 'html',
+            htm: 'html',
+            js: 'js',
+            javascript: 'js',
+            ts: 'ts',
+            python: 'py',
+            py: 'py',
+            powershell: 'ps1',
+            ps1: 'ps1',
+            json: 'json',
+            css: 'css',
+          };
+          const ext = extMap[lang] || 'txt';
+          const outDir = path.join(os.homedir(), 'Documents', 'MrHandy-Builds');
+          fs.mkdirSync(outDir, { recursive: true });
+          const slug = agent.title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '')
+            .slice(0, 36) || 'widget';
+          artifactPath = path.join(outDir, `${slug}-${Date.now().toString().slice(-4)}.${ext}`);
+          fs.writeFileSync(artifactPath, code, 'utf8');
+          if (ext === 'html') {
+            artifactHtml = code;
+          }
+          answer = `${answer.replace(/```[\s\S]*?```/g, '').trim() || `Built ${agent.title}.`}\nSaved build artifact: ${artifactPath}`;
+        }
+      } else if (agent.useLocalQwen || settings.mode === 'offline-local' || !apiKey) {
         let localPrompt = agent.prompt;
         if (settings.localQwenWebSearch !== false) {
           try {
@@ -292,6 +398,7 @@ export class BackgroundAgentManager extends EventEmitter {
           model: settings.lmStudioModel,
         });
         answer = qwenRes.text;
+        modelUsed = `Local ${qwenRes.model || settings.lmStudioModel || 'Qwen4'}`;
         this.emit('metric', { type: 'qwen', amount: 1 });
       } else if (
         agent.kind === 'watcher' ||
@@ -305,12 +412,13 @@ export class BackgroundAgentManager extends EventEmitter {
         });
         answer = webRes.answer;
         sources = webRes.sources;
+        modelUsed = `${webRes.modelUsed} (Web Search)`;
         this.emit('metric', { type: 'search', amount: 1 });
       } else {
         const deepRes = await askDeepThinker({
           apiKey,
           question: agent.prompt,
-          model: settings.deepThinkerModel || 'gemini-4-neon',
+          model: agent.modelOverride || settings.deepThinkerModel || 'gemini-4-neon',
           externalConfig: {
             provider: settings.externalProvider,
             baseUrl: settings.externalBaseUrl,
@@ -319,6 +427,7 @@ export class BackgroundAgentManager extends EventEmitter {
           },
         });
         answer = deepRes.answer;
+        modelUsed = deepRes.modelUsed;
         this.emit('metric', { type: 'deep-think', amount: 1 });
       }
 
@@ -326,6 +435,9 @@ export class BackgroundAgentManager extends EventEmitter {
       agent.runCount += 1;
       agent.lastSummary = answer;
       agent.lastSources = sources;
+      if (modelUsed) agent.modelUsed = modelUsed;
+      if (artifactPath) agent.artifactPath = artifactPath;
+      if (artifactHtml) agent.artifactHtml = artifactHtml;
       agent.status = agent.kind === 'watcher' ? 'scheduled' : 'completed';
       if (agent.kind === 'watcher') {
         agent.nextRunAt = Date.now() + Math.max(60_000, Math.round((agent.intervalMinutes || 30) * 60_000));

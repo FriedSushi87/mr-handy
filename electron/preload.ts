@@ -44,7 +44,8 @@ const api = {
   liveMuteTurn: () => ipcRenderer.send('live:mute-turn'),
   liveSendAudio: (base64Pcm16k: string) => ipcRenderer.send('live:audio-in', base64Pcm16k),
   liveSendAudioEnd: () => ipcRenderer.send('live:audio-end'),
-  liveSendText: (text: string) => ipcRenderer.invoke('live:text', text),
+  liveSendText: (text: string, options?: { silent?: boolean }) =>
+    ipcRenderer.invoke('live:text', text, options),
   liveSendScreenFrame: () => ipcRenderer.invoke('live:send-screen-frame'),
   resolveApproval: (id: string, decision: ApprovalDecision) =>
     ipcRenderer.invoke('live:resolve-approval', { id, decision }),
@@ -72,14 +73,43 @@ const api = {
   createAgent: (payload: {
     title: string;
     prompt: string;
-    kind: 'research' | 'watcher' | 'reminder';
+    kind: 'research' | 'builder' | 'watcher' | 'reminder';
     intervalMinutes?: number;
     delayMinutes?: number;
     useLocalQwen?: boolean;
   }) => ipcRenderer.invoke('agents:create', payload),
   runAgentNow: (id: string) => ipcRenderer.invoke('agents:run-now', id),
+  retryAgentSmarter: (id?: string, feedback?: string) =>
+    ipcRenderer.invoke('agents:retry-smarter', { id, feedback }),
   toggleAgentPause: (id: string) => ipcRenderer.invoke('agents:toggle-pause', id),
   removeAgent: (id: string) => ipcRenderer.invoke('agents:remove', id),
+
+  // Persistent Memory Manager
+  listMemories: () => ipcRenderer.invoke('memory:list'),
+  upsertMemory: (payload: { id?: string; title: string; category?: string; details: string }) =>
+    ipcRenderer.invoke('memory:upsert', payload),
+  approveMemory: (id: string) => ipcRenderer.invoke('memory:approve', id),
+  removeMemory: (idOrTitle: string) => ipcRenderer.invoke('memory:remove', idOrTitle),
+  openMemoryFolder: () => ipcRenderer.invoke('memory:open-folder'),
+
+  // War Room Infinite Visual Canvas (Named Project Boards)
+  warRoomOpen: (boardName?: string) => ipcRenderer.invoke('warroom:open', boardName),
+  warRoomGetState: () => ipcRenderer.invoke('warroom:get-state'),
+  warRoomList: () => ipcRenderer.invoke('warroom:list'),
+  warRoomCreateBoard: (name: string) => ipcRenderer.invoke('warroom:create-board', name),
+  warRoomSwitchBoard: (idOrName: string) => ipcRenderer.invoke('warroom:switch-board', idOrName),
+  warRoomDeleteBoard: (id: string) => ipcRenderer.invoke('warroom:delete-board', id),
+  warRoomPin: (payload: { kind?: string; title: string; content: string; boardName?: string }) =>
+    ipcRenderer.invoke('warroom:pin', payload),
+  warRoomMove: (id: string, x: number, y: number) =>
+    ipcRenderer.invoke('warroom:move', { id, x, y }),
+  warRoomRemove: (id: string) => ipcRenderer.invoke('warroom:remove', id),
+  warRoomClear: () => ipcRenderer.invoke('warroom:clear'),
+  onWarRoomUpdated: (cb: (state: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, state: Record<string, unknown>) => cb(state);
+    ipcRenderer.on('warroom:updated', handler);
+    return () => ipcRenderer.removeListener('warroom:updated', handler);
+  },
 
   // Event listeners from main process
   onState: (cb: (state: string) => void) => {

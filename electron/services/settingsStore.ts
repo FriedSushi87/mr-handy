@@ -13,6 +13,7 @@ export type ExternalProvider = 'none' | 'openrouter' | 'openai' | 'custom';
 export type PauseTolerance = 'quick' | 'normal' | 'patient';
 export type AvatarStyle = 'mr-handy' | 'glass-orb';
 export type AvatarSize = 'small' | 'medium' | 'large';
+export type VoiceBrevity = 'classic' | 'terse';
 
 export interface AuraSettings {
   setupCompleted: boolean;
@@ -37,6 +38,8 @@ export interface AuraSettings {
   smartEyeDiff: boolean;
   geminiVoice: string;
   geminiAccent: string; // 'en-GB' | 'en-US' | 'en-AU' | 'auto'
+  voiceBrevity: VoiceBrevity;
+  memoryAutoInject: boolean;
   customPersona: string;
   geminiThinkingLevel: 'minimal' | 'low' | 'medium';
   preferHighPrecisionImage: boolean;
@@ -111,6 +114,8 @@ const DEFAULT_SETTINGS: AuraSettings = {
   smartEyeDiff: true,
   geminiVoice: 'Charon',
   geminiAccent: 'en-GB',
+  voiceBrevity: 'classic',
+  memoryAutoInject: true,
   customPersona: DEFAULT_PERSONA,
   geminiThinkingLevel: 'low',
   preferHighPrecisionImage: false,

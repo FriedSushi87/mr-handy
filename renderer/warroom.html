@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mr. Handy — The Workshop</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #090e1a;
+      color: #e2e8f0;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      height: 48px;
+      padding: 0 16px;
+      background: rgba(13, 20, 36, 0.96);
+      border-bottom: 1px solid rgba(56, 189, 248, 0.22);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      color: #f8fafc;
+    }
+    .pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    select, input.board-input {
+      background: rgba(15, 23, 42, 0.9);
+      color: #e2e8f0;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      border-radius: 8px;
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.07);
+      color: #e2e8f0;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 8px;
+      padding: 5px 11px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.45); }
+    #viewport {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      cursor: grab;
+      background-image:
+        radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+      background-size: 28px 28px;
+    }
+    #viewport.panning { cursor: grabbing; }
+    #stage {
+      position: absolute;
+      inset: 0;
+      transform-origin: 0 0;
+    }
+    .empty-stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      color: #94a3b8;
+      pointer-events: none;
+      text-align: center;
+      padding: 20px;
+    }
+    .wr-card {
+      position: absolute;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-width: 240px;
+      min-height: 150px;
+      resize: both;
+    }
+    .wr-card-head {
+      padding: 8px 10px;
+      background: rgba(30, 41, 59, 0.85);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: move;
+      user-select: none;
+    }
+    .wr-card-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #f1f5f9;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .wr-card-del {
+      padding: 2px 7px;
+      font-size: 11px;
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+    }
+    .wr-card-del:hover { color: #f87171; background: rgba(248, 113, 113, 0.12); }
+    .wr-card-body {
+      flex: 1;
+      padding: 10px 12px;
+      overflow: auto;
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: #dbeafe;
+    }
+    .wr-card-body img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      display: block;
+    }
+    .wr-card-body iframe {
+      width: 100%;
+      height: 100%;
+      min-height: 240px;
+      border: none;
+      border-radius: 6px;
+      background: #0b1120;
+    }
+    .wr-card-body pre {
+      background: rgba(2, 6, 23, 0.85);
+      padding: 8px;
+      border-radius: 7px;
+      overflow-x: auto;
+      font-size: 11.5px;
+    }
+    .wr-card-body table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    .wr-card-body th, .wr-card-body td {
+      border: 1px solid rgba(255,255,255,0.12);
+      padding: 4px 6px;
+      text-align: left;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>🛠 The Workshop</span>
+      <select id="select-board" title="Switch saved Workshop project board"></select>
+      <button id="btn-new-board" title="Create a new project board">+ New Project</button>
+      <button id="btn-del-board" title="Delete current project board">Delete Board</button>
+      <span class="pill" id="card-count">0 pinned</span>
+    </div>
+    <div class="controls">
+      <button id="btn-zoom-out" title="Zoom Out">−</button>
+      <button id="btn-reset-view" title="Reset Pan & Zoom">Reset View</button>
+      <button id="btn-zoom-in" title="Zoom In">+</button>
+      <button id="btn-clear-board" title="Clear all cards from current board">🗑 Clear Cards</button>
+    </div>
+  </header>
+  <div id="viewport">
+    <div id="empty-stage" class="empty-stage">
+      <div style="font-size:28px">🛠</div>
+      <div style="font-size:15px;font-weight:600;color:#e2e8f0">The Workshop Canvas Ready</div>
+      <div style="font-size:12.5px;max-width:440px">
+        Ask Mr. Handy to <strong>“Pin that to the Workshop”</strong>, click <strong>🛠 Pin</strong> on any pop-up card, or spin up a <strong>Builder</strong> agent to drop interactive HTML widgets right onto this infinite workbench!
+      </div>
+    </div>
+    <div id="stage"></div>
+  </div>
+  <script src="warroom.js"></script>
+</body>
+</html>

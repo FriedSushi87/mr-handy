@@ -49,9 +49,11 @@ import {
   startLmStudioServer,
 } from './services/scanner';
 import { locateScreenAnnotations } from './services/screenAnnotator';
+import { MemoryCategory, MemoryStore } from './services/memoryStore';
 import { PersistedChatEntry, SettingsStore } from './services/settingsStore';
 import { checkForGithubUpdate } from './services/updater';
 import { LocalWakeWordEngine } from './services/wakeWord';
+import { WarRoomCardKind, WarRoomManager } from './services/warRoomManager';
 
 type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
 
@@ -63,6 +65,8 @@ let agentManager: BackgroundAgentManager;
 let liveManager: GeminiLiveManager;
 let globalPtt: GlobalWindowsPtt;
 let wakeWord: LocalWakeWordEngine;
+let memoryStore: MemoryStore;
+let warRoom: WarRoomManager;
 let currentViewMode: WindowViewMode = 'orb';
 const recentErrors: string[] = [];
 
@@ -314,15 +318,30 @@ function wireLiveEvents() {
 
   agentManager.on('updated', (list) => sendToRenderer('aura:agents-updated', list));
   agentManager.on('metric', (m) => sendToRenderer('aura:metric', m));
-  agentManager.on('completed', (payload: { agent: { title: string; kind: string }; summary: string; sources?: Array<{ title: string; url: string }> }) => {
-    sendToRenderer('aura:chat', {
-      role: 'assistant',
-      text: payload.summary,
-      source: `Background Agent • ${payload.agent.title}`,
-      links: payload.sources,
-    });
-    sendToRenderer('aura:agent-completed', payload);
-  });
+  agentManager.on(
+    'completed',
+    (payload: {
+      agent: { title: string; kind: string; artifactHtml?: string; artifactPath?: string };
+      summary: string;
+      sources?: Array<{ title: string; url: string }>;
+    }) => {
+      if (payload.agent.kind === 'builder' && payload.agent.artifactHtml) {
+        warRoom.pinCard({
+          kind: 'widget',
+          title: payload.agent.title,
+          content: payload.agent.artifactHtml,
+        });
+        warRoom.open();
+      }
+      sendToRenderer('aura:chat', {
+        role: 'assistant',
+        text: payload.summary,
+        source: `Background Agent • ${payload.agent.title}`,
+        links: payload.sources,
+      });
+      sendToRenderer('aura:agent-completed', payload);
+    }
+  );
 
   globalPtt.on('ptt-down', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -537,9 +556,9 @@ function registerIpc() {
     sendToRenderer('aura:metric', { type: 'deep-think', amount: 1 });
     return res;
   });
-  ipcMain.handle('live:text', async (_e, text: string) => {
+  ipcMain.handle('live:text', async (_e, text: string, options?: { silent?: boolean }) => {
     if (!liveManager.isConnected()) await liveManager.connect();
-    liveManager.sendText(text);
+    liveManager.sendText(text, options);
     return { ok: true };
   });
   ipcMain.handle('live:send-screen-frame', async () => {
@@ -650,8 +669,56 @@ function registerIpc() {
     ) => agentManager.create(payload)
   );
   ipcMain.handle('agents:run-now', (_e, id: string) => agentManager.runNow(id));
+  ipcMain.handle('agents:retry-smarter', (_e, payload?: { id?: string; feedback?: string }) =>
+    agentManager.retrySmarter(payload?.id, payload?.feedback)
+  );
   ipcMain.handle('agents:toggle-pause', (_e, id: string) => agentManager.togglePause(id));
   ipcMain.handle('agents:remove', (_e, id: string) => agentManager.remove(id));
+
+  // Persistent Memory Manager IPC
+  ipcMain.handle('memory:list', () => memoryStore.list());
+  ipcMain.handle(
+    'memory:upsert',
+    (_e, payload: { id?: string; title: string; category?: MemoryCategory; details: string }) =>
+      memoryStore.upsert(payload)
+  );
+  ipcMain.handle('memory:approve', (_e, id: string) => memoryStore.approve(id));
+  ipcMain.handle('memory:remove', (_e, idOrTitle: string) => memoryStore.remove(idOrTitle));
+  ipcMain.handle('memory:open-folder', async () => {
+    await shell.openPath(memoryStore.getMemoryDir());
+    return true;
+  });
+
+  // War Room Infinite Visual Stage IPC (Named Project Boards)
+  ipcMain.handle('warroom:open', (_e, boardName?: string) => {
+    warRoom.open(boardName);
+    return true;
+  });
+  ipcMain.handle('warroom:get-state', () => warRoom.getState());
+  ipcMain.handle('warroom:list', () => warRoom.list());
+  ipcMain.handle('warroom:create-board', (_e, name: string) => warRoom.createBoard(name));
+  ipcMain.handle('warroom:switch-board', (_e, idOrName: string) => warRoom.switchBoard(idOrName));
+  ipcMain.handle('warroom:delete-board', (_e, id: string) => warRoom.deleteBoard(id));
+  ipcMain.handle(
+    'warroom:pin',
+    (
+      _e,
+      payload: { kind?: WarRoomCardKind; title: string; content: string; boardName?: string }
+    ) => {
+      if (payload.boardName) warRoom.switchOrCreateBoard(payload.boardName);
+      const card = warRoom.pinCard(payload);
+      warRoom.open();
+      return card;
+    }
+  );
+  ipcMain.handle('warroom:move', (_e, payload: { id: string; x: number; y: number }) =>
+    warRoom.moveCard(payload.id, payload.x, payload.y)
+  );
+  ipcMain.handle('warroom:remove', (_e, id: string) => warRoom.removeCard(id));
+  ipcMain.handle('warroom:clear', () => {
+    warRoom.clear();
+    return true;
+  });
 
   ipcMain.handle(
     'antigravity:handoff',
@@ -784,9 +851,11 @@ function registerIpc() {
         shotDataUrl = shot.dataUrl;
       }
 
+      const memDigest =
+        settings.memoryAutoInject !== false ? memoryStore.buildCompactInjection(700) : '';
       const reply = await queryLocalLmStudio({
         prompt: effectivePrompt,
-        systemPrompt: settings.customPersona,
+        systemPrompt: `${settings.customPersona}${memDigest}`,
         imageBase64,
         baseUrl: settings.lmStudioBaseUrl,
         model: settings.lmStudioModel,
@@ -813,7 +882,9 @@ app.whenReady().then(() => {
   applyStartupSetting(settingsStore.getRaw().launchAtStartup);
   overlayManager = new ScreenOverlayManager();
   agentManager = new BackgroundAgentManager(settingsStore);
-  liveManager = new GeminiLiveManager(settingsStore, overlayManager, agentManager);
+  memoryStore = new MemoryStore();
+  warRoom = new WarRoomManager();
+  liveManager = new GeminiLiveManager(settingsStore, overlayManager, agentManager, memoryStore, warRoom);
   globalPtt = new GlobalWindowsPtt();
   wakeWord = new LocalWakeWordEngine();
   wireLiveEvents();
@@ -844,6 +915,7 @@ app.on('will-quit', () => {
   stopOfflineSpeech();
   shutdownDesktopAgent();
   agentManager?.shutdown();
+  warRoom?.shutdown();
   overlayManager?.destroy();
 });
 
