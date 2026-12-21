@@ -11,6 +11,7 @@
   <div id="orb-stage" class="orb-stage">
     <div id="orb-status-pill" class="status-pill hidden">Ready</div>
     <div id="orb-ticker" class="orb-ticker hidden"></div>
+    <button id="orb-timer-chip" class="orb-timer-chip hidden" title="Click to cancel active timer">⏱ 00:00 ✕</button>
 
     <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Open Chat History • Right-click: Fun emote • Drag to move">
       <canvas id="orb-canvas" width="240" height="240"></canvas>
@@ -101,6 +102,21 @@
     <div class="metrics-strip">
       <span id="metrics-cloud">Live: 0.0 min (~$0.00)</span>
       <span id="metrics-local">Local Qwen: 0 ($0 saved)</span>
+    </div>
+
+    <!-- In-App 1-Click Auto-Update Banner (shown only when a newer release exists) -->
+    <div id="update-banner" class="update-banner hidden">
+      <div class="update-banner-top">
+        <span id="update-banner-text">✨ New version available</span>
+        <div class="update-banner-btns">
+          <button id="btn-banner-update" class="btn-accent tiny">Update Now</button>
+          <button id="btn-banner-notes" class="btn-ghost tiny" title="View release notes on GitHub">Notes ↗</button>
+          <button id="btn-banner-dismiss" class="btn-ghost tiny" title="Dismiss banner">✕</button>
+        </div>
+      </div>
+      <div id="update-progress-wrap" class="update-progress-wrap hidden">
+        <div id="update-progress-fill" class="update-progress-fill" style="width:0%"></div>
+      </div>
     </div>
 
     <!-- Approval banner with Auto-Authorize Always option -->
@@ -216,6 +232,7 @@
       <button class="wtab-btn" data-wtab="voice">Voice, Mic &amp; Persona</button>
       <button class="wtab-btn" data-wtab="memory">Memory <span id="mem-pending-pill" class="mem-pending-badge hidden" style="margin-left:4px">0</span></button>
       <button class="wtab-btn" data-wtab="appearance">Appearance, Paths &amp; AI</button>
+      <button class="wtab-btn" data-wtab="logs">Logs &amp; Debug <span id="logs-error-pill" class="log-error-badge hidden" style="margin-left:4px">0</span></button>
       <button class="wtab-btn" data-wtab="guide">How to Use (Guide)</button>
     </div>
 
@@ -315,25 +332,44 @@
               <input id="input-ext-fast-model" type="text" value="openrouter/free" placeholder="e.g. openrouter/free or google/gemini-2.5-flash" />
             </label>
             <label>
-              <span>Smart / Deep Thinking Model (Code &amp; Analysis)</span>
+              <span>Smart / Deep Thinking Model (Code, Vision &amp; Analysis)</span>
               <input id="input-ext-model" type="text" value="anthropic/claude-sonnet-4" placeholder="e.g. anthropic/claude-sonnet-4 or deepseek/deepseek-r1" />
+              <div class="preset-chip-row">
+                <button type="button" class="preset-chip" data-smart-preset="anthropic/claude-sonnet-4">Claude Sonnet 4</button>
+                <button type="button" class="preset-chip" data-smart-preset="openai/gpt-4.1">GPT-4.1</button>
+                <button type="button" class="preset-chip" data-smart-preset="google/gemini-2.5-pro">Gemini 2.5 Pro</button>
+                <button type="button" class="preset-chip" data-smart-preset="deepseek/deepseek-r1">DeepSeek R1</button>
+                <button type="button" class="preset-chip" data-smart-preset="openrouter/auto">OpenRouter Auto</button>
+              </div>
             </label>
             <label style="grid-column: 1 / -1;">
-              <span>Browse Live Models &amp; Pricing</span>
+              <span>Browse Live Models, Capabilities &amp; Pricing (👁 Vision • 🔧 Tools • 🧠 Reasoning)</span>
               <div class="input-with-btn" style="flex-wrap:wrap;gap:6px;">
-                <select id="select-ext-price-filter" style="flex:0 0 112px;width:112px;" title="Filter fetched models by price">
-                  <option value="all">All Prices</option>
+                <select id="select-ext-price-filter" style="flex:0 0 142px;width:142px;" title="Sort & filter fetched models by capability or price">
+                  <option value="recommended">⭐ Recommended</option>
+                  <option value="fast">⚡ Best Fast</option>
+                  <option value="smart">🧠 Best Smart</option>
+                  <option value="vision-tools">👁+🔧 Vision &amp; Tools</option>
                   <option value="free">Free ($0)</option>
                   <option value="budget">&lt;$1/M</option>
+                  <option value="all">All Models</option>
                 </select>
-                <button id="btn-fetch-ext-models" type="button" class="btn-accent tiny" title="Fetch live model list with pricing from provider">Fetch Models</button>
-                <select id="select-ext-fetched-model" style="flex:1 1 220px;min-width:180px;">
-                  <option value="">Click “Fetch Models” to browse live models &amp; prices…</option>
+                <button id="btn-fetch-ext-models" type="button" class="btn-accent tiny" title="Fetch live model catalog with pricing & capability badges">Fetch Models</button>
+                <button id="btn-ai-recommend-models" type="button" class="btn-ghost tiny" title="Have a free/fast AI analyze the fetched models and recommend the best Fast, Free & Smart picks">✨ AI Recommend</button>
+                <select id="select-ext-fetched-model" style="flex:1 1 240px;min-width:190px;">
+                  <option value="">Click “Fetch Models” to browse ranked models &amp; prices…</option>
                 </select>
                 <button id="btn-set-ext-fast" type="button" class="btn-ghost tiny" title="Assign selected model to Fast / Everyday slot">Use as Fast</button>
                 <button id="btn-set-ext-smart" type="button" class="btn-ghost tiny" title="Assign selected model to Smart / Deep Thinking slot">Use as Smart</button>
               </div>
               <div id="ext-fetch-feedback" class="feedback-line" style="margin-top:4px;"></div>
+              <div id="ext-recommend-box" class="ext-recommend-box hidden">
+                <div id="ext-recommend-text" style="font-size:11.5px;line-height:1.4;color:#e6f4ff;"></div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+                  <button id="btn-apply-rec-fast" type="button" class="btn-accent tiny">Apply Fast + Smart Picks</button>
+                  <button id="btn-apply-rec-free" type="button" class="btn-ghost tiny">Apply $0 Free + Smart Picks</button>
+                </div>
+              </div>
             </label>
             <label>
               <span>External API Key (BYOK • Encrypted)</span>
@@ -470,6 +506,33 @@
             <span>Custom Assistant Persona / Instructions</span>
             <textarea id="input-persona" placeholder="Describe Mr. Handy's personality, accent, and speaking style..."></textarea>
           </label>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>⚡ Custom Voice Routines / Macros ($0 Instant)</h3>
+          </div>
+          <p class="helper-text">
+            Say any routine trigger phrase (e.g. <em>“Gaming mode”</em>, <em>“Morning brief”</em>, <em>“Focus mode”</em>) to run all its steps immediately in &lt;300ms across Online, External, and Local modes!
+          </p>
+          <div id="routines-list" class="routines-list"></div>
+          <div class="form-grid" style="margin-top:8px;">
+            <label>
+              <span>Routine Name</span>
+              <input id="input-routine-name" type="text" placeholder="e.g. Chill Mode" />
+            </label>
+            <label>
+              <span>Voice Trigger Phrase</span>
+              <input id="input-routine-trigger" type="text" placeholder="e.g. chill mode" />
+            </label>
+            <label style="grid-column: 1 / -1;">
+              <span>Steps (comma-separated: e.g. <code>play ott, volume down, timer 30 minutes</code>)</span>
+              <div class="input-with-btn">
+                <input id="input-routine-steps" type="text" placeholder="open spotify, play ott, volume down" />
+                <button id="btn-add-routine" type="button" class="btn-accent tiny">+ Add Routine</button>
+              </div>
+            </label>
+          </div>
         </section>
       </div>
 
@@ -620,6 +683,14 @@
               <span>Launch Mr. Handy on Windows startup</span>
             </label>
             <label class="checkbox-row">
+              <input id="check-auto-update" type="checkbox" checked />
+              <span>Automatically check for updates on startup</span>
+            </label>
+            <label class="checkbox-row" title="Automatically downloads new releases in the background and prompts you to Restart & Install">
+              <input id="check-auto-download" type="checkbox" />
+              <span>Auto-download updates in background</span>
+            </label>
+            <label class="checkbox-row">
               <input id="check-save-history" type="checkbox" checked />
               <span>Remember chat history locally</span>
             </label>
@@ -661,9 +732,10 @@
             <label>
               <span>Deep Thinker Escalation Model</span>
               <select id="select-deep-model">
+                <option value="auto">Auto Best Available (Carbon → OpenRouter Smart)</option>
                 <option value="gemini-4-carbon">Gemini 4 Carbon (Deepest Reasoning)</option>
                 <option value="gemini-4-neon">Gemini 4 Neon (Fast Frontier Intelligence)</option>
-                <option value="external">External Provider — OpenRouter / OpenAI (Untested)</option>
+                <option value="external">External Smart Model (OpenRouter / OpenAI)</option>
               </select>
             </label>
             <label>
@@ -756,6 +828,37 @@
               <span class="phrase-pill">“Remember I prefer Firefox”</span>
             </div>
           </div>
+        </section>
+      </div>
+
+      <!-- TAB 6: INTERNAL LOGS, ACTIONS & ERROR DEBUGGER -->
+      <div id="wtab-logs" class="wtab-pane">
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Internal Activity, Actions &amp; Error Log</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button id="btn-logs-copy-all" type="button" class="btn-ghost tiny">Copy All</button>
+              <button id="btn-logs-copy-err" type="button" class="btn-ghost tiny">Copy Errors</button>
+              <button id="btn-logs-open" type="button" class="btn-ghost tiny">Open File</button>
+              <button id="btn-logs-clear" type="button" class="btn-ghost tiny">Clear</button>
+            </div>
+          </div>
+          <p class="helper-text">
+            Live chronological log of every disconnect, internal error, wake-word trigger, Whisper STT hearing, Neural TTS fallback, fast-path/tool action, and AI message (persisted across restarts).
+          </p>
+          <div class="input-with-btn" style="margin-bottom:10px;">
+            <input id="input-logs-search" type="text" placeholder="Search logs (e.g. disconnect, 1011, spotify, whisper, error)…" />
+            <select id="select-logs-filter" style="flex:0 0 155px;width:155px;">
+              <option value="all">All Events</option>
+              <option value="errors">Errors &amp; Warnings</option>
+              <option value="voice">Voice, Wake &amp; Live</option>
+              <option value="action">Actions &amp; Tools</option>
+              <option value="message">Messages &amp; AI</option>
+              <option value="system">System / Boot</option>
+            </select>
+          </div>
+          <div id="logs-feedback" class="feedback-line" style="margin-bottom:6px;"></div>
+          <div id="logs-list" class="log-list"></div>
         </section>
       </div>
     </div>

@@ -981,3 +981,190 @@ export async function runDirectDesktopAgent(options: {
     activeSteeringQueue.length = 0;
   }
 }
+
+/**
+ * Direct Windows-MCP Desktop Control powered by OpenRouter / OpenAI (Smart model) when Gemini
+ * credits are depleted or External mode is active! Uses the same pre-warmed Windows-MCP client,
+ * 140px mouse-grab emergency stop, and live voice steering.
+ */
+export async function runExternalDesktopAgent(options: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  task: string;
+  mouseGrabAbort?: boolean;
+  onProgress?: (stepMessage: string) => void;
+}): Promise<DesktopAgentRunResult> {
+  const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const model = (options.model?.trim() || 'anthropic/claude-sonnet-4').replace(/:batch$/i, '');
+  const tierLabel = `Direct Windows-MCP • External (${model})`;
+
+  options.onProgress?.('Connecting to Windows-MCP desktop engine…');
+  const mcpTools = await sharedMcpClient.ensureConnected();
+  if (!mcpTools.length) {
+    throw new Error('Windows-MCP connected but reported 0 tools.');
+  }
+
+  const oaTools = mcpTools.map((t: McpToolDef) => ({
+    type: 'function',
+    function: {
+      name: t.name,
+      description: t.description || `Windows desktop tool ${t.name}`,
+      parameters: (t.inputSchema as Record<string, unknown>) || { type: 'object', properties: {} },
+    },
+  }));
+
+  const dynamicSkills = loadRelevantMicroSkills(options.task);
+  const messages: Array<Record<string, unknown>> = [
+    {
+      role: 'system',
+      content: `You are Mr. Handy's Windows Desktop Control agent. Use the Windows-MCP tools directly to complete the user's task quickly and safely. Prefer PowerShell/App shortcuts first, never execute destructive deletes or purchases without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}`,
+    },
+    { role: 'user', content: options.task },
+  ];
+
+  activeRunActive = true;
+  activeAbortReason = null;
+  activeSteeringQueue.length = 0;
+  let stepsExecuted = 0;
+  let lastScreenshotDataUrl: string | undefined;
+  const runStartMs = Date.now();
+  let mouseWatchTimer: NodeJS.Timeout | null = null;
+
+  const startMouseWatch = () => {
+    if (options.mouseGrabAbort === false) return;
+    if (mouseWatchTimer) clearInterval(mouseWatchTimer);
+    const origin = screen.getCursorScreenPoint();
+    mouseWatchTimer = setInterval(() => {
+      if (activeAbortReason) return;
+      try {
+        const cur = screen.getCursorScreenPoint();
+        if (Math.hypot(cur.x - origin.x, cur.y - origin.y) >= 140) {
+          activeAbortReason = 'Mouse grabbed by user — you have control!';
+          options.onProgress?.('Paused: you grabbed the mouse!');
+        }
+      } catch {
+        // ignore
+      }
+    }, 160);
+  };
+
+  try {
+    for (let step = 0; step < 18; step++) {
+      if (activeAbortReason) {
+        return {
+          status: 'aborted',
+          summary: activeAbortReason,
+          tierUsed: tierLabel,
+          stepsExecuted,
+          lastScreenshotDataUrl,
+        };
+      }
+      if (activeSteeringQueue.length) {
+        const merged = activeSteeringQueue.splice(0, activeSteeringQueue.length).join(' | ');
+        options.onProgress?.(`Live steering received: "${merged}"`);
+        messages.push({ role: 'user', content: `[LIVE USER STEERING]: ${merged}` });
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${options.apiKey}`,
+      };
+      if (cleanUrl.includes('openrouter.ai')) {
+        headers['HTTP-Referer'] = 'https://github.com/FriedSushi87/mr-handy';
+        headers['X-Title'] = 'Mr. Handy Assistant';
+      }
+
+      const res = await fetch(`${cleanUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages,
+          tools: oaTools,
+          tool_choice: 'auto',
+          temperature: 0.2,
+          max_tokens: 1200,
+        }),
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!res.ok) {
+        throw new Error(`External Desktop Agent HTTP ${res.status}: ${(await res.text()).slice(0, 220)}`);
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string;
+            tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+          };
+        }>;
+      };
+      const msg = data.choices?.[0]?.message;
+      const calls = msg?.tool_calls || [];
+
+      if (!calls.length) {
+        const sec = Math.max(0.1, (Date.now() - runStartMs) / 1000).toFixed(1);
+        return {
+          status: 'completed',
+          summary: (msg?.content || '').trim() || `Completed desktop task in ${stepsExecuted} steps.`,
+          tierUsed: `${tierLabel} • ${stepsExecuted} steps in ${sec}s`,
+          stepsExecuted,
+          lastScreenshotDataUrl,
+        };
+      }
+
+      messages.push({
+        role: 'assistant',
+        content: msg?.content || '',
+        tool_calls: calls,
+      });
+
+      for (const tc of calls.slice(0, 4)) {
+        if (activeAbortReason) break;
+        const toolName = tc.function?.name || '';
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(tc.function?.arguments || '{}');
+        } catch {
+          args = {};
+        }
+        stepsExecuted++;
+        options.onProgress?.(`Step ${stepsExecuted}: ${toolName}(${JSON.stringify(args).slice(0, 70)})`);
+        try {
+          if (mouseWatchTimer) clearInterval(mouseWatchTimer);
+          const out = await sharedMcpClient.callTool(toolName, args);
+          startMouseWatch();
+          if (out.images.length) {
+            const img = compressMcpImageToJpeg(out.images[0]);
+            lastScreenshotDataUrl = `data:${img.mimeType};base64,${img.data}`;
+          }
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id || toolName,
+            content: (out.text || 'OK').slice(0, 3500),
+          });
+        } catch (err) {
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id || toolName,
+            content: `ERROR: ${String((err as Error)?.message || err)}`,
+          });
+        }
+      }
+    }
+
+    const sec = Math.max(0.1, (Date.now() - runStartMs) / 1000).toFixed(1);
+    return {
+      status: 'completed',
+      summary: `Executed ${stepsExecuted} desktop steps toward your request.`,
+      tierUsed: `${tierLabel} • ${stepsExecuted} steps in ${sec}s`,
+      stepsExecuted,
+      lastScreenshotDataUrl,
+    };
+  } finally {
+    if (mouseWatchTimer) clearInterval(mouseWatchTimer);
+    activeRunActive = false;
+    activeAbortReason = null;
+    activeSteeringQueue.length = 0;
+  }
+}

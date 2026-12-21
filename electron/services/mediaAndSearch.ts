@@ -51,9 +51,133 @@ async function loadGenAI() {
   }>);
 }
 
+export interface ExternalImageConfig {
+  baseUrl: string;
+  apiKey: string;
+  model?: string;
+}
+
 /**
- * Generates a real custom raster image using Google's Nano Banana models!
- * Tries Nano Banana 2.1 (or Nano Banana 3 if preferHighPrecision), with clean fallback to Nano Banana 2 Lite.
+ * Generates an image via OpenRouter (modalities: ['image','text']) or OpenAI (/images/generations)
+ * and saves it to Pictures/MrHandy, returning the exact same GeneratedImageResult shape.
+ */
+export async function generateImageViaExternal(options: {
+  prompt: string;
+  aspectRatio?: string;
+  saveDir?: string;
+  externalConfig: ExternalImageConfig;
+}): Promise<GeneratedImageResult> {
+  const cleanUrl = (options.externalConfig.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const apiKey = options.externalConfig.apiKey?.trim();
+  if (!apiKey) throw new Error('External API key is required for external image generation.');
+
+  const saveImage = (b64: string, mimeType: string, modelUsed: string, note?: string): GeneratedImageResult => {
+    const outDir = options.saveDir?.trim() || path.join(os.homedir(), 'Pictures', 'MrHandy');
+    fs.mkdirSync(outDir, { recursive: true });
+    const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filePath = path.join(outDir, `mr-handy-${stamp}.${ext}`);
+    fs.writeFileSync(filePath, Buffer.from(b64, 'base64'));
+    return {
+      dataUrl: `data:${mimeType};base64,${b64}`,
+      filePath,
+      modelUsed,
+      mimeType,
+      note,
+    };
+  };
+
+  if (cleanUrl.includes('api.openai.com')) {
+    const res = await fetch(`${cleanUrl}/images/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model: options.externalConfig.model || 'gpt-image-1',
+        prompt: options.prompt,
+        size: options.aspectRatio === '16:9' ? '1536x1024' : '1024x1024',
+        response_format: 'b64_json',
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) throw new Error(`OpenAI Image HTTP ${res.status}: ${(await res.text()).slice(0, 180)}`);
+    const data = (await res.json()) as { data?: Array<{ b64_json?: string }> };
+    const b64 = data.data?.[0]?.b64_json;
+    if (!b64) throw new Error('OpenAI returned no image data.');
+    return saveImage(b64, 'image/png', options.externalConfig.model || 'gpt-image-1');
+  }
+
+  const candidates = Array.from(
+    new Set(
+      [
+        options.externalConfig.model,
+        'google/gemini-2.5-flash-image-preview',
+        'black-forest-labs/flux.2-pro',
+        'openai/gpt-5-image-mini',
+      ].filter(Boolean) as string[]
+    )
+  );
+
+  let lastErr = 'No OpenRouter image model succeeded';
+  for (const model of candidates) {
+    try {
+      const res = await fetch(`${cleanUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'HTTP-Referer': 'https://github.com/FriedSushi87/mr-handy',
+          'X-Title': 'Mr. Handy Assistant',
+        },
+        body: JSON.stringify({
+          model,
+          modalities: ['image', 'text'],
+          messages: [
+            {
+              role: 'user',
+              content: `Generate a high-quality image (${options.aspectRatio || '16:9'}): ${options.prompt}`,
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!res.ok) {
+        lastErr = `${model} HTTP ${res.status}: ${(await res.text()).slice(0, 140)}`;
+        continue;
+      }
+      const data = (await res.json()) as {
+        model?: string;
+        choices?: Array<{
+          message?: {
+            content?: string;
+            images?: Array<{ image_url?: { url?: string }; url?: string }>;
+          };
+        }>;
+      };
+      const msg = data.choices?.[0]?.message;
+      const imgUrl = msg?.images?.[0]?.image_url?.url || msg?.images?.[0]?.url || '';
+      const dataMatch = imgUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (dataMatch) {
+        return saveImage(dataMatch[2], dataMatch[1], `OpenRouter • ${data.model || model}`, msg?.content);
+      }
+      if (/^https?:\/\//i.test(imgUrl)) {
+        const imgRes = await fetch(imgUrl, { signal: AbortSignal.timeout(20_000) });
+        if (imgRes.ok) {
+          const mime = imgRes.headers.get('content-type') || 'image/png';
+          const buf = Buffer.from(await imgRes.arrayBuffer());
+          return saveImage(buf.toString('base64'), mime, `OpenRouter • ${data.model || model}`, msg?.content);
+        }
+      }
+      lastErr = `${model} returned no image payload`;
+    } catch (err) {
+      lastErr = `${model}: ${String((err as Error)?.message || err)}`;
+    }
+  }
+  throw new Error(`External image generation failed. ${lastErr}`);
+}
+
+/**
+ * Generates a real custom raster image using Google's Nano Banana models (with automatic
+ * OpenRouter/OpenAI image fallback if Gemini credits are depleted or no Gemini key is set).
  */
 export async function generateCustomImage(options: {
   apiKey: string;
@@ -61,7 +185,16 @@ export async function generateCustomImage(options: {
   aspectRatio?: string;
   preferHighPrecision?: boolean;
   saveDir?: string;
+  externalConfig?: ExternalImageConfig;
 }): Promise<GeneratedImageResult> {
+  if (!options.apiKey?.trim() && options.externalConfig?.apiKey?.trim()) {
+    return generateImageViaExternal({
+      prompt: options.prompt,
+      aspectRatio: options.aspectRatio,
+      saveDir: options.saveDir,
+      externalConfig: options.externalConfig,
+    });
+  }
   const genaiMod = await loadGenAI();
   const ai = new genaiMod.GoogleGenAI({
     apiKey: options.apiKey,
@@ -123,6 +256,19 @@ export async function generateCustomImage(options: {
       lastError = `${model} returned no image data`;
     } catch (err) {
       lastError = `${model}: ${String((err as Error)?.message || err)}`;
+    }
+  }
+
+  if (options.externalConfig?.apiKey?.trim()) {
+    try {
+      return await generateImageViaExternal({
+        prompt: options.prompt,
+        aspectRatio: options.aspectRatio,
+        saveDir: options.saveDir,
+        externalConfig: options.externalConfig,
+      });
+    } catch (extErr) {
+      lastError = `${lastError} | External fallback: ${String((extErr as Error)?.message || extErr)}`;
     }
   }
 
@@ -415,7 +561,7 @@ export async function askExternalOpenAiCompatible(options: {
 export async function askDeepThinker(options: {
   apiKey: string;
   question: string;
-  model?: 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+  model?: 'auto' | 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
   imageBase64?: string;
   clipboardText?: string;
   externalConfig?: {

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fetchInstantWeather } from './mediaAndSearch';
+import { VoiceRoutine } from './settingsStore';
+import { formatDurationHuman, TimerManager } from './timerManager';
 
 const execFileAsync = promisify(execFile);
 
@@ -682,15 +684,41 @@ function normalizeMusicService(raw: string): string {
 let pendingMusicQuery: { query: string; askedAt: number } | null = null;
 let pendingWeatherAsk = 0;
 
+export interface FastPathContext {
+  timerManager?: TimerManager;
+  routines?: VoiceRoutine[];
+}
+
+function parseTimerDurationSeconds(text: string): { seconds: number; label: string } | null {
+  const m = text.match(
+    /(?:(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b)?\s*(?:(?:and\s+)?(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b)?\s*(?:(?:and\s+)?(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)\b)?/i
+  );
+  if (!m) return null;
+  const hrs = m[1] ? Number(m[1]) : 0;
+  const mins = m[2] ? Number(m[2]) : 0;
+  const secs = m[3] ? Number(m[3]) : 0;
+  const total = Math.round(hrs * 3600 + mins * 60 + secs);
+  if (!total || total < 5) return null;
+  const stripped = text
+    .replace(/\b(?:set|start|create|add|remind me in|for|a|an|timer|alarm|countdown|called|named|to)\b/gi, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi, ' ')
+    .replace(/\band\b/gi, ' ')
+    .replace(/[.!?,]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { seconds: total, label: stripped ? stripped.slice(0, 42) : 'Timer' };
+}
+
 /**
  * Universal <300ms ($0) deterministic command fast-path for Local Qwen4 and External API modes.
- * Intercepts common music, weather, app launch, volume, media, time, and vitals commands BEFORE
- * hitting any slow LLM, so voice commands execute instantaneously in every mode!
+ * Intercepts common music, weather, timers, routines, app launch, volume, media, time, and vitals
+ * commands BEFORE hitting any slow LLM, so voice commands execute instantaneously in every mode!
  */
 export async function tryInstantFastPath(
   prompt: string,
   profile: FastPathProfile,
-  updateProfile: (patch: Partial<FastPathProfile>) => void
+  updateProfile: (patch: Partial<FastPathProfile>) => void,
+  ctx?: FastPathContext
 ): Promise<InstantFastPathResult> {
   const raw = String(prompt || '').trim();
   if (!raw || raw.length > 180) return { handled: false };
@@ -699,6 +727,78 @@ export async function tryInstantFastPath(
     .trim();
   const lower = clean.toLowerCase().replace(/[.!?]+$/, '').trim();
   if (!lower) return { handled: false };
+
+  // -1. Custom Voice Routines / Macros (<300ms, $0)
+  if (ctx?.routines?.length) {
+    const routinePhrase = lower
+      .replace(/^(?:please\s+)?(?:run|start|activate|trigger|enable|turn on|engage)\s+(?:my\s+|the\s+)?/i, '')
+      .replace(/\s+routine$/i, '')
+      .trim();
+    const matched = ctx.routines.find((r) => {
+      const trig = String(r.trigger || r.name || '').toLowerCase().trim();
+      return trig && (routinePhrase === trig || lower === trig);
+    });
+    if (matched && matched.steps.length) {
+      const results: string[] = [];
+      for (const step of matched.steps.slice(0, 8)) {
+        const st = String(step || '').trim();
+        if (!st) continue;
+        if (/^open\s+https?:\/\//i.test(st)) {
+          const url = st.replace(/^open\s+/i, '').trim();
+          const r = await runQuickSystemAction('open_url', url);
+          results.push(r.message);
+        } else {
+          // Run sub-step with routines omitted to prevent infinite recursion
+          const sub = await tryInstantFastPath(st, profile, updateProfile, {
+            timerManager: ctx.timerManager,
+          });
+          if (sub.handled && sub.text) results.push(sub.text);
+        }
+      }
+      return {
+        handled: true,
+        text: results.length
+          ? `Engaged "${matched.name}", sir! (${results.slice(0, 4).join(' • ')})`
+          : `Engaged "${matched.name}", sir.`,
+        source: `Routine • ${matched.name} ($0)`,
+      };
+    }
+  }
+
+  // -0.5. Instant Timers & Countdown Alarms (<10ms, $0)
+  if (ctx?.timerManager) {
+    if (/^(?:how much time(?: is)? left|check(?: my)? timers?|what timers? (?:do i have|are running)|active timers?)$/i.test(lower)) {
+      const active = ctx.timerManager.list();
+      if (!active.length) {
+        return { handled: true, text: 'You have no active timers right now, sir.', source: 'Instant Timer ($0)' };
+      }
+      const desc = active.map((t) => `${t.label}: ${formatDurationHuman(t.remainingSec)} left`).join('; ');
+      return { handled: true, text: `${desc}, sir.`, source: 'Instant Timer ($0)' };
+    }
+    const cancelMatch = lower.match(/^(?:cancel|stop|clear|delete|remove)\s+(?:all\s+|my\s+|the\s+)?(?:(.*?)\s+)?timers?$/i);
+    if (cancelMatch) {
+      const target = (cancelMatch[1] || '').trim();
+      const res = ctx.timerManager.cancel(target || 'all');
+      return {
+        handled: true,
+        text: res.removed
+          ? `Cancelled ${res.removed === 1 ? `your ${res.label || ''} timer`.replace(/\s+/g, ' ') : `${res.removed} timers`}, sir.`
+          : 'There were no matching active timers to cancel, sir.',
+        source: 'Instant Timer ($0)',
+      };
+    }
+    if (/\b(timer|alarm|countdown|remind me in)\b/i.test(lower) && /\d/.test(lower)) {
+      const parsed = parseTimerDurationSeconds(clean);
+      if (parsed) {
+        const added = ctx.timerManager.add(parsed.seconds, parsed.label);
+        return {
+          handled: true,
+          text: `Right away, sir — I've started a ${formatDurationHuman(added.durationSec)} ${added.label.toLowerCase() === 'timer' ? 'timer' : `"${added.label}" timer`}.`,
+          source: 'Instant Timer ($0)',
+        };
+      }
+    }
+  }
 
   // 0. Handle follow-up answers to our own Music Service / Location clarification prompts deterministically!
   const svcMention = clean.match(/\b(spotify|youtube music|youtube|apple music|amazon music)\b/i);

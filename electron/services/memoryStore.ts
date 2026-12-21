@@ -318,10 +318,10 @@ export class MemoryStore extends EventEmitter {
       this.emit('updated');
       return true;
     }
-    // Fallback partial title match
-    const idx = this.items.findIndex((m) => m.title.toLowerCase().includes(q));
-    if (idx >= 0) {
-      this.items.splice(idx, 1);
+    // Fallback partial title match ONLY when unambiguous (exactly 1 match) so we never wipe the wrong memory
+    const matches = this.items.filter((m) => m.title.toLowerCase().includes(q));
+    if (matches.length === 1) {
+      this.items = this.items.filter((m) => m.id !== matches[0].id);
       this.save();
       this.emit('updated');
       return true;
@@ -371,7 +371,7 @@ export class MemoryStore extends EventEmitter {
     for (const m of sorted) {
       const snippet = m.details.length > 140 ? `${m.details.slice(0, 137)}...` : m.details;
       const line = `- [${m.category}] ${m.title}: ${snippet}`;
-      if (used + line.length + 1 > maxChars) break;
+      if (used + line.length + 1 > maxChars) continue;
       lines.push(line);
       used += line.length + 1;
     }

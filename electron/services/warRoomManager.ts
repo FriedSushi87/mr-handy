@@ -104,12 +104,19 @@ export class WarRoomManager {
 
   private save(): void {
     try {
+      // Keep active board + most recently updated boards (up to 25) so newly created boards are never dropped
+      const ordered = [...this.boards].sort((a, b) => {
+        if (a.id === this.activeBoardId) return -1;
+        if (b.id === this.activeBoardId) return 1;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      });
+      this.boards = ordered.slice(0, 25);
       fs.writeFileSync(
         this.filePath,
         JSON.stringify(
           {
             activeBoardId: this.activeBoardId,
-            boards: this.boards.slice(0, 25),
+            boards: this.boards,
           },
           null,
           2

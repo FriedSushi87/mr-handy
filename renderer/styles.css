@@ -1575,3 +1575,262 @@ select:focus {
   color: #fde68a;
   border: 1px solid rgba(251, 191, 36, 0.5);
 }
+
+
+/* ==================== INTERNAL LOGS & DEBUG VIEWER ==================== */
+.log-error-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: rgba(239, 68, 68, 0.28);
+  border: 1px solid rgba(248, 113, 113, 0.72);
+  color: #fecaca;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 410px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.log-row {
+  background: rgba(12, 18, 30, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-left: 3px solid rgba(148, 163, 184, 0.5);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  line-height: 1.38;
+}
+
+.log-row.lvl-error {
+  border-left-color: #ef4444;
+  background: rgba(55, 14, 20, 0.55);
+}
+
+.log-row.lvl-warn {
+  border-left-color: #f59e0b;
+  background: rgba(52, 34, 12, 0.45);
+}
+
+.log-row.cat-action {
+  border-left-color: #38bdf8;
+}
+
+.log-row.cat-voice {
+  border-left-color: #a78bfa;
+}
+
+.log-row.cat-message {
+  border-left-color: #34d399;
+}
+
+.log-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 3px;
+}
+
+.log-time {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.5px;
+  color: rgba(196, 210, 234, 0.68);
+}
+
+.log-tag {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.2);
+  color: #e2e8f0;
+}
+
+.log-tag.t-error { background: rgba(239, 68, 68, 0.28); color: #fecaca; }
+.log-tag.t-warn { background: rgba(245, 158, 11, 0.28); color: #fde68a; }
+.log-tag.t-voice { background: rgba(167, 139, 250, 0.24); color: #ddd6fe; }
+.log-tag.t-action { background: rgba(56, 189, 248, 0.22); color: #bae6fd; }
+.log-tag.t-message { background: rgba(52, 211, 153, 0.22); color: #a7f3d0; }
+
+.log-source {
+  font-weight: 600;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.log-summary {
+  color: #eef4ff;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.log-detail {
+  margin-top: 4px;
+  font-size: 11px;
+  color: rgba(203, 213, 225, 0.8);
+}
+
+.log-detail pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(6, 10, 18, 0.8);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+
+/* ==================== IN-APP 1-CLICK UPDATE BANNER ==================== */
+.update-banner {
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(16, 42, 68, 0.92), rgba(20, 60, 62, 0.85));
+  border: 1px solid rgba(56, 229, 161, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #e6fffa;
+}
+
+.update-banner-btns {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.update-progress-wrap {
+  width: 100%;
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #38bdf8, #38e5a1);
+  transition: width 140ms ease;
+}
+
+
+/* ==================== TIMERS, AI MODEL RANKER & VOICE ROUTINES ==================== */
+.orb-timer-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: rgba(15, 30, 52, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #bae6fd;
+  cursor: pointer;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.orb-timer-chip:hover {
+  border-color: #f87171;
+  color: #fecaca;
+}
+
+.preset-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.preset-chip {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.preset-chip:hover {
+  border-color: #38bdf8;
+  color: #fff;
+  background: rgba(56, 189, 248, 0.22);
+}
+
+.ext-recommend-box {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(16, 42, 68, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+.routines-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.routine-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(12, 18, 30, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.routine-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.routine-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.routine-steps {
+  font-size: 11px;
+  color: rgba(203, 213, 225, 0.74);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.routine-actions {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}

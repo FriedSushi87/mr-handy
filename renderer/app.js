@@ -14,6 +14,7 @@
   const orbCanvas = document.getElementById('orb-canvas');
   const orbStatusPill = document.getElementById('orb-status-pill');
   const orbTicker = document.getElementById('orb-ticker');
+  const orbTimerChip = document.getElementById('orb-timer-chip');
   const orbBadge = document.getElementById('orb-badge');
 
   const btnMic = document.getElementById('btn-mic');
@@ -76,6 +77,15 @@
   const btnWizardClose = document.getElementById('btn-wizard-close');
   const btnRescan = document.getElementById('btn-rescan');
   const btnCheckUpdate = document.getElementById('btn-check-update');
+  const updateBanner = document.getElementById('update-banner');
+  const updateBannerText = document.getElementById('update-banner-text');
+  const btnBannerUpdate = document.getElementById('btn-banner-update');
+  const btnBannerNotes = document.getElementById('btn-banner-notes');
+  const btnBannerDismiss = document.getElementById('btn-banner-dismiss');
+  const updateProgressWrap = document.getElementById('update-progress-wrap');
+  const updateProgressFill = document.getElementById('update-progress-fill');
+  const checkAutoUpdate = document.getElementById('check-auto-update');
+  const checkAutoDownload = document.getElementById('check-auto-download');
   const btnCopyDebug = document.getElementById('btn-copy-debug');
   const debugFeedback = document.getElementById('debug-feedback');
   const btnOpenAiStudio = document.getElementById('btn-open-aistudio');
@@ -121,16 +131,35 @@
   const inputMemSearch = document.getElementById('input-mem-search');
   const selectMemFilter = document.getElementById('select-mem-filter');
   const memPendingPill = document.getElementById('mem-pending-pill');
+  const logsErrorPill = document.getElementById('logs-error-pill');
+  const logsListEl = document.getElementById('logs-list');
+  const logsFeedbackEl = document.getElementById('logs-feedback');
+  const inputLogsSearch = document.getElementById('input-logs-search');
+  const selectLogsFilter = document.getElementById('select-logs-filter');
+  const btnLogsCopyAll = document.getElementById('btn-logs-copy-all');
+  const btnLogsCopyErr = document.getElementById('btn-logs-copy-err');
+  const btnLogsOpen = document.getElementById('btn-logs-open');
+  const btnLogsClear = document.getElementById('btn-logs-clear');
   const profLocation = document.getElementById('prof-location');
   const profBrowser = document.getElementById('prof-browser');
   const profMusic = document.getElementById('prof-music');
   const profUnits = document.getElementById('prof-units');
   const btnSaveProfile = document.getElementById('btn-save-profile');
   const btnFetchExtModels = document.getElementById('btn-fetch-ext-models');
+  const btnAiRecommendModels = document.getElementById('btn-ai-recommend-models');
   const selectExtFetchedModel = document.getElementById('select-ext-fetched-model');
   const btnSetExtFast = document.getElementById('btn-set-ext-fast');
   const btnSetExtSmart = document.getElementById('btn-set-ext-smart');
   const extFetchFeedback = document.getElementById('ext-fetch-feedback');
+  const extRecommendBox = document.getElementById('ext-recommend-box');
+  const extRecommendText = document.getElementById('ext-recommend-text');
+  const btnApplyRecFast = document.getElementById('btn-apply-rec-fast');
+  const btnApplyRecFree = document.getElementById('btn-apply-rec-free');
+  const routinesListEl = document.getElementById('routines-list');
+  const inputRoutineName = document.getElementById('input-routine-name');
+  const inputRoutineTrigger = document.getElementById('input-routine-trigger');
+  const inputRoutineSteps = document.getElementById('input-routine-steps');
+  const btnAddRoutine = document.getElementById('btn-add-routine');
   const selectGeminiVoice = document.getElementById('select-gemini-voice');
   const selectGeminiAccent = document.getElementById('select-gemini-accent');
   const selectOfflineVoice = document.getElementById('select-offline-voice');
@@ -1596,6 +1625,7 @@
           text: res.text,
           source: res.source,
           imageDataUrl: res.imageDataUrl,
+          links: res.links,
         });
         orb.setState('speaking');
         setSpeakingButtons(true);
@@ -1618,6 +1648,7 @@
       } catch (err) {
         orb.setState('error');
         const msg = String(err?.message || err);
+        aura.recordActivityLog({ level: 'error', category: 'error', source: 'External Provider', summary: msg });
         appendChat({ role: 'system', text: msg, source: 'External Provider Error' });
         showStatus(msg.slice(0, 65), 5500);
       }
@@ -1661,6 +1692,7 @@
     } catch (err) {
       orb.setState('error');
       const msg = String(err?.message || err);
+      aura.recordActivityLog({ level: 'error', category: 'error', source: 'LM Studio', summary: msg });
       appendChat({ role: 'system', text: `Local LM Studio error: ${msg}`, source: 'LM Studio' });
       showStatus('LM Studio server offline', 6000);
     }
@@ -2264,12 +2296,101 @@
     debugFeedback.textContent = 'Copied redacted debug report to clipboard!';
   });
 
-  let latestUpdateDownloadUrl = '';
-  btnCheckUpdate.addEventListener('click', async () => {
-    if (latestUpdateDownloadUrl) {
-      await aura.openExternal(latestUpdateDownloadUrl);
+  let pendingUpdateInfo = null;
+  let updateState = 'idle'; // 'idle' | 'available' | 'downloading' | 'ready'
+
+  function applyUpdateUiState() {
+    if (updateState === 'idle' || !pendingUpdateInfo) {
+      btnCheckUpdate.textContent = 'Check Updates';
+      btnCheckUpdate.className = 'btn-ghost tiny';
+      updateBanner?.classList.add('hidden');
       return;
     }
+    const ver = pendingUpdateInfo.latestVersion || '';
+    updateBanner?.classList.remove('hidden');
+
+    if (updateState === 'available') {
+      btnCheckUpdate.textContent = `Update to v${ver}`;
+      btnCheckUpdate.className = 'btn-accent tiny';
+      if (updateBannerText) updateBannerText.textContent = `✨ Mr. Handy v${ver} is available`;
+      if (btnBannerUpdate) {
+        btnBannerUpdate.textContent = 'Update Now';
+        btnBannerUpdate.disabled = false;
+      }
+      updateProgressWrap?.classList.add('hidden');
+    } else if (updateState === 'downloading') {
+      btnCheckUpdate.className = 'btn-accent tiny';
+      if (btnBannerUpdate) btnBannerUpdate.disabled = true;
+      updateProgressWrap?.classList.remove('hidden');
+    } else if (updateState === 'ready') {
+      btnCheckUpdate.textContent = `Restart & Install v${ver} ✓`;
+      btnCheckUpdate.className = 'btn-accent tiny';
+      if (updateBannerText) updateBannerText.textContent = `✓ Mr. Handy v${ver} ready to install`;
+      if (btnBannerUpdate) {
+        btnBannerUpdate.textContent = 'Restart & Install ✓';
+        btnBannerUpdate.disabled = false;
+      }
+      if (updateProgressFill) updateProgressFill.style.width = '100%';
+      updateProgressWrap?.classList.remove('hidden');
+    }
+  }
+
+  async function triggerUpdateDownloadOrInstall() {
+    if (updateState === 'ready') {
+      showStatus('Installing update & restarting…', 0);
+      debugFeedback.className = 'feedback-line ok';
+      debugFeedback.textContent = 'Launching silent in-place installer & restarting Mr. Handy…';
+      const res = await aura.installDownloadedUpdate();
+      if (!res?.ok) {
+        debugFeedback.className = 'feedback-line err';
+        debugFeedback.textContent = res?.message || 'Could not launch installer.';
+      }
+      return;
+    }
+    if (updateState === 'downloading' || !pendingUpdateInfo?.downloadUrl) return;
+    if (!/\.exe(\?|$)/i.test(pendingUpdateInfo.downloadUrl)) {
+      await aura.openExternal(pendingUpdateInfo.releaseUrl || pendingUpdateInfo.downloadUrl);
+      return;
+    }
+    updateState = 'downloading';
+    applyUpdateUiState();
+    btnCheckUpdate.textContent = 'Downloading 0%…';
+    if (updateBannerText) updateBannerText.textContent = `Downloading v${pendingUpdateInfo.latestVersion}…`;
+    debugFeedback.className = 'feedback-line';
+    debugFeedback.textContent = `Downloading Mr. Handy v${pendingUpdateInfo.latestVersion}…`;
+
+    const res = await aura.downloadUpdate({
+      downloadUrl: pendingUpdateInfo.downloadUrl,
+      version: pendingUpdateInfo.latestVersion,
+      assetName: pendingUpdateInfo.assetName,
+    });
+    if (res?.ok) {
+      updateState = 'ready';
+      applyUpdateUiState();
+      debugFeedback.className = 'feedback-line ok';
+      debugFeedback.textContent = `Mr. Handy v${pendingUpdateInfo.latestVersion} verified & ready! Click Restart & Install to upgrade.`;
+      showStatus(`Update v${pendingUpdateInfo.latestVersion} ready — click Restart & Install!`, 7000);
+    } else {
+      updateState = 'available';
+      applyUpdateUiState();
+      debugFeedback.className = 'feedback-line err';
+      debugFeedback.textContent = `Download failed: ${res?.error || 'unknown error'}`;
+      showStatus(`Update download failed`, 5000);
+    }
+  }
+
+  btnBannerUpdate?.addEventListener('click', () => void triggerUpdateDownloadOrInstall());
+  btnBannerNotes?.addEventListener('click', () => {
+    if (pendingUpdateInfo?.releaseUrl) void aura.openExternal(pendingUpdateInfo.releaseUrl);
+  });
+  btnBannerDismiss?.addEventListener('click', () => updateBanner?.classList.add('hidden'));
+
+  btnCheckUpdate.addEventListener('click', async () => {
+    if (updateState === 'available' || updateState === 'ready') {
+      await triggerUpdateDownloadOrInstall();
+      return;
+    }
+    if (updateState === 'downloading') return;
     debugFeedback.className = 'feedback-line';
     debugFeedback.textContent = 'Checking GitHub Releases for updates…';
     const res = await aura.checkForUpdate();
@@ -2279,12 +2400,19 @@
       return;
     }
     if (res.updateAvailable) {
-      latestUpdateDownloadUrl = res.releaseUrl || res.downloadUrl || '';
-      btnCheckUpdate.textContent = `Download v${res.latestVersion} ↗`;
-      btnCheckUpdate.className = 'btn-accent tiny';
+      pendingUpdateInfo = res;
+      updateState =
+        res.readyInstaller && res.readyInstaller.version === res.latestVersion ? 'ready' : 'available';
+      applyUpdateUiState();
       debugFeedback.className = 'feedback-line ok';
-      debugFeedback.textContent = `New build available: v${res.latestVersion} (current: v${res.currentVersion}). Click Download to open GitHub Releases!`;
+      debugFeedback.textContent =
+        updateState === 'ready'
+          ? `Mr. Handy v${res.latestVersion} is already downloaded — click Restart & Install!`
+          : `New build available: v${res.latestVersion} (current: v${res.currentVersion}). Click “Update to v${res.latestVersion}” to download & install in-app!`;
     } else {
+      pendingUpdateInfo = null;
+      updateState = 'idle';
+      applyUpdateUiState();
       debugFeedback.className = 'feedback-line ok';
       debugFeedback.textContent = `You’re up to date! (v${res.currentVersion})`;
     }
@@ -2393,6 +2521,181 @@
       p.classList.toggle('active', p.id === `wtab-${target}`);
     });
   }
+
+  // ==================== INTERNAL LOGS & DEBUG VIEWER ====================
+  let cachedActivityLogs = [];
+
+  function updateLogsErrorBadge() {
+    if (!logsErrorPill) return;
+    const errCount = cachedActivityLogs.filter((e) => e.level === 'error' || e.level === 'warn').length;
+    logsErrorPill.textContent = String(errCount);
+    logsErrorPill.classList.toggle('hidden', errCount === 0);
+  }
+
+  function renderActivityLogs() {
+    if (!logsListEl) return;
+    const q = (inputLogsSearch?.value || '').trim().toLowerCase();
+    const filter = selectLogsFilter?.value || 'all';
+    const filtered = cachedActivityLogs.filter((e) => {
+      if (filter === 'errors' && e.level !== 'error' && e.level !== 'warn' && e.category !== 'error') return false;
+      if (filter !== 'all' && filter !== 'errors' && e.category !== filter) return false;
+      if (!q) return true;
+      return `${e.source || ''} ${e.summary || ''} ${e.detail || ''}`.toLowerCase().includes(q);
+    });
+
+    logsListEl.innerHTML = '';
+    if (!filtered.length) {
+      logsListEl.innerHTML = '<div class="helper-text" style="padding:10px 4px;">No matching log entries yet.</div>';
+      return;
+    }
+
+    for (const entry of filtered.slice(0, 250)) {
+      const row = document.createElement('div');
+      const lvlClass = entry.level === 'error' ? 'lvl-error' : entry.level === 'warn' ? 'lvl-warn' : '';
+      const catClass = `cat-${entry.category || 'system'}`;
+      row.className = `log-row ${lvlClass} ${catClass}`.trim();
+
+      const head = document.createElement('div');
+      head.className = 'log-row-head';
+
+      const timeEl = document.createElement('span');
+      timeEl.className = 'log-time';
+      try {
+        timeEl.textContent = new Date(entry.ts).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+      } catch {
+        timeEl.textContent = '';
+      }
+
+      const tag = document.createElement('span');
+      const tagKey =
+        entry.level === 'error'
+          ? 'error'
+          : entry.level === 'warn'
+            ? 'warn'
+            : entry.category || 'system';
+      tag.className = `log-tag t-${tagKey}`;
+      tag.textContent = tagKey;
+
+      const src = document.createElement('span');
+      src.className = 'log-source';
+      src.textContent = entry.source || 'System';
+
+      head.append(timeEl, tag, src);
+      row.appendChild(head);
+
+      const sum = document.createElement('div');
+      sum.className = 'log-summary';
+      sum.textContent = entry.summary || '';
+      row.appendChild(sum);
+
+      if (entry.detail) {
+        const det = document.createElement('details');
+        det.className = 'log-detail';
+        const s = document.createElement('summary');
+        s.textContent = 'Show raw detail';
+        const pre = document.createElement('pre');
+        pre.textContent = entry.detail;
+        det.append(s, pre);
+        row.appendChild(det);
+      }
+
+      logsListEl.appendChild(row);
+    }
+  }
+
+  async function refreshActivityLogs() {
+    if (typeof aura.listActivityLogs !== 'function') return;
+    const rows = await aura.listActivityLogs(350);
+    cachedActivityLogs = Array.isArray(rows) ? rows : [];
+    updateLogsErrorBadge();
+    renderActivityLogs();
+  }
+
+  inputLogsSearch?.addEventListener('input', renderActivityLogs);
+  selectLogsFilter?.addEventListener('change', renderActivityLogs);
+  btnLogsOpen?.addEventListener('click', () => void aura.openActivityLogFile());
+  btnLogsClear?.addEventListener('click', async () => {
+    await aura.clearActivityLogs();
+    cachedActivityLogs = [];
+    updateLogsErrorBadge();
+    renderActivityLogs();
+    if (logsFeedbackEl) {
+      logsFeedbackEl.className = 'feedback-line ok';
+      logsFeedbackEl.textContent = 'Logs cleared.';
+    }
+  });
+  btnLogsCopyAll?.addEventListener('click', async () => {
+    const text = cachedActivityLogs
+      .map(
+        (e) =>
+          `[${new Date(e.ts).toISOString()}] [${String(e.level).toUpperCase()}/${e.category}] (${e.source}) ${e.summary}${
+            e.detail ? `\n  DETAIL: ${e.detail}` : ''
+          }`
+      )
+      .join('\n');
+    await navigator.clipboard.writeText(text || '(No logs)');
+    if (logsFeedbackEl) {
+      logsFeedbackEl.className = 'feedback-line ok';
+      logsFeedbackEl.textContent = `Copied ${cachedActivityLogs.length} log entries to clipboard!`;
+    }
+  });
+  btnLogsCopyErr?.addEventListener('click', async () => {
+    const errs = cachedActivityLogs.filter((e) => e.level === 'error' || e.level === 'warn' || e.category === 'error');
+    const text = errs
+      .map(
+        (e) =>
+          `[${new Date(e.ts).toISOString()}] [${String(e.level).toUpperCase()}] (${e.source}) ${e.summary}${
+            e.detail ? `\n  DETAIL: ${e.detail}` : ''
+          }`
+      )
+      .join('\n');
+    await navigator.clipboard.writeText(text || '(No errors or warnings recorded)');
+    if (logsFeedbackEl) {
+      logsFeedbackEl.className = 'feedback-line ok';
+      logsFeedbackEl.textContent = `Copied ${errs.length} error/warning entries to clipboard!`;
+    }
+  });
+
+  if (typeof aura.onActivityLogEntry === 'function') {
+    aura.onActivityLogEntry((entry) => {
+      if (!entry) return;
+      cachedActivityLogs.unshift(entry);
+      if (cachedActivityLogs.length > 500) cachedActivityLogs.pop();
+      updateLogsErrorBadge();
+      if (currentView === 'wizard') renderActivityLogs();
+    });
+  }
+  if (typeof aura.onActivityLogCleared === 'function') {
+    aura.onActivityLogCleared(() => {
+      cachedActivityLogs = [];
+      updateLogsErrorBadge();
+      if (currentView === 'wizard') renderActivityLogs();
+    });
+  }
+
+  window.addEventListener('error', (ev) => {
+    aura.recordActivityLog({
+      level: 'error',
+      category: 'error',
+      source: 'Renderer UI',
+      summary: ev?.message || 'Uncaught renderer error',
+      detail: ev?.error?.stack || `${ev?.filename || ''}:${ev?.lineno || ''}`,
+    });
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const msg = String(ev?.reason?.message || ev?.reason || 'Unhandled promise rejection');
+    aura.recordActivityLog({
+      level: 'error',
+      category: 'error',
+      source: 'Renderer Promise',
+      summary: msg,
+      detail: ev?.reason?.stack || msg,
+    });
+  });
 
   // ==================== EXPANDABLE PERSISTENT MEMORY MANAGER ====================
   async function refreshMemoryList() {
@@ -2570,22 +2873,50 @@
   });
 
   let cachedExternalModels = [];
+  let lastAiRecommendation = null;
+
+  document.querySelectorAll('[data-smart-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const val = btn.getAttribute('data-smart-preset');
+      if (val && inputExtModel) {
+        inputExtModel.value = val;
+        if (extFetchFeedback) {
+          extFetchFeedback.className = 'feedback-line ok';
+          extFetchFeedback.textContent = `Smart / Deep Thinking Model set to: ${val}`;
+        }
+      }
+    });
+  });
 
   function renderExternalModelDropdown() {
     if (!selectExtFetchedModel) return 0;
-    const filter = selectExtPriceFilter ? selectExtPriceFilter.value : 'all';
-    const filtered = cachedExternalModels.filter((m) => {
+    const filter = selectExtPriceFilter ? selectExtPriceFilter.value : 'recommended';
+    let filtered = cachedExternalModels.filter((m) => {
       if (filter === 'free') return Boolean(m.isFree);
       if (filter === 'budget') return Boolean(m.isFree || (m.promptPerM !== null && m.promptPerM < 1));
+      if (filter === 'vision-tools') return Boolean(m.supportsVision && m.supportsTools);
+      if (filter === 'fast') return Boolean(m.isFree || (m.promptPerM !== null && m.promptPerM <= 0.8));
       return true;
     });
+    filtered = [...filtered];
+    if (filter === 'fast') {
+      filtered.sort((a, b) => (b.fastScore || 0) - (a.fastScore || 0));
+    } else if (filter === 'smart') {
+      filtered.sort((a, b) => (b.smartScore || 0) - (a.smartScore || 0));
+    } else if (filter === 'recommended') {
+      filtered.sort((a, b) => {
+        const aRec = a.recommendedRole ? 1 : 0;
+        const bRec = b.recommendedRole ? 1 : 0;
+        if (aRec !== bRec) return bRec - aRec;
+        return Math.max(b.fastScore || 0, b.smartScore || 0) - Math.max(a.fastScore || 0, a.smartScore || 0);
+      });
+    }
     selectExtFetchedModel.innerHTML = '';
     const hdr = document.createElement('option');
     hdr.value = '';
-    const filterLabel = filter === 'free' ? 'Free ($0)' : filter === 'budget' ? '<$1/M' : 'All';
     hdr.textContent = filtered.length
-      ? `— Select from ${filtered.length} ${filterLabel} models —`
-      : `No models matched "${filterLabel}"`;
+      ? `— Pick from ${filtered.length} ranked models (${filter}) —`
+      : `No models matched "${filter}"`;
     selectExtFetchedModel.appendChild(hdr);
     for (const m of filtered) {
       const opt = document.createElement('option');
@@ -2595,6 +2926,132 @@
     }
     return filtered.length;
   }
+
+  btnAiRecommendModels?.addEventListener('click', async () => {
+    btnAiRecommendModels.textContent = 'Analyzing…';
+    btnAiRecommendModels.disabled = true;
+    try {
+      if (!cachedExternalModels.length) {
+        const f = await aura.fetchExternalModels(inputExtUrl.value, inputExtKey.value);
+        if (f.ok && Array.isArray(f.detailed)) {
+          cachedExternalModels = f.detailed;
+          renderExternalModelDropdown();
+        }
+      }
+      if (!cachedExternalModels.length) {
+        if (extFetchFeedback) {
+          extFetchFeedback.className = 'feedback-line err';
+          extFetchFeedback.textContent = 'Fetch models first (check your OpenRouter URL/key).';
+        }
+        return;
+      }
+      const rec = await aura.recommendExternalModels({
+        baseUrl: inputExtUrl.value,
+        apiKey: inputExtKey.value,
+        candidates: cachedExternalModels,
+      });
+      lastAiRecommendation = rec;
+      if (extRecommendBox && extRecommendText) {
+        extRecommendText.textContent = `✨ Recommended by ${rec.analyzedBy}: ${rec.summary} (Fast: ${rec.bestFast} • Free: ${rec.bestFree} • Smart: ${rec.bestSmart})`;
+        extRecommendBox.classList.remove('hidden');
+      }
+    } finally {
+      btnAiRecommendModels.textContent = '✨ AI Recommend';
+      btnAiRecommendModels.disabled = false;
+    }
+  });
+
+  btnApplyRecFast?.addEventListener('click', () => {
+    if (!lastAiRecommendation) return;
+    if (inputExtFastModel) inputExtFastModel.value = lastAiRecommendation.bestFast;
+    if (inputExtModel) inputExtModel.value = lastAiRecommendation.bestSmart;
+    if (extFetchFeedback) {
+      extFetchFeedback.className = 'feedback-line ok';
+      extFetchFeedback.textContent = `Applied Fast (${lastAiRecommendation.bestFast}) + Smart (${lastAiRecommendation.bestSmart}) — click Save & Launch!`;
+    }
+  });
+
+  btnApplyRecFree?.addEventListener('click', () => {
+    if (!lastAiRecommendation) return;
+    if (inputExtFastModel) inputExtFastModel.value = lastAiRecommendation.bestFree;
+    if (inputExtModel) inputExtModel.value = lastAiRecommendation.bestSmart;
+    if (extFetchFeedback) {
+      extFetchFeedback.className = 'feedback-line ok';
+      extFetchFeedback.textContent = `Applied $0 Free (${lastAiRecommendation.bestFree}) + Smart (${lastAiRecommendation.bestSmart}) — click Save & Launch!`;
+    }
+  });
+
+  // ==================== CUSTOM VOICE ROUTINES EDITOR ====================
+  function renderVoiceRoutines() {
+    if (!routinesListEl) return;
+    const list = Array.isArray(settings.voiceRoutines) ? settings.voiceRoutines : [];
+    routinesListEl.innerHTML = '';
+    if (!list.length) {
+      routinesListEl.innerHTML = '<div class="helper-text">No routines yet — add one below!</div>';
+      return;
+    }
+    for (const r of list) {
+      const row = document.createElement('div');
+      row.className = 'routine-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'routine-meta';
+      const title = document.createElement('div');
+      title.className = 'routine-name';
+      title.textContent = `${r.name} — say “${r.trigger}”`;
+      const steps = document.createElement('div');
+      steps.className = 'routine-steps';
+      steps.textContent = (r.steps || []).join(' → ');
+      meta.append(title, steps);
+
+      const actions = document.createElement('div');
+      actions.className = 'routine-actions';
+      const btnRun = document.createElement('button');
+      btnRun.type = 'button';
+      btnRun.className = 'btn-ghost tiny';
+      btnRun.textContent = '▶ Run';
+      btnRun.addEventListener('click', async () => {
+        const res = await aura.runVoiceRoutine(r.trigger || r.name);
+        showStatus(res?.text || `Ran ${r.name}`, 4000);
+      });
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn-ghost tiny';
+      btnDel.textContent = '✕';
+      btnDel.title = 'Delete routine';
+      btnDel.addEventListener('click', async () => {
+        const next = (settings.voiceRoutines || []).filter((x) => x.id !== r.id);
+        settings = await aura.updateSettings({ voiceRoutines: next });
+        renderVoiceRoutines();
+      });
+      actions.append(btnRun, btnDel);
+      row.append(meta, actions);
+      routinesListEl.appendChild(row);
+    }
+  }
+
+  btnAddRoutine?.addEventListener('click', async () => {
+    const name = (inputRoutineName?.value || '').trim();
+    const trigger = (inputRoutineTrigger?.value || name).trim().toLowerCase();
+    const steps = (inputRoutineSteps?.value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!name || !trigger || !steps.length) {
+      showStatus('Fill in Routine Name, Trigger Phrase, and at least one step', 3500);
+      return;
+    }
+    const next = [
+      ...(Array.isArray(settings.voiceRoutines) ? settings.voiceRoutines : []),
+      { id: `routine-${Date.now()}`, name, trigger, steps },
+    ];
+    settings = await aura.updateSettings({ voiceRoutines: next });
+    if (inputRoutineName) inputRoutineName.value = '';
+    if (inputRoutineTrigger) inputRoutineTrigger.value = '';
+    if (inputRoutineSteps) inputRoutineSteps.value = '';
+    renderVoiceRoutines();
+    showStatus(`Saved voice routine “${name}”!`, 3000);
+  });
 
   selectExtPriceFilter?.addEventListener('change', () => {
     if (cachedExternalModels.length) {
@@ -2726,6 +3183,8 @@
     rangeCollapse.value = String(settings.mediaAutoCollapseSec ?? 8);
     applyCollapseLabel(settings.mediaAutoCollapseSec ?? 8);
     checkStartup.checked = Boolean(settings.launchAtStartup);
+    if (checkAutoUpdate) checkAutoUpdate.checked = settings.autoCheckUpdates !== false;
+    if (checkAutoDownload) checkAutoDownload.checked = Boolean(settings.autoDownloadUpdates);
     checkSaveHistory.checked = settings.saveChatHistory !== false;
     checkMouseAbort.checked = settings.mouseGrabAbort !== false;
     checkQwenWeb.checked = settings.localQwenWebSearch !== false;
@@ -2769,6 +3228,8 @@
     await refreshHotkeyBadge();
     await refreshMemoryList();
     await refreshUserProfile();
+    await refreshActivityLogs();
+    renderVoiceRoutines();
     await setView('wizard');
     void runSystemScan();
   }
@@ -2857,6 +3318,8 @@
       panelOpacity: Number(rangeOpacity.value) || 96,
       mediaAutoCollapseSec: Number(rangeCollapse.value),
       launchAtStartup: checkStartup.checked,
+      autoCheckUpdates: checkAutoUpdate ? checkAutoUpdate.checked : true,
+      autoDownloadUpdates: checkAutoDownload ? checkAutoDownload.checked : false,
       saveChatHistory: checkSaveHistory.checked,
       mouseGrabAbort: checkMouseAbort.checked,
       localQwenWebSearch: checkQwenWeb.checked,
@@ -2981,6 +3444,10 @@
     if (info?.isIdleTimeout) {
       const hk = formatHotkeyLabel(hotkeyInfo.shortcut || settings.pttHotkey);
       showStatus(`Standing by • Hold ${hk} to talk`, 4000);
+    } else if (info?.reason || info?.code) {
+      const why = `Disconnected${info.code ? ` (code ${info.code})` : ''}: ${info.reason || 'connection closed'}`;
+      showStatus(why, 5000);
+      appendChat({ role: 'system', text: why, source: 'Connection' });
     }
   });
 
@@ -3139,11 +3606,43 @@
 
   aura.onUpdateAvailable((info) => {
     if (!info?.latestVersion) return;
-    latestUpdateDownloadUrl = info.releaseUrl || info.downloadUrl || '';
-    btnCheckUpdate.textContent = `Download v${info.latestVersion} ↗`;
-    btnCheckUpdate.className = 'btn-accent tiny';
-    showStatus(`Update v${info.latestVersion} available (open ⚙)`, 6500);
+    pendingUpdateInfo = info;
+    if (updateState !== 'downloading' && updateState !== 'ready') {
+      updateState = 'available';
+    }
+    applyUpdateUiState();
+    showStatus(`Update v${info.latestVersion} available — click Update Now`, 6500);
   });
+
+  if (typeof aura.onUpdateProgress === 'function') {
+    aura.onUpdateProgress((p) => {
+      if (!p) return;
+      if (p.stage === 'downloading') {
+        updateState = 'downloading';
+        const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+        const mbTxt =
+          p.downloadedMb && p.totalMb ? ` (${p.downloadedMb}/${p.totalMb} MB)` : '';
+        btnCheckUpdate.textContent = `Downloading ${pct}%…`;
+        if (updateBannerText) {
+          updateBannerText.textContent = `Downloading v${p.version || ''}… ${pct}%${mbTxt}`;
+        }
+        if (updateProgressFill) updateProgressFill.style.width = `${pct}%`;
+        updateProgressWrap?.classList.remove('hidden');
+        if (debugFeedback) {
+          debugFeedback.className = 'feedback-line';
+          debugFeedback.textContent = `Downloading v${p.version || ''}… ${pct}%${mbTxt}`;
+        }
+      } else if (p.stage === 'ready') {
+        updateState = 'ready';
+        applyUpdateUiState();
+        showStatus(`Update v${p.version || ''} ready — click Restart & Install!`, 7000);
+      } else if (p.stage === 'error') {
+        updateState = pendingUpdateInfo ? 'available' : 'idle';
+        applyUpdateUiState();
+        showStatus(`Update failed: ${p.error || 'error'}`, 5500);
+      }
+    });
+  }
 
   // Pause local wake-word only while Mr. Handy is actively speaking or holding open a live hands-free mic.
   // In Online PTT mode, idle liveConnected sessions keep the mic gated off, so wake-word stays armed!
@@ -3155,6 +3654,53 @@
       aura.wakeSetPaused(Boolean(speaking) || pttRecording || handsFreeOpen);
     }
   };
+
+  // ==================== LIVE COUNTDOWN TIMER CHIP & ALARM ====================
+  function formatClockMMSS(sec) {
+    const s = Math.max(0, Math.round(sec || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+  }
+
+  let activeTimerId = '';
+  orbTimerChip?.addEventListener('click', async () => {
+    if (!activeTimerId) return;
+    await aura.cancelTimer(activeTimerId);
+    showStatus('Timer cancelled', 2200);
+  });
+
+  if (typeof aura.onTimersUpdated === 'function') {
+    aura.onTimersUpdated((timers) => {
+      if (!orbTimerChip) return;
+      const list = Array.isArray(timers) ? timers : [];
+      if (!list.length) {
+        activeTimerId = '';
+        orbTimerChip.classList.add('hidden');
+        return;
+      }
+      const next = list[0];
+      activeTimerId = next.id || '';
+      const extra = list.length > 1 ? ` (+${list.length - 1})` : '';
+      orbTimerChip.textContent = `⏱ ${next.label} ${formatClockMMSS(next.remainingSec)}${extra} ✕`;
+      orbTimerChip.classList.remove('hidden');
+    });
+  }
+
+  if (typeof aura.onTimerDone === 'function') {
+    aura.onTimerDone((info) => {
+      const label = info?.label || 'Timer';
+      const msg = `Time's up, sir! Your ${label} timer is finished.`;
+      audio.playCue('start');
+      setTimeout(() => audio.playCue('start'), 180);
+      orb.triggerFunEmote();
+      showStatus(`⏰ ${label} finished!`, 8000);
+      appendChat({ role: 'assistant', text: `⏰ ${msg}`, source: 'Timer Alarm ($0)' });
+      audio.speakOffline(msg, settings.offlineVoiceName);
+    });
+  }
 
   // Load persisted background agents & memory pending count on boot
   renderAgentsList(await aura.listAgents());

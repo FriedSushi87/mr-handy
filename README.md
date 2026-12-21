@@ -2,7 +2,7 @@
   <img src="build/icon.png" alt="Mr. Handy" width="140" />
 </p>
 
-<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.7)</h1>
+<h1 align="center">Mr. Handy — Open-Source Skydive-Style AI Desktop Butler for Windows (Alpha v0.8)</h1>
 
 <p align="center">
   <a href="https://github.com/FriedSushi87/mr-handy/releases"><img src="https://img.shields.io/github/downloads/FriedSushi87/mr-handy/total?style=flat-square&color=3be8b0" alt="GitHub Downloads" /></a>
@@ -22,8 +22,8 @@
 
 Grab the latest pre-built binaries from the [**Releases page**](https://github.com/FriedSushi87/mr-handy/releases):
 
-- **`Mr. Handy Setup 0.7.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller).
-- **`Mr. Handy 0.7.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
+- **`Mr. Handy Setup 0.8.0-alpha.1.exe`** — Standard Windows installer (Desktop &amp; Start Menu shortcuts + clean uninstaller + 1-click in-app auto-updates going forward).
+- **`Mr. Handy 0.8.0-alpha.1.exe`** — Standalone portable executable (double-click to run, no installation required).
 
 > **Windows SmartScreen Note:** Because this early alpha `.exe` is unsigned, Windows Defender SmartScreen will show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** to start Mr. Handy.
 >
@@ -41,7 +41,12 @@ Grab the latest pre-built binaries from the [**Releases page**](https://github.c
   - **Suggested vs. Explicit Guardrail:** Explicit *"Remember that…"* saves immediately; inferred facts queue as amber **`PENDING`** suggestions with one-click **`✓ Keep` / `✕ Dismiss`** buttons right in Chat and Settings.
 
 ### Multi-Provider Engines & 12-Pattern Smart Routing
-- **3-Way Main Mode Cycling + Automatic Failover:** Switch effortlessly between **Online Gemini 4 Live**, **External Provider (OpenRouter / OpenAI with live priced 300+ Model Browser, Free / `<$1/M` filter, Dual-Tier Fast vs. Smart Auto-Routing & cross-provider tools)**, and **100% Offline Local Qwen4 ($0)** via LM Studio—with **automatic credit-depleted failover** from Gemini Live straight to OpenRouter or Local!
+- **3-Way Main Mode Cycling + Full OpenRouter Parity & Automatic Failover:** Switch effortlessly between **Online Gemini 4 Live**, **External Provider (OpenRouter / OpenAI with live capability-badged 300+ Model Browser, `✨ AI Recommend`, Dual-Tier Fast vs. Smart Auto-Routing, live Web Search/Slickdeals, Image Gen, and Windows-MCP PC Control)**, and **100% Offline Local Qwen4 ($0)** via LM Studio—with **automatic credit-depleted failover** from Gemini straight to OpenRouter or Local!
+- **Instant Timers, Voice Routines & Smart Clipboard (`<300ms`, `$0`):**
+  - **Instant Timers & Countdown Chip:** *"Set a 12-minute pizza timer"* displays a live ticking countdown chip on Mr. Handy with chime + spoken British alarm.
+  - **Custom Voice Routines (`⚡ Routines`):** Create multi-step voice macros in Settings (*"Gaming Mode"*, *"Morning Brief"*, *"Focus Mode"*) that fire in `<300ms` across all modes.
+  - **Smart Clipboard Transformer:** *"Fix the grammar on my clipboard"* or *"Turn my clipboard into bullet points"* rewrites and copies the clean text right back to your Windows clipboard.
+- **1-Click In-App Auto-Updater & Internal Logs/Debug Tab:** Background update check + verified in-app `.exe` download with live progress bar and silent in-place **Restart & Install**, plus a persistent **Settings → Logs & Debug** tab and native right-click Cut/Copy/Paste everywhere!
 - **Instant Fast-Path Engine (<350ms, $0):**
   - **Instant Weather:** Pre-flight checks your Profile location (asks first if unknown!) and hits Open-Meteo in **<350ms ($0)**.
   - **Instant Music & Now Playing:** *"Play Ott"* (Spotify, YouTube Music, Apple Music, Amazon Music, or free YouTube auto-play) and *"What song is playing?"* (**<200ms** Windows media check).

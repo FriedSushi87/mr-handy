@@ -29,6 +29,9 @@ const api = {
   copyDebugReport: (extra: Record<string, unknown>) =>
     ipcRenderer.invoke('system:copy-debug-report', extra),
   checkForUpdate: () => ipcRenderer.invoke('system:check-update'),
+  downloadUpdate: (payload: { downloadUrl: string; version: string; assetName?: string }) =>
+    ipcRenderer.invoke('system:download-update', payload),
+  installDownloadedUpdate: () => ipcRenderer.invoke('system:install-update'),
   wakeSetPaused: (paused: boolean) => ipcRenderer.send('wake:set-paused', Boolean(paused)),
   loadHistory: () => ipcRenderer.invoke('history:load'),
   saveHistory: (entries: Array<Record<string, unknown>>) =>
@@ -125,11 +128,40 @@ const api = {
   // External Provider Main Mode & Model Fetcher
   fetchExternalModels: (baseUrl: string, apiKey?: string) =>
     ipcRenderer.invoke('external:fetch-models', { baseUrl, apiKey }),
+  recommendExternalModels: (payload: { baseUrl: string; apiKey?: string; candidates: unknown[] }) =>
+    ipcRenderer.invoke('external:recommend-models', payload),
   askExternal: (payload: {
     prompt: string;
     includeScreen?: boolean;
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   }) => ipcRenderer.invoke('external:ask', payload),
+
+  // Timers & Custom Voice Routines
+  listTimers: () => ipcRenderer.invoke('timers:list'),
+  cancelTimer: (idOrLabel?: string) => ipcRenderer.invoke('timers:cancel', idOrLabel),
+  runVoiceRoutine: (triggerOrName: string) => ipcRenderer.invoke('routines:run', triggerOrName),
+
+  // Internal Activity, Actions & Error Debug Logs
+  listActivityLogs: (limit?: number) => ipcRenderer.invoke('logs:list', limit),
+  clearActivityLogs: () => ipcRenderer.invoke('logs:clear'),
+  openActivityLogFile: () => ipcRenderer.invoke('logs:open-file'),
+  recordActivityLog: (payload: {
+    level?: 'info' | 'warn' | 'error';
+    category?: 'error' | 'voice' | 'action' | 'message' | 'system';
+    source?: string;
+    summary: string;
+    detail?: string;
+  }) => ipcRenderer.send('logs:record', payload),
+  onActivityLogEntry: (cb: (entry: unknown) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, entry: unknown) => cb(entry);
+    ipcRenderer.on('logs:entry', handler);
+    return () => ipcRenderer.removeListener('logs:entry', handler);
+  },
+  onActivityLogCleared: (cb: () => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('logs:cleared', handler);
+    return () => ipcRenderer.removeListener('logs:cleared', handler);
+  },
   onWarRoomUpdated: (cb: (state: Record<string, unknown>) => void) => {
     const handler = (_e: Electron.IpcRendererEvent, state: Record<string, unknown>) => cb(state);
     ipcRenderer.on('warroom:updated', handler);
@@ -253,6 +285,24 @@ const api = {
     const handler = (_e: Electron.IpcRendererEvent, info: Record<string, unknown>) => cb(info);
     ipcRenderer.on('aura:update-available', handler);
     return () => ipcRenderer.removeListener('aura:update-available', handler);
+  },
+  onUpdateProgress: (cb: (progress: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, p: Record<string, unknown>) => cb(p);
+    ipcRenderer.on('aura:update-progress', handler);
+    return () => ipcRenderer.removeListener('aura:update-progress', handler);
+  },
+  onTimersUpdated: (cb: (timers: Array<Record<string, unknown>>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, list: Array<Record<string, unknown>>) => cb(list);
+    ipcRenderer.on('aura:timers-updated', handler);
+    return () => ipcRenderer.removeListener('aura:timers-updated', handler);
+  },
+  onTimerDone: (cb: (info: { id: string; label: string; durationSec: number }) => void) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      info: { id: string; label: string; durationSec: number }
+    ) => cb(info);
+    ipcRenderer.on('aura:timer-done', handler);
+    return () => ipcRenderer.removeListener('aura:timer-done', handler);
   },
 };
 

@@ -585,12 +585,77 @@ export interface ExternalModelOption {
   label: string;
   isFree: boolean;
   promptPerM: number | null;
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportsReasoning?: boolean;
+  contextK?: number;
+  fastScore?: number;
+  smartScore?: number;
+  recommendedRole?: 'fast' | 'smart' | 'free';
+}
+
+function scoreExternalModel(m: {
+  id: string;
+  isFree: boolean;
+  promptPerM: number | null;
+  supportsVision: boolean;
+  supportsTools: boolean;
+  supportsReasoning: boolean;
+  contextK: number;
+}): { fastScore: number; smartScore: number } {
+  const low = m.id.toLowerCase();
+  let fast = 20;
+  let smart = 20;
+
+  if (m.supportsTools) {
+    fast += 22;
+    smart += 20;
+  }
+  if (m.supportsVision) {
+    fast += 14;
+    smart += 18;
+  }
+  if (m.supportsReasoning) {
+    smart += 22;
+  }
+  if (m.contextK >= 100) {
+    fast += 8;
+    smart += 12;
+  }
+
+  // Cost efficiency bonus for Fast everyday chat
+  if (m.isFree) fast += 26;
+  else if (m.promptPerM !== null && m.promptPerM <= 0.35) fast += 28;
+  else if (m.promptPerM !== null && m.promptPerM <= 1.0) fast += 16;
+  else if (m.promptPerM !== null && m.promptPerM > 2.5) fast -= 18;
+
+  // Proven low-latency everyday models
+  if (/flash|mini|haiku|nano|qwen3-8b|qwen3-14b|qwen4-35b-a3b|llama-3\.3-70b|deepseek-chat|deepseek-v3|gpt-4o-mini|gpt-4\.1-mini/i.test(low)) {
+    fast += 24;
+  }
+  // Proven top-tier hard-thinking / coding / reasoning models
+  if (/claude-sonnet-4|claude-opus-4|claude-3\.7|gemini-2\.5-pro|gemini-3|gemini-4|gpt-5|gpt-4\.1(?!-mini|-nano)|o3|o4-mini|deepseek-r1|qwen3-235b|qwen3-coder|grok-3|grok-4/i.test(low)) {
+    smart += 34;
+  }
+  // Penalize niche / image-only / audio-only / tiny experimental variants for general chat
+  if (/image|embed|moderation|whisper|tts|audio|guard|safeguard|deprecated|online|extended/i.test(low)) {
+    fast -= 35;
+    smart -= 35;
+  }
+
+  return { fastScore: fast, smartScore: smart };
 }
 
 export async function fetchExternalModels(
   baseUrl: string,
   apiKey: string
-): Promise<{ ok: boolean; models: string[]; detailed?: ExternalModelOption[]; error?: string }> {
+): Promise<{
+  ok: boolean;
+  models: string[];
+  detailed?: ExternalModelOption[];
+  topPicks?: { fast: string; free: string; smart: string };
+  error?: string;
+}> {
   const cleanUrl = (baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
   const headers: Record<string, string> = {};
   if (apiKey?.trim()) {
@@ -613,40 +678,120 @@ export async function fetchExternalModels(
       data?: Array<{
         id?: string;
         name?: string;
+        context_length?: number;
+        supported_parameters?: string[];
+        architecture?: { modality?: string; input_modalities?: string[] };
         pricing?: { prompt?: string | number; completion?: string | number };
       }>;
     };
     const detailed: ExternalModelOption[] = (data.data || [])
-      .map((m) => {
+      .map((m): ExternalModelOption | null => {
         const id = String(m.id || '').trim();
         if (!id || id.endsWith(':batch')) return null;
         const rawPrompt = m.pricing?.prompt !== undefined ? Number(m.pricing.prompt) : NaN;
         const promptPerM = Number.isFinite(rawPrompt) ? Number((rawPrompt * 1_000_000).toFixed(3)) : null;
         const isFree = id.endsWith(':free') || id === 'openrouter/free' || promptPerM === 0;
+        const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : [];
+        const inputMods = Array.isArray(m.architecture?.input_modalities) ? m.architecture!.input_modalities! : [];
+        const modStr = String(m.architecture?.modality || '').toLowerCase();
+        const supportsVision = inputMods.includes('image') || modStr.includes('image');
+        const supportsTools = params.includes('tools');
+        const supportsReasoning = params.includes('reasoning') || /r1|o3|o4|thinking|reason|sonnet-4|pro/i.test(id);
+        const contextK = m.context_length ? Math.round(Number(m.context_length) / 1000) : 0;
+
+        const { fastScore, smartScore } = scoreExternalModel({
+          id,
+          isFree,
+          promptPerM,
+          supportsVision,
+          supportsTools,
+          supportsReasoning,
+          contextK,
+        });
+
         const priceTag = isFree
-          ? 'FREE ($0)'
+          ? 'FREE'
           : promptPerM !== null
             ? `$${promptPerM < 0.01 ? promptPerM.toFixed(3) : promptPerM.toFixed(2)}/M`
             : '';
-        const label = priceTag ? `${id}  —  ${priceTag}` : id;
-        return { id, label, isFree, promptPerM };
+        const caps = [
+          supportsVision ? '👁' : '',
+          supportsTools ? '🔧' : '',
+          supportsReasoning ? '🧠' : '',
+          contextK >= 64 ? `${contextK}k` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const metaPart = [priceTag, caps].filter(Boolean).join(' • ');
+        const label = metaPart ? `${id}  —  ${metaPart}` : id;
+        return {
+          id,
+          label,
+          isFree,
+          promptPerM,
+          supportsVision,
+          supportsTools,
+          supportsReasoning,
+          contextK,
+          fastScore,
+          smartScore,
+        };
       })
       .filter((x): x is ExternalModelOption => Boolean(x));
 
-    // Sort: Free models first, then budget (<$1/M), then alphabetical
+    // Pick top recommended models by capability & cost
+    const bestFree =
+      [...detailed].filter((m) => m.isFree && m.id !== 'openrouter/free').sort((a, b) => (b.fastScore || 0) - (a.fastScore || 0))[0]
+        ?.id || 'openrouter/free';
+    const bestFast =
+      [...detailed]
+        .filter((m) => !m.isFree && (m.promptPerM ?? 99) <= 0.6)
+        .sort((a, b) => (b.fastScore || 0) - (a.fastScore || 0))[0]?.id || bestFree;
+    const bestSmart =
+      [...detailed].sort((a, b) => (b.smartScore || 0) - (a.smartScore || 0))[0]?.id || 'anthropic/claude-sonnet-4';
+
+    for (const d of detailed) {
+      if (d.id === bestFast) {
+        d.recommendedRole = 'fast';
+        d.label = `⭐ FAST PICK: ${d.label}`;
+      } else if (d.id === bestFree) {
+        d.recommendedRole = 'free';
+        d.label = `⭐ FREE PICK: ${d.label}`;
+      } else if (d.id === bestSmart) {
+        d.recommendedRole = 'smart';
+        d.label = `⭐ SMART PICK: ${d.label}`;
+      }
+    }
+
+    // Sort by best overall suitability first (highest max(fastScore, smartScore))
     detailed.sort((a, b) => {
-      if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
-      const ap = a.promptPerM ?? 999;
-      const bp = b.promptPerM ?? 999;
-      if (Math.abs(ap - bp) > 0.001) return ap - bp;
+      const aRec = a.recommendedRole ? 1 : 0;
+      const bRec = b.recommendedRole ? 1 : 0;
+      if (aRec !== bRec) return bRec - aRec;
+      const aTop = Math.max(a.fastScore || 0, a.smartScore || 0);
+      const bTop = Math.max(b.fastScore || 0, b.smartScore || 0);
+      if (aTop !== bTop) return bTop - aTop;
       return a.id.localeCompare(b.id);
     });
 
-    // Ensure helpful OpenRouter meta-routers appear at the very top
     if (cleanUrl.includes('openrouter.ai')) {
       const meta: ExternalModelOption[] = [
-        { id: 'openrouter/free', label: 'openrouter/free  —  FREE ($0 Auto Free Router)', isFree: true, promptPerM: 0 },
-        { id: 'openrouter/auto', label: 'openrouter/auto  —  Smart Auto Router', isFree: false, promptPerM: null },
+        {
+          id: 'openrouter/free',
+          label: 'openrouter/free  —  FREE ($0 Auto Free Router)',
+          isFree: true,
+          promptPerM: 0,
+          fastScore: 85,
+          smartScore: 40,
+        },
+        {
+          id: 'openrouter/auto',
+          label: 'openrouter/auto  —  OpenRouter Smart Auto Router',
+          isFree: false,
+          promptPerM: null,
+          fastScore: 75,
+          smartScore: 80,
+        },
       ];
       for (const m of meta.reverse()) {
         if (!detailed.some((x) => x.id === m.id)) detailed.unshift(m);
@@ -657,10 +802,125 @@ export async function fetchExternalModels(
       ok: true,
       models: detailed.map((d) => d.id),
       detailed,
+      topPicks: { fast: bestFast, free: bestFree, smart: bestSmart },
     };
   } catch (err) {
     return { ok: false, models: [], error: String((err as Error)?.message || err) };
   }
+}
+
+/**
+ * Uses a fast free/local model to analyze fetched OpenRouter candidates and recommend
+ * the best Fast/Free everyday voice model + best Smart hard-thinking model with a plain-English explanation.
+ */
+export async function aiRecommendExternalModels(options: {
+  baseUrl: string;
+  apiKey: string;
+  candidates: ExternalModelOption[];
+  lmStudioBaseUrl?: string;
+  lmStudioModel?: string;
+}): Promise<{
+  ok: boolean;
+  bestFast: string;
+  bestFree: string;
+  bestSmart: string;
+  summary: string;
+  analyzedBy: string;
+}> {
+  const list = options.candidates || [];
+  const topFast = [...list]
+    .filter((m) => m.isFree || (m.promptPerM ?? 99) <= 0.8)
+    .sort((a, b) => (b.fastScore || 0) - (a.fastScore || 0))
+    .slice(0, 12);
+  const topSmart = [...list]
+    .sort((a, b) => (b.smartScore || 0) - (a.smartScore || 0))
+    .slice(0, 10);
+
+  const fallbackFree = topFast.find((m) => m.isFree && m.id !== 'openrouter/free')?.id || 'openrouter/free';
+  const fallbackFast = topFast.find((m) => !m.isFree)?.id || fallbackFree;
+  const fallbackSmart = topSmart[0]?.id || 'anthropic/claude-sonnet-4';
+
+  const prompt = [
+    'You are helping configure a Windows AI voice assistant (Mr. Handy).',
+    'Pick the 3 best models from these real candidates:',
+    '- bestFast: fastest, smartest low-cost everyday chat/tool model (<= $0.60/M, supports tools/vision if possible)',
+    '- bestFree: best $0 FREE model for everyday chat',
+    '- bestSmart: strongest coding, reasoning & screen-analysis model',
+    'Return ONLY valid JSON: {"bestFast":"id","bestFree":"id","bestSmart":"id","summary":"2 concise sentences explaining why each pick fits (speed, vision, tools, cost)."}',
+    '',
+    'Fast/Free candidates:',
+    ...topFast.map((m) => `- ${m.label}`),
+    '',
+    'Smart/Reasoning candidates:',
+    ...topSmart.map((m) => `- ${m.label}`),
+  ].join('\n');
+
+  const tryParseJson = (raw: string) => {
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    try {
+      return JSON.parse(match[0]) as {
+        bestFast?: string;
+        bestFree?: string;
+        bestSmart?: string;
+        summary?: string;
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // Try free OpenRouter evaluator first (zero cost), then Local LM Studio, then instant heuristic summary
+  if (options.apiKey?.trim()) {
+    try {
+      const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+      const evalModel = cleanUrl.includes('openrouter.ai') ? 'openrouter/free' : fallbackFast;
+      const res = await fetch(`${cleanUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${options.apiKey.trim()}`,
+          'HTTP-Referer': 'https://github.com/FriedSushi87/mr-handy',
+          'X-Title': 'Mr. Handy Assistant',
+        },
+        body: JSON.stringify({
+          model: evalModel,
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.2,
+          max_tokens: 450,
+        }),
+        signal: AbortSignal.timeout(18_000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          model?: string;
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const parsed = tryParseJson(data.choices?.[0]?.message?.content || '');
+        if (parsed?.bestFast && parsed?.bestSmart) {
+          return {
+            ok: true,
+            bestFast: parsed.bestFast,
+            bestFree: parsed.bestFree || fallbackFree,
+            bestSmart: parsed.bestSmart,
+            summary: parsed.summary || `Fast: ${parsed.bestFast} • Free: ${parsed.bestFree || fallbackFree} • Smart: ${parsed.bestSmart}`,
+            analyzedBy: data.model || evalModel,
+          };
+        }
+      }
+    } catch {
+      // fall through to heuristic
+    }
+  }
+
+  return {
+    ok: true,
+    bestFast: fallbackFast,
+    bestFree: fallbackFree,
+    bestSmart: fallbackSmart,
+    summary: `Scored ${list.length} models by cost, vision (👁), tool-calling (🔧), reasoning (🧠), and context length. Best cheap everyday: ${fallbackFast}. Best $0 free: ${fallbackFree}. Best hard thinker: ${fallbackSmart}.`,
+    analyzedBy: 'Built-in Capability Scorer ($0)',
+  };
 }
 
 /**
@@ -812,6 +1072,52 @@ export async function queryExternalMainAgent(options: {
             value: { type: 'string' },
           },
           required: ['action'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'search_live_web',
+        description:
+          'Searches the live internet (and Slickdeals for deals/discounts) for up-to-date facts, prices, news, scores, or releases.',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string' },
+          },
+          required: ['query'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'generate_image',
+        description:
+          'Generates a custom raster artwork/image and displays it on screen (saves to Pictures/MrHandy).',
+        parameters: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string' },
+            aspectRatio: { type: 'string', enum: ['16:9', '1:1', '9:16', '4:3'] },
+          },
+          required: ['prompt'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'control_desktop',
+        description:
+          'Operates the Windows PC directly via Windows-MCP (clicking buttons, filling forms, multi-step app tasks). Only use when system_quick_action cannot do it.',
+        parameters: {
+          type: 'object',
+          properties: {
+            task: { type: 'string' },
+          },
+          required: ['task'],
         },
       },
     },

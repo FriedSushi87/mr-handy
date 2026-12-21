@@ -26,6 +26,7 @@ export interface BackgroundAgentRecord {
   createdAt: number;
   lastRunAt?: number;
   nextRunAt?: number;
+  remainingMs?: number; // saved when a reminder is paused
   runCount: number;
   lastSummary?: string;
   lastSources?: Array<{ title: string; url: string }>;
@@ -42,6 +43,7 @@ export class BackgroundAgentManager extends EventEmitter {
   private settingsStore: SettingsStore;
   private agents: BackgroundAgentRecord[] = [];
   private timers = new Map<string, NodeJS.Timeout>();
+  private inFlight = new Set<string>();
 
   constructor(settingsStore: SettingsStore) {
     super();
@@ -57,7 +59,7 @@ export class BackgroundAgentManager extends EventEmitter {
       if (fs.existsSync(this.filePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
         if (Array.isArray(parsed)) {
-          this.agents = parsed.slice(-50);
+          this.agents = parsed.slice(0, 50);
         }
       }
     } catch {
@@ -83,7 +85,7 @@ export class BackgroundAgentManager extends EventEmitter {
 
   private save(): void {
     try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.agents.slice(-50), null, 2), 'utf8');
+      fs.writeFileSync(this.filePath, JSON.stringify(this.agents.slice(0, 50), null, 2), 'utf8');
     } catch {
       // ignore
     }
@@ -136,7 +138,7 @@ export class BackgroundAgentManager extends EventEmitter {
       modelUsed: assignedModel,
       prompt: String(input.prompt || input.title || '').trim(),
       kind,
-      status: kind === 'research' ? 'running' : 'scheduled',
+      status: kind === 'research' || kind === 'builder' ? 'running' : 'scheduled',
       intervalMinutes,
       delayMinutes,
       useLocalQwen: Boolean(input.useLocalQwen),
@@ -151,9 +153,12 @@ export class BackgroundAgentManager extends EventEmitter {
     };
 
     this.agents.unshift(record);
+    if (this.agents.length > 50) {
+      this.agents = this.agents.slice(0, 50);
+    }
     this.emitUpdated();
 
-    if (kind === 'research') {
+    if (kind === 'research' || kind === 'builder') {
       void this.executeAgent(record.id);
     } else if (kind === 'watcher') {
       // Run an immediate baseline check + schedule recurring loop
@@ -181,7 +186,9 @@ export class BackgroundAgentManager extends EventEmitter {
     record.nextRunAt = Date.now() + ms;
     const handle = setInterval(() => {
       const current = this.agents.find((x) => x.id === record.id);
-      if (!current || current.status === 'paused') return;
+      if (!current || current.status === 'paused' || current.status === 'running' || this.inFlight.has(record.id)) {
+        return;
+      }
       current.nextRunAt = Date.now() + ms;
       void this.executeAgent(record.id);
     }, ms);
@@ -243,12 +250,20 @@ export class BackgroundAgentManager extends EventEmitter {
         this.scheduleWatcher(found);
       } else if (found.kind === 'reminder') {
         found.status = 'scheduled';
-        this.scheduleReminderTimer(found, Math.max(5000, Math.round((found.delayMinutes || 5) * 60_000)));
+        const resumeMs =
+          found.remainingMs && found.remainingMs > 1000
+            ? found.remainingMs
+            : Math.max(5000, Math.round((found.delayMinutes || 5) * 60_000));
+        found.remainingMs = undefined;
+        this.scheduleReminderTimer(found, resumeMs);
       } else {
         found.status = 'running';
         void this.executeAgent(found.id);
       }
     } else {
+      if (found.kind === 'reminder' && found.nextRunAt) {
+        found.remainingMs = Math.max(2000, found.nextRunAt - Date.now());
+      }
       this.clearTimer(id);
       found.status = 'paused';
       found.nextRunAt = undefined;
@@ -300,15 +315,20 @@ export class BackgroundAgentManager extends EventEmitter {
   }
 
   private async executeAgent(id: string): Promise<void> {
+    if (this.inFlight.has(id)) return;
     const agent = this.agents.find((a) => a.id === id);
     if (!agent || agent.status === 'paused') return;
 
+    this.inFlight.add(id);
     agent.status = 'running';
     agent.lastError = undefined;
     this.emitUpdated();
 
     const settings = this.settingsStore.getRaw();
     const apiKey = this.settingsStore.getGeminiApiKey();
+    const extKey = this.settingsStore.getExternalApiKey();
+    const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+    const preferExternal = hasExt && (settings.mode === 'external-api' || !apiKey);
 
     try {
       let answer = '';
@@ -320,7 +340,7 @@ export class BackgroundAgentManager extends EventEmitter {
       if (agent.kind === 'builder') {
         const buildPrompt = `You are Mr. Handy's autonomous Builder Subagent (running in the background while the Talker keeps conversing).\nTask: ${agent.prompt}\n\nOutput:\n1. A 1-2 sentence summary of what you built.\n2. If this is a visual widget, dashboard, calculator, game, or interactive app, provide ONE complete self-contained \`\`\`html ... \`\`\` block (dark modern theme, inline CSS & JS, zero external CDN links).\n3. If this is a script/utility, provide ONE complete fenced code block (\`\`\`python / \`\`\`js / \`\`\`powershell).`;
 
-        if (agent.useLocalQwen || settings.mode === 'offline-local' || !apiKey) {
+        if (agent.useLocalQwen || settings.mode === 'offline-local' || (!apiKey && !hasExt)) {
           const qwenRes = await queryLocalLmStudio({
             prompt: buildPrompt,
             baseUrl: settings.lmStudioBaseUrl,
@@ -333,11 +353,13 @@ export class BackgroundAgentManager extends EventEmitter {
           const deepRes = await askDeepThinker({
             apiKey,
             question: buildPrompt,
-            model: agent.modelOverride || settings.deepThinkerModel || 'gemini-4-carbon',
+            model: preferExternal
+              ? 'external'
+              : agent.modelOverride || settings.deepThinkerModel || 'gemini-4-carbon',
             externalConfig: {
               provider: settings.externalProvider,
               baseUrl: settings.externalBaseUrl,
-              apiKey: this.settingsStore.getExternalApiKey(),
+              apiKey: extKey,
               model: settings.externalModel,
             },
           });
@@ -379,7 +401,7 @@ export class BackgroundAgentManager extends EventEmitter {
           }
           answer = `${answer.replace(/```[\s\S]*?```/g, '').trim() || `Built ${agent.title}.`}\nSaved build artifact: ${artifactPath}`;
         }
-      } else if (agent.useLocalQwen || settings.mode === 'offline-local' || !apiKey) {
+      } else if (agent.useLocalQwen || settings.mode === 'offline-local' || (!apiKey && !hasExt)) {
         let localPrompt = agent.prompt;
         if (settings.localQwenWebSearch !== false) {
           try {
@@ -415,10 +437,11 @@ export class BackgroundAgentManager extends EventEmitter {
         modelUsed = `Local ${qwenRes.model || settings.lmStudioModel || 'Qwen4'}`;
         this.emit('metric', { type: 'qwen', amount: 1 });
       } else if (
-        agent.kind === 'watcher' ||
-        /\b(price|deal|sale|news|latest|today|weather|score|stock|release|update|check online|search)\b/i.test(
-          agent.prompt
-        )
+        !preferExternal &&
+        (agent.kind === 'watcher' ||
+          /\b(price|deal|sale|news|latest|today|weather|score|stock|release|update|check online|search)\b/i.test(
+            agent.prompt
+          ))
       ) {
         const webRes = await searchLiveWeb({
           apiKey,
@@ -429,14 +452,31 @@ export class BackgroundAgentManager extends EventEmitter {
         modelUsed = `${webRes.modelUsed} (Web Search)`;
         this.emit('metric', { type: 'search', amount: 1 });
       } else {
+        let q = agent.prompt;
+        if (preferExternal && (agent.kind === 'watcher' || /\b(price|deal|sale|news|latest|today|weather|score|slickdeals)\b/i.test(agent.prompt))) {
+          try {
+            const wantsDeals = /\b(deal|deals|discount|sale|clearance|slickdeals)\b/i.test(agent.prompt);
+            const [ddg, sd] = await Promise.all([
+              searchDuckDuckGoFree(agent.prompt),
+              wantsDeals ? searchSlickdealsFree(agent.prompt) : Promise.resolve({ contextText: '', sources: [] }),
+            ]);
+            sources.push(...sd.sources, ...ddg.sources);
+            const ctx = [sd.contextText, ddg.contextText].filter(Boolean).join('\n\n');
+            if (ctx) q = `${agent.prompt}\n\n[Live Web & Slickdeals ($0)]:\n${ctx}`;
+          } catch {
+            // continue without web context
+          }
+        }
         const deepRes = await askDeepThinker({
           apiKey,
-          question: agent.prompt,
-          model: agent.modelOverride || settings.deepThinkerModel || 'gemini-4-neon',
+          question: q,
+          model: preferExternal
+            ? 'external'
+            : agent.modelOverride || settings.deepThinkerModel || 'gemini-4-neon',
           externalConfig: {
             provider: settings.externalProvider,
             baseUrl: settings.externalBaseUrl,
-            apiKey: this.settingsStore.getExternalApiKey(),
+            apiKey: extKey,
             model: settings.externalModel,
           },
         });
@@ -445,30 +485,42 @@ export class BackgroundAgentManager extends EventEmitter {
         this.emit('metric', { type: 'deep-think', amount: 1 });
       }
 
-      agent.lastRunAt = Date.now();
-      agent.runCount += 1;
-      agent.lastSummary = answer;
-      agent.lastSources = sources;
-      if (modelUsed) agent.modelUsed = modelUsed;
-      if (artifactPath) agent.artifactPath = artifactPath;
-      if (artifactHtml) agent.artifactHtml = artifactHtml;
-      agent.status = agent.kind === 'watcher' ? 'scheduled' : 'completed';
-      if (agent.kind === 'watcher') {
-        agent.nextRunAt = Date.now() + Math.max(60_000, Math.round((agent.intervalMinutes || 30) * 60_000));
+      // Guard: if the user paused or deleted this agent while async work was in flight, do NOT overwrite status or notify!
+      const liveAgent = this.agents.find((a) => a.id === id);
+      if (!liveAgent || liveAgent.status === 'paused') {
+        return;
+      }
+
+      liveAgent.lastRunAt = Date.now();
+      liveAgent.runCount += 1;
+      liveAgent.lastSummary = answer;
+      liveAgent.lastSources = sources;
+      if (modelUsed) liveAgent.modelUsed = modelUsed;
+      if (artifactPath) liveAgent.artifactPath = artifactPath;
+      if (artifactHtml) liveAgent.artifactHtml = artifactHtml;
+      liveAgent.status = liveAgent.kind === 'watcher' ? 'scheduled' : 'completed';
+      if (liveAgent.kind === 'watcher') {
+        liveAgent.nextRunAt = Date.now() + Math.max(60_000, Math.round((liveAgent.intervalMinutes || 30) * 60_000));
       }
       this.emitUpdated();
 
-      this.notifyDesktop(`Mr. Handy Agent: ${agent.title}`, answer);
+      this.notifyDesktop(`Mr. Handy Agent: ${liveAgent.title}`, answer);
       this.emit('completed', {
-        agent,
+        agent: liveAgent,
         summary: answer,
         sources,
       });
     } catch (err) {
-      agent.lastRunAt = Date.now();
-      agent.lastError = String((err as Error)?.message || err);
-      agent.status = agent.kind === 'watcher' ? 'scheduled' : 'error';
+      const liveAgent = this.agents.find((a) => a.id === id);
+      if (!liveAgent || liveAgent.status === 'paused') {
+        return;
+      }
+      liveAgent.lastRunAt = Date.now();
+      liveAgent.lastError = String((err as Error)?.message || err);
+      liveAgent.status = liveAgent.kind === 'watcher' ? 'scheduled' : 'error';
       this.emitUpdated();
+    } finally {
+      this.inFlight.delete(id);
     }
   }
 

@@ -8,12 +8,19 @@ export type AntigravityApproval = 'ask' | 'auto';
 export type VoiceInputMode = 'ptt' | 'handsfree';
 export type ThemePreset = 'nebula' | 'emerald' | 'solar' | 'crimson' | 'slate';
 export type DesktopAgentModel = 'gemini-4-neon' | 'gemini-4-hydrogen';
-export type DeepThinkerModel = 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+export type DeepThinkerModel = 'auto' | 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
 export type ExternalProvider = 'none' | 'openrouter' | 'openai' | 'custom';
 export type PauseTolerance = 'quick' | 'normal' | 'patient';
 export type AvatarStyle = 'mr-handy' | 'glass-orb';
 export type AvatarSize = 'small' | 'medium' | 'large';
 export type VoiceBrevity = 'classic' | 'terse';
+
+export interface VoiceRoutine {
+  id: string;
+  name: string;
+  trigger: string;
+  steps: string[]; // e.g. ["open steam", "open discord", "volume up"]
+}
 
 export interface AuraSettings {
   setupCompleted: boolean;
@@ -52,6 +59,8 @@ export interface AuraSettings {
   micDeviceId: string;
   monitorMode: string; // 'cursor' | 'primary' | displayId
   launchAtStartup: boolean;
+  autoCheckUpdates: boolean;
+  autoDownloadUpdates: boolean;
   saveChatHistory: boolean;
   lmStudioBaseUrl: string;
   lmStudioModel: string;
@@ -61,6 +70,7 @@ export interface AuraSettings {
   mouseGrabAbort: boolean;
   offlineVoiceName: string;
   vadSensitivity: number;
+  voiceRoutines: VoiceRoutine[];
   orbX?: number;
   orbY?: number;
   panelWidth?: number;
@@ -132,6 +142,8 @@ const DEFAULT_SETTINGS: AuraSettings = {
   micDeviceId: '',
   monitorMode: 'cursor',
   launchAtStartup: false,
+  autoCheckUpdates: true,
+  autoDownloadUpdates: false,
   saveChatHistory: true,
   lmStudioBaseUrl: 'http://127.0.0.1:1234/v1',
   lmStudioModel: 'qwen/qwen4-35b-a3b',
@@ -141,6 +153,26 @@ const DEFAULT_SETTINGS: AuraSettings = {
   mouseGrabAbort: true,
   offlineVoiceName: '',
   vadSensitivity: 0.018,
+  voiceRoutines: [
+    {
+      id: 'routine-gaming',
+      name: 'Gaming Mode',
+      trigger: 'gaming mode',
+      steps: ['open steam', 'open discord', 'volume up'],
+    },
+    {
+      id: 'routine-morning',
+      name: 'Morning Brief',
+      trigger: 'morning brief',
+      steps: ['weather', 'open firefox'],
+    },
+    {
+      id: 'routine-focus',
+      name: 'Focus Mode',
+      trigger: 'focus mode',
+      steps: ['pause music', 'timer 25 minutes focus'],
+    },
+  ],
   panelWidth: 520,
   panelHeight: 690,
 };
