@@ -1015,7 +1015,7 @@ export async function tryInstantFastPath(
     await runQuickSystemAction('lock_pc');
     return { handled: true, text: 'Locking your workstation now, sir.', source: 'Instant Control ($0)' };
   }
-  if (/^(?:system vitals|check\s+(?:cpu|ram|memory)|how much (?:cpu|ram|memory).*using)$/i.test(lower)) {
+  if (/\b(system vitals|pc vitals|cpu usage|ram usage|memory usage|what'?s eating my ram|check\s+(?:my\s+)?(?:pc\s+)?(?:system\s+)?(?:vitals|cpu|ram|memory)|how much (?:cpu|ram|memory).*using)\b/i.test(lower)) {
     const res = await runQuickSystemAction('system_vitals');
     return { handled: true, text: res.message, source: 'Instant Vitals ($0)' };
   }

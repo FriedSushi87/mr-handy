@@ -119,10 +119,10 @@ function recordError(msg: string, source = 'System', detail?: string) {
 function getViewSize(mode: WindowViewMode): { width: number; height: number } {
   const raw = settingsStore.getRaw();
   if (mode === 'orb') {
-    const extra = Math.max(0, Math.min(110, Math.round(orbExtraHeightPx)));
-    if (raw.avatarSize === 'small') return { width: 224, height: 226 + extra };
-    if (raw.avatarSize === 'large') return { width: 292, height: 296 + extra };
-    return { width: 260, height: 266 + extra };
+    // Fixed generous transparent height so status pills/timers/tickers fit without calling setBounds() dynamically in orb mode
+    if (raw.avatarSize === 'small') return { width: 224, height: 264 };
+    if (raw.avatarSize === 'large') return { width: 292, height: 334 };
+    return { width: 260, height: 304 };
   }
   if (mode === 'media') return { width: 470, height: 430 };
   if (mode === 'wizard') return { width: 670, height: 730 };
@@ -192,8 +192,16 @@ function setWindowViewMode(mode: WindowViewMode) {
     nextY = clamped.y;
   }
 
+  // Keep orb & focus-safe media cards non-focusable (WS_EX_NOACTIVATE):
+  // 1. Never steals focus from games/editors when clicking orb buttons
+  // 2. Eliminates Windows 11 DWM's WM_NCACTIVATE(FALSE) white caption bar on transparent frameless windows!
+  const needsKeyboardFocus = mode === 'panel' || mode === 'wizard' || (mode === 'media' && settingsStore.getRaw().focusSafePopups === false);
+  mainWindow.setFocusable(needsKeyboardFocus);
   mainWindow.setBounds({ x: nextX, y: nextY, width: target.width, height: target.height }, false);
-  if (mode === 'media' && settingsStore.getRaw().focusSafePopups !== false) {
+  if (needsKeyboardFocus) {
+    mainWindow.show();
+    mainWindow.focus();
+  } else {
     mainWindow.showInactive();
   }
 }
@@ -249,12 +257,8 @@ function createWindow() {
     frame: false,
     transparent: true,
     alwaysOnTop: true,
+    focusable: initialMode !== 'orb',
     resizable: false,
-    thickFrame: false,
-    roundedCorners: false,
-    maximizable: false,
-    minimizable: false,
-    autoHideMenuBar: true,
     skipTaskbar: true,
     hasShadow: false,
     backgroundColor: '#00000000',
@@ -479,12 +483,8 @@ function registerIpc() {
   });
 
   ipcMain.on('window:set-orb-extra-height', (_e, extraPx: number) => {
-    const clamped = Number.isFinite(Number(extraPx)) ? Math.max(0, Math.min(110, Math.round(Number(extraPx)))) : 0;
-    if (clamped === orbExtraHeightPx) return;
-    orbExtraHeightPx = clamped;
-    if (currentViewMode === 'orb') {
-      setWindowViewMode('orb');
-    }
+    // Keep orb height fixed to avoid triggering Windows DWM non-client caption repaints during orb mode
+    orbExtraHeightPx = Number.isFinite(Number(extraPx)) ? Math.max(0, Math.min(110, Math.round(Number(extraPx)))) : 0;
   });
 
   ipcMain.handle('app:get-version', () => app.getVersion());

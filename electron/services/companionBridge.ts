@@ -1293,9 +1293,13 @@ export class CompanionBridgeServer extends EventEmitter {
       }
     }
 
+    const cleanHistory = (req.history || []).filter(
+      (h) => !/couldn't reach your home pc|trycloudflare\.com|unable to resolve host/i.test(String(h?.text || ''))
+    );
+
     const memDigest =
       req.includeMemory !== false && s.memoryAutoInject !== false ? this.memoryStore.buildCompactInjection(700) : '';
-    const sysPrompt = `${s.customPersona}${memDigest}\n[Serving paired ${device.platform} device "${device.name}" via Mr. Handy Companion Bridge.]`;
+    const sysPrompt = `${s.customPersona}${memDigest}\n[Serving paired ${device.platform} device "${device.name}" via Mr. Handy Companion Bridge — the PC is ONLINE right now and actively answering this request.]`;
 
     // Option 1: Explicit or auto Local Windows LM Studio (Two-Tier Fast/Heavy Qwen $0)
     const extKey = this.settingsStore.getExternalApiKey();
@@ -1314,7 +1318,7 @@ export class CompanionBridgeServer extends EventEmitter {
         imageBase64: req.imageBase64,
         baseUrl: s.lmStudioBaseUrl,
         model: pick.model,
-        history: req.history,
+        history: cleanHistory,
       });
       return {
         ok: true,
@@ -1344,7 +1348,7 @@ export class CompanionBridgeServer extends EventEmitter {
         systemPrompt: sysPrompt,
         prompt,
         imageBase64: req.imageBase64,
-        history: req.history,
+        history: cleanHistory,
       });
       return {
         ok: true,
@@ -1360,7 +1364,7 @@ export class CompanionBridgeServer extends EventEmitter {
         apiKey: gemKey,
         systemPrompt: sysPrompt,
         prompt,
-        history: req.history,
+        history: cleanHistory,
         imageBase64: req.imageBase64,
         requiresTools: Boolean(req.clientTools?.length),
       });
@@ -1385,7 +1389,7 @@ export class CompanionBridgeServer extends EventEmitter {
       imageBase64: req.imageBase64,
       baseUrl: s.lmStudioBaseUrl,
       model: fallbackPick.model,
-      history: req.history,
+      history: cleanHistory,
     });
     return {
       ok: true,
