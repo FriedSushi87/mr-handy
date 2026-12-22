@@ -15,6 +15,9 @@
       display: flex;
       flex-direction: column;
     }
+    body.interacting iframe {
+      pointer-events: none !important;
+    }
     header {
       height: 48px;
       padding: 0 16px;
@@ -24,14 +27,16 @@
       align-items: center;
       justify-content: space-between;
       z-index: 20;
+      gap: 10px;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       font-weight: 700;
       font-size: 14px;
       color: #f8fafc;
+      min-width: 0;
     }
     .pill {
       font-size: 11px;
@@ -41,8 +46,9 @@
       background: rgba(56, 189, 248, 0.16);
       color: #7dd3fc;
       border: 1px solid rgba(56, 189, 248, 0.3);
+      white-space: nowrap;
     }
-    .controls { display: flex; gap: 8px; align-items: center; }
+    .controls { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
     select, input.board-input {
       background: rgba(15, 23, 42, 0.9);
       color: #e2e8f0;
@@ -56,11 +62,23 @@
       color: #e2e8f0;
       border: 1px solid rgba(255, 255, 255, 0.14);
       border-radius: 8px;
-      padding: 5px 11px;
+      padding: 5px 10px;
       font-size: 12px;
       cursor: pointer;
+      white-space: nowrap;
     }
     button:hover { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.45); }
+    button.primary {
+      background: rgba(56, 189, 248, 0.25);
+      border-color: rgba(56, 189, 248, 0.6);
+      color: #f0f9ff;
+      font-weight: 600;
+    }
+    button.danger {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fecaca;
+    }
     #viewport {
       flex: 1;
       position: relative;
@@ -98,9 +116,11 @@
       display: flex;
       flex-direction: column;
       overflow: hidden;
-      min-width: 240px;
-      min-height: 150px;
-      resize: both;
+      min-width: 220px;
+      min-height: 140px;
+    }
+    .wr-card:hover {
+      border-color: rgba(56, 189, 248, 0.5);
     }
     .wr-card-head {
       padding: 8px 10px;
@@ -136,6 +156,13 @@
       font-size: 12.5px;
       line-height: 1.48;
       color: #dbeafe;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .wr-card-body.is-frame {
+      padding: 0;
+      overflow: hidden;
+      white-space: normal;
     }
     .wr-card-body img {
       width: 100%;
@@ -146,24 +173,25 @@
     .wr-card-body iframe {
       width: 100%;
       height: 100%;
-      min-height: 240px;
+      min-height: 220px;
       border: none;
-      border-radius: 6px;
       background: #0b1120;
+      display: block;
     }
     .wr-resize {
       position: absolute;
       right: 2px;
       bottom: 2px;
-      width: 16px;
-      height: 16px;
+      width: 18px;
+      height: 18px;
       cursor: nwse-resize;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 10px;
+      font-size: 11px;
       color: #64748b;
       user-select: none;
+      z-index: 5;
     }
     .wr-resize:hover { color: #38bdf8; }
     .wr-note-edit {
@@ -177,19 +205,83 @@
       font-family: inherit;
       font-size: 12.5px;
       resize: vertical;
+      outline: none;
     }
-    .wr-card-body pre {
+    .wr-note-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+      align-items: center;
+    }
+    .wr-note-hint {
+      font-size: 10.5px;
+      color: #94a3b8;
+      margin-left: auto;
+    }
+    /* Inline Modal Dialog (replaces unsupported Electron window.prompt/confirm) */
+    dialog#wr-dialog {
+      margin: auto;
+      padding: 18px 20px;
+      width: min(380px, 92vw);
+      background: #0f172a;
+      color: #e2e8f0;
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 14px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+    }
+    dialog#wr-dialog::backdrop {
+      background: rgba(2, 6, 23, 0.65);
+      backdrop-filter: blur(4px);
+    }
+    .dlg-title {
+      font-size: 14px;
+      font-weight: 700;
+      margin-bottom: 8px;
+      color: #f8fafc;
+    }
+    .dlg-desc {
+      font-size: 12.5px;
+      color: #94a3b8;
+      margin-bottom: 12px;
+      line-height: 1.4;
+    }
+    .dlg-input {
+      width: 100%;
+      padding: 8px 10px;
       background: rgba(2, 6, 23, 0.85);
-      padding: 8px;
-      border-radius: 7px;
-      overflow-x: auto;
-      font-size: 11.5px;
+      color: #f8fafc;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 8px;
+      font-size: 13px;
+      outline: none;
+      margin-bottom: 14px;
     }
-    .wr-card-body table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
-    .wr-card-body th, .wr-card-body td {
-      border: 1px solid rgba(255,255,255,0.12);
-      padding: 4px 6px;
-      text-align: left;
+    .dlg-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    #wr-toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      padding: 9px 14px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #e0f2fe;
+      font-size: 12px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 9999;
+      max-width: 420px;
+    }
+    #wr-toast.show {
+      opacity: 1;
+      transform: translateY(0);
     }
   </style>
 </head>
@@ -222,6 +314,20 @@
     </div>
     <div id="stage"></div>
   </div>
+
+  <dialog id="wr-dialog">
+    <form method="dialog" id="wr-dialog-form">
+      <div class="dlg-title" id="dlg-title">Dialog</div>
+      <div class="dlg-desc" id="dlg-desc"></div>
+      <input type="text" class="dlg-input" id="dlg-input" autocomplete="off" />
+      <div class="dlg-actions">
+        <button type="button" id="dlg-cancel">Cancel</button>
+        <button type="submit" id="dlg-ok" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="wr-toast"></div>
   <script src="warroom.js"></script>
 </body>
 </html>

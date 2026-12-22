@@ -1,6 +1,8 @@
 import { clipboard, desktopCapturer, screen } from 'electron';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { ExternalMcpToolDef } from './mcpHub';
+import { uiaWorker } from './uiaEngine';
 
 const execFileAsync = promisify(execFile);
 
@@ -387,6 +389,30 @@ export interface LocalQwenResponse {
   tokensUsed?: number;
 }
 
+/**
+ * Smart dual-tier router for Local LM Studio:
+ * Uses `lmStudioFastModel` (e.g. Qwen3-4B / Qwen3-8B) for snappy everyday voice chat,
+ * and escalates to `lmStudioModel` (e.g. Qwen4-35B-A3B) for coding, deep analysis, or screen vision.
+ */
+export function selectLocalModelForPrompt(options: {
+  prompt: string;
+  fastModel?: string;
+  heavyModel: string;
+  includeScreen?: boolean;
+}): { model: string; tier: 'Fast' | 'Heavy' } {
+  const fast = (options.fastModel || '').trim();
+  const heavy = (options.heavyModel || 'qwen/qwen4-35b-a3b').trim();
+  if (!fast || fast === heavy) return { model: heavy, tier: 'Heavy' };
+  const p = String(options.prompt || '').trim();
+  const needsHeavy =
+    Boolean(options.includeScreen) ||
+    p.length > 260 ||
+    /\b(code|debug|refactor|architect|typescript|python|javascript|sql|algorithm|analyze|detailed|compare|strategy|write a script|build a|create an app)\b/i.test(
+      p.toLowerCase()
+    );
+  return needsHeavy ? { model: heavy, tier: 'Heavy' } : { model: fast, tier: 'Fast' };
+}
+
 export async function queryLocalLmStudio(req: LocalQwenRequest): Promise<LocalQwenResponse> {
   const cleanUrl = req.baseUrl.replace(/\/+$/, '');
   const messages: Array<Record<string, unknown>> = [
@@ -541,7 +567,7 @@ export async function handoffToAntigravity(options: {
   };
 }
 
-// ==================== ACTIVE WINDOW CONTEXT (LIGHTWEIGHT, NO SCREENSHOT) ====================
+// ==================== ACTIVE WINDOW CONTEXT (<15ms VIA WARM UIA WORKER) ====================
 let cachedWindowTitle = '';
 let cachedWindowAt = 0;
 
@@ -549,26 +575,8 @@ export async function getActiveWindowTitle(): Promise<string> {
   const now = Date.now();
   if (now - cachedWindowAt < 2000) return cachedWindowTitle;
   try {
-    const ps = [
-      'Add-Type -TypeDefinition @"',
-      'using System; using System.Text; using System.Runtime.InteropServices;',
-      'public static class FgWin {',
-      '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
-      '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);',
-      '}',
-      '"@;',
-      '$h = [FgWin]::GetForegroundWindow();',
-      '$sb = New-Object System.Text.StringBuilder 256;',
-      '[void][FgWin]::GetWindowText($h, $sb, 256);',
-      '$sb.ToString()',
-    ].join(' ');
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { timeout: 1800, windowsHide: true }
-    );
-    const title = String(stdout || '').trim();
-    // Ignore Mr. Handy's own window so we keep the user's real app context
+    const fg = await uiaWorker.getForegroundWindow();
+    const title = String(fg.title || '').trim();
     if (title && !/mr\.?\s*handy/i.test(title)) {
       cachedWindowTitle = title.slice(0, 120);
     }
@@ -696,7 +704,11 @@ export async function fetchExternalModels(
         const modStr = String(m.architecture?.modality || '').toLowerCase();
         const supportsVision = inputMods.includes('image') || modStr.includes('image');
         const supportsTools = params.includes('tools');
-        const supportsReasoning = params.includes('reasoning') || /r1|o3|o4|thinking|reason|sonnet-4|pro/i.test(id);
+        const supportsReasoning =
+          params.includes('reasoning') ||
+          /(?:^|\/|-)(?:r1|o1|o3|o4|thinking|reasoner|claude-sonnet-4|claude-opus-4|gemini-2\.5-pro|gemini-3-pro|gemini-4)/i.test(
+            id
+          );
         const contextK = m.context_length ? Math.round(Number(m.context_length) / 1000) : 0;
 
         const { fastScore, smartScore } = scoreExternalModel({
@@ -870,6 +882,10 @@ export async function aiRecommendExternalModels(options: {
     }
   };
 
+  const validIds = new Set(list.map((m) => m.id));
+  const pickValid = (candidate: string | undefined, fallback: string) =>
+    candidate && validIds.has(candidate.trim()) ? candidate.trim() : fallback;
+
   // Try free OpenRouter evaluator first (zero cost), then Local LM Studio, then instant heuristic summary
   if (options.apiKey?.trim()) {
     try {
@@ -898,18 +914,47 @@ export async function aiRecommendExternalModels(options: {
         };
         const parsed = tryParseJson(data.choices?.[0]?.message?.content || '');
         if (parsed?.bestFast && parsed?.bestSmart) {
+          const bestFast = pickValid(parsed.bestFast, fallbackFast);
+          const bestFree = pickValid(parsed.bestFree, fallbackFree);
+          const bestSmart = pickValid(parsed.bestSmart, fallbackSmart);
           return {
             ok: true,
-            bestFast: parsed.bestFast,
-            bestFree: parsed.bestFree || fallbackFree,
-            bestSmart: parsed.bestSmart,
-            summary: parsed.summary || `Fast: ${parsed.bestFast} • Free: ${parsed.bestFree || fallbackFree} • Smart: ${parsed.bestSmart}`,
+            bestFast,
+            bestFree,
+            bestSmart,
+            summary: parsed.summary || `Fast: ${bestFast} • Free: ${bestFree} • Smart: ${bestSmart}`,
             analyzedBy: data.model || evalModel,
           };
         }
       }
     } catch {
-      // fall through to heuristic
+      // fall through to local LM Studio
+    }
+  }
+
+  if (options.lmStudioBaseUrl) {
+    try {
+      const localRes = await queryLocalLmStudio({
+        prompt,
+        baseUrl: options.lmStudioBaseUrl,
+        model: options.lmStudioModel || 'qwen/qwen4-35b-a3b',
+      });
+      const parsed = tryParseJson(localRes.text);
+      if (parsed?.bestFast && parsed?.bestSmart) {
+        const bestFast = pickValid(parsed.bestFast, fallbackFast);
+        const bestFree = pickValid(parsed.bestFree, fallbackFree);
+        const bestSmart = pickValid(parsed.bestSmart, fallbackSmart);
+        return {
+          ok: true,
+          bestFast,
+          bestFree,
+          bestSmart,
+          summary: parsed.summary || `Fast: ${bestFast} • Free: ${bestFree} • Smart: ${bestSmart}`,
+          analyzedBy: `Local ${localRes.model} ($0)`,
+        };
+      }
+    } catch {
+      // fall through to built-in capability scorer
     }
   }
 
@@ -965,6 +1010,7 @@ export async function queryExternalMainAgent(options: {
   prompt: string;
   imageBase64?: string;
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  extraMcpTools?: ExternalMcpToolDef[];
   toolExecutor?: (call: ExternalToolCall) => Promise<Record<string, unknown>>;
 }): Promise<{ text: string; model: string }> {
   const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
@@ -1121,6 +1167,14 @@ export async function queryExternalMainAgent(options: {
         },
       },
     },
+    ...(options.extraMcpTools || []).slice(0, 28).map((mt) => ({
+      type: 'function',
+      function: {
+        name: mt.qualifiedName,
+        description: mt.description,
+        parameters: mt.inputSchema || { type: 'object', properties: {} },
+      },
+    })),
   ];
 
   const messages: Array<Record<string, unknown>> = [
@@ -1222,8 +1276,19 @@ export async function queryExternalMainAgent(options: {
       content: firstMsg.content || '',
       tool_calls: firstMsg.tool_calls,
     });
-    for (const tc of firstMsg.tool_calls.slice(0, 4)) {
+    // Emit a matching role:'tool' response for EVERY tool_call_id so strict OpenAI/Anthropic APIs never HTTP 400!
+    for (let i = 0; i < firstMsg.tool_calls.length; i++) {
+      const tc = firstMsg.tool_calls[i];
+      const toolCallId = tc.id || `${tc.function?.name || 'tool'}_${i}`;
       const fnName = tc.function?.name || '';
+      if (i >= 4) {
+        messages.push({
+          role: 'tool',
+          tool_call_id: toolCallId,
+          content: JSON.stringify({ ok: false, note: 'Skipped (max 4 tool calls per turn).' }),
+        });
+        continue;
+      }
       let parsedArgs: Record<string, unknown> = {};
       try {
         parsedArgs = JSON.parse(tc.function?.arguments || '{}');
@@ -1231,13 +1296,13 @@ export async function queryExternalMainAgent(options: {
         parsedArgs = {};
       }
       const toolOut = await options.toolExecutor({
-        id: tc.id || fnName,
+        id: toolCallId,
         name: fnName,
         args: parsedArgs,
       });
       messages.push({
         role: 'tool',
-        tool_call_id: tc.id || fnName,
+        tool_call_id: toolCallId,
         content: JSON.stringify(toolOut),
       });
     }

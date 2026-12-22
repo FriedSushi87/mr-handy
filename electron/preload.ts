@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 export type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
 export type ApprovalDecision = 'approve' | 'auto' | 'cancel';
@@ -6,11 +6,13 @@ export type ApprovalDecision = 'approve' | 'auto' | 'cancel';
 const api = {
   // Window layout, dragging & frameless custom resize
   setViewMode: (mode: WindowViewMode) => ipcRenderer.invoke('window:set-view-mode', mode),
+  setOrbExtraHeight: (extraPx: number) => ipcRenderer.send('window:set-orb-extra-height', extraPx),
   moveWindowBy: (dx: number, dy: number) => ipcRenderer.send('window:move-by', { dx, dy }),
   resizeWindowBy: (dw: number, dh: number) => ipcRenderer.send('window:resize-by', { dw, dh }),
   commitWindowSize: () => ipcRenderer.send('window:commit-size'),
   minimizeToTray: () => ipcRenderer.invoke('window:hide'),
   quitApp: () => ipcRenderer.invoke('app:quit'),
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
 
   // Settings, Hotkeys, Displays, History, Diagnostics & Setup Wizard
   getSettings: () => ipcRenderer.invoke('settings:get'),
@@ -54,11 +56,71 @@ const api = {
     ipcRenderer.invoke('live:resolve-approval', { id, decision }),
   askDeepThinkerDirect: (question: string) => ipcRenderer.invoke('ai:deep-think', question),
 
-  // Offline local voice & Qwen4 + direct tools
+  // Offline local voice & Qwen4 + Piper Offline Neural TTS + MCP Hub + File Drop
   offlineTranscribePcm: (base64Pcm16k: string) =>
     ipcRenderer.invoke('offline:transcribe-pcm', base64Pcm16k),
-  synthesizeNeuralTts: (payload: { text: string; voice?: string }) =>
+  synthesizeNeuralTts: (payload: { text: string; voice?: string; engine?: string }) =>
     ipcRenderer.invoke('tts:synthesize', payload),
+  getPiperVoiceStatus: () => ipcRenderer.invoke('tts:piper-status'),
+  downloadPiperVoice: () => ipcRenderer.invoke('tts:piper-download'),
+  onPiperDownloadProgress: (cb: (p: Record<string, unknown>) => void) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e: Electron.IpcRendererEvent, p: Record<string, unknown>) => cb(p);
+    ipcRenderer.on('tts:piper-progress', handler);
+    return () => ipcRenderer.removeListener('tts:piper-progress', handler);
+  },
+  listMcpServers: () => ipcRenderer.invoke('mcp:list-status'),
+  reconnectMcpServers: () => ipcRenderer.invoke('mcp:reconnect'),
+  getAndroidStatus: () => ipcRenderer.invoke('android:status'),
+  connectAndroidWireless: (payload: { address: string; pairingCode?: string; pairAddress?: string }) =>
+    ipcRenderer.invoke('android:connect-wireless', payload),
+  toggleAndroidMcp: (enable: boolean) => ipcRenderer.invoke('android:toggle-mcp', Boolean(enable)),
+  getCompanionStatus: () => ipcRenderer.invoke('companion:status'),
+  setCompanionEnabled: (enable: boolean) => ipcRenderer.invoke('companion:set-enabled', Boolean(enable)),
+  setCompanionShareKeys: (enable: boolean) => ipcRenderer.invoke('companion:set-share-keys', Boolean(enable)),
+  setCompanionNamedTunnel: (payload: { token: string; hostname: string }) =>
+    ipcRenderer.invoke('companion:set-named-tunnel', payload),
+  sendFileToPhone: (filePath: string) => ipcRenderer.invoke('companion:send-file-to-phone', filePath),
+  pickFileForChat: () => ipcRenderer.invoke('files:pick-file'),
+  savePastedFile: (payload: { filename: string; dataBase64: string }) =>
+    ipcRenderer.invoke('files:save-pasted', payload),
+  generateCompanionPairCode: () => ipcRenderer.invoke('companion:pair-code'),
+  revokeCompanionDevice: (deviceId: string) => ipcRenderer.invoke('companion:revoke', deviceId),
+  startCompanionTunnel: () => ipcRenderer.invoke('companion:tunnel-start'),
+  stopCompanionTunnel: () => ipcRenderer.invoke('companion:tunnel-stop'),
+  onCompanionUpdated: (cb: (status: Record<string, unknown>) => void) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e: Electron.IpcRendererEvent, st: Record<string, unknown>) => cb(st);
+    ipcRenderer.on('companion:updated', handler);
+    return () => ipcRenderer.removeListener('companion:updated', handler);
+  },
+  onCompanionChatSynced: (cb: (entries: Array<Record<string, unknown>>) => void) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e: Electron.IpcRendererEvent, list: Array<Record<string, unknown>>) => cb(list);
+    ipcRenderer.on('companion:chat-synced', handler);
+    return () => ipcRenderer.removeListener('companion:chat-synced', handler);
+  },
+  onCompanionFileReceived: (cb: (info: Record<string, unknown>) => void) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e: Electron.IpcRendererEvent, info: Record<string, unknown>) => cb(info);
+    ipcRenderer.on('companion:file-received', handler);
+    return () => ipcRenderer.removeListener('companion:file-received', handler);
+  },
+  onMcpUpdated: (cb: (list: Array<Record<string, unknown>>) => void) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e: Electron.IpcRendererEvent, list: Array<Record<string, unknown>>) => cb(list);
+    ipcRenderer.on('mcp:updated', handler);
+    return () => ipcRenderer.removeListener('mcp:updated', handler);
+  },
+  analyzeDroppedFile: (payload: { filePath: string; instruction?: string }) =>
+    ipcRenderer.invoke('files:analyze-dropped', payload),
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch {
+      return '';
+    }
+  },
   askOfflineLocal: (payload: {
     prompt: string;
     includeScreen?: boolean;

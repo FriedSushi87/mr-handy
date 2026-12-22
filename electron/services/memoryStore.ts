@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileAsync } from './atomicStore';
 
 export type MemoryCategory = 'preference' | 'project' | 'note';
 export type MemoryStatus = 'confirmed' | 'suggested';
@@ -24,12 +25,18 @@ export interface MemoryEntry {
   updatedAt: number;
 }
 
+function escapeMdCell(s: string): string {
+  return String(s || '')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ')
+    .trim();
+}
+
 /**
  * Structured, file-backed persistent memory for Mr. Handy.
- * - Persists JSON (`memories.json`) for clean expandable UI cards (title -> expand -> edit/delete)
- * - Mirrors a human-readable Markdown file (`memory.md`) in the same folder
- * - Produces a compact, token-budgeted digest (<=900 chars) injected into Gemini Live & Local Qwen4
- *   so short-lived chat contexts stay cheap & fast while key preferences/projects persist.
+ * - Isolated JSON loading (`memories.json` and `profile.json` never wipe each other)
+ * - Atomic async persistence mirrored to `memory.md`
+ * - Protects confirmed preferences/projects from being evicted by unapproved suggestions
  */
 export class MemoryStore extends EventEmitter {
   private dirPath: string;
@@ -45,9 +52,9 @@ export class MemoryStore extends EventEmitter {
     editor: '',
   };
 
-  constructor() {
+  constructor(customDir?: string) {
     super();
-    this.dirPath = path.join(app.getPath('userData'), 'memory');
+    this.dirPath = customDir || path.join(app.getPath('userData'), 'memory');
     this.jsonPath = path.join(this.dirPath, 'memories.json');
     this.profilePath = path.join(this.dirPath, 'profile.json');
     this.mdPath = path.join(this.dirPath, 'memory.md');
@@ -66,6 +73,12 @@ export class MemoryStore extends EventEmitter {
   private load(): void {
     try {
       fs.mkdirSync(this.dirPath, { recursive: true });
+    } catch {
+      // ignore
+    }
+
+    // Isolated load #1: memories.json
+    try {
       if (fs.existsSync(this.jsonPath)) {
         const parsed = JSON.parse(fs.readFileSync(this.jsonPath, 'utf8'));
         if (Array.isArray(parsed)) {
@@ -82,6 +95,12 @@ export class MemoryStore extends EventEmitter {
             }));
         }
       }
+    } catch {
+      this.items = [];
+    }
+
+    // Isolated load #2: profile.json (corrupt profile NEVER wipes memories!)
+    try {
       if (fs.existsSync(this.profilePath)) {
         const p = JSON.parse(fs.readFileSync(this.profilePath, 'utf8'));
         if (p && typeof p === 'object') {
@@ -94,43 +113,46 @@ export class MemoryStore extends EventEmitter {
           };
         }
       }
-
-      // Auto-hydrate empty User Profile defaults from existing confirmed memories (e.g. Location, Browser, Music)
-      let hydrated = false;
-      for (const m of this.items) {
-        if (m.status !== 'confirmed') continue;
-        const lowT = m.title.toLowerCase();
-        if (!this.profile.location && /\b(location|city|where i live|hometown)\b/.test(lowT)) {
-          const cleanLoc = m.details
-            .replace(/^user\s+(?:is\s+located\s+in|lives\s+in)\s+/i, '')
-            .replace(/\.$/, '')
-            .trim();
-          if (cleanLoc) {
-            this.profile.location = cleanLoc.slice(0, 80);
-            hydrated = true;
-          }
-        }
-        if (!this.profile.browser && /\b(browser)\b/.test(lowT)) {
-          const bMatch = m.details.match(/\b(Firefox|Chrome|Edge|Brave|Arc|Opera|Vivaldi)\b/i);
-          if (bMatch) {
-            this.profile.browser = bMatch[1];
-            hydrated = true;
-          }
-        }
-        if (!this.profile.musicService && /\b(music|spotify|streaming)\b/.test(lowT)) {
-          const mMatch = m.details.match(/\b(Spotify|YouTube Music|YouTube|Apple Music|Amazon Music)\b/i);
-          if (mMatch) {
-            this.profile.musicService = mMatch[1];
-            hydrated = true;
-          }
-        }
-      }
-      if (hydrated) {
-        this.save();
-      }
     } catch {
-      this.items = [];
+      // Keep default profile
     }
+
+    if (this.hydrateProfileFromItems()) {
+      this.save();
+    }
+  }
+
+  private hydrateProfileFromItems(): boolean {
+    let hydrated = false;
+    for (const m of this.items) {
+      if (m.status !== 'confirmed' || m.category !== 'preference') continue;
+      const lowT = m.title.toLowerCase();
+      if (!this.profile.location && /^(?:user\s+|my\s+)?(?:location|city|hometown|weather location)$/i.test(lowT)) {
+        const cleanLoc = m.details
+          .replace(/^user\s+(?:is\s+located\s+in|lives\s+in)\s+/i, '')
+          .replace(/\.$/, '')
+          .trim();
+        if (cleanLoc) {
+          this.profile.location = cleanLoc.slice(0, 80);
+          hydrated = true;
+        }
+      }
+      if (!this.profile.browser && /^(?:preferred\s+|default\s+|my\s+)?browser$/i.test(lowT)) {
+        const bMatch = m.details.match(/\b(Firefox|Chrome|Edge|Brave|Arc|Opera|Vivaldi)\b/i);
+        if (bMatch) {
+          this.profile.browser = bMatch[1];
+          hydrated = true;
+        }
+      }
+      if (!this.profile.musicService && /^(?:preferred\s+|default\s+|my\s+)?(?:music|music service|streaming service)$/i.test(lowT)) {
+        const mMatch = m.details.match(/\b(Spotify|YouTube Music|YouTube|Apple Music|Amazon Music)\b/i);
+        if (mMatch) {
+          this.profile.musicService = mMatch[1];
+          hydrated = true;
+        }
+      }
+    }
+    return hydrated;
   }
 
   getProfile(): UserProfileDefaults {
@@ -149,55 +171,65 @@ export class MemoryStore extends EventEmitter {
     return this.getProfile();
   }
 
+  private trimItemsWithPriority(): void {
+    if (this.items.length <= 60) return;
+    // Always protect confirmed preferences/projects over unapproved suggestions & stale notes
+    const score = (m: MemoryEntry) => {
+      if (m.status === 'suggested') return 0;
+      if (m.category === 'preference') return 3;
+      if (m.category === 'project') return 2;
+      return 1;
+    };
+    this.items.sort((a, b) => {
+      const sDiff = score(b) - score(a);
+      return sDiff !== 0 ? sDiff : b.updatedAt - a.updatedAt;
+    });
+    this.items = this.items.slice(0, 60);
+  }
+
   private save(): void {
-    try {
-      fs.mkdirSync(this.dirPath, { recursive: true });
-      fs.writeFileSync(this.jsonPath, JSON.stringify(this.items, null, 2), 'utf8');
-      fs.writeFileSync(this.profilePath, JSON.stringify(this.profile, null, 2), 'utf8');
+    this.trimItemsWithPriority();
+    void atomicWriteFileAsync(this.jsonPath, JSON.stringify(this.items, null, 2));
+    void atomicWriteFileAsync(this.profilePath, JSON.stringify(this.profile, null, 2));
 
-      // Mirror human-readable Markdown file with compact User Profile table at top
-      const grouped: Record<MemoryCategory, MemoryEntry[]> = {
-        preference: [],
-        project: [],
-        note: [],
-      };
-      for (const item of this.items) {
-        if (item.status === 'suggested') continue;
-        grouped[item.category].push(item);
-      }
-
-      const sections: string[] = ['# Mr. Handy Persistent Memory\n'];
-      const profRows: string[] = [];
-      if (this.profile.location) profRows.push(`| Location | ${this.profile.location} |`);
-      if (this.profile.browser) profRows.push(`| Preferred Browser | ${this.profile.browser} |`);
-      if (this.profile.musicService) profRows.push(`| Music Service | ${this.profile.musicService} |`);
-      if (this.profile.units) profRows.push(`| Units | ${this.profile.units} |`);
-      if (this.profile.editor) profRows.push(`| Code Editor | ${this.profile.editor} |`);
-      if (profRows.length) {
-        sections.push('## User Profile & Defaults', '| Setting | Value |', '|---|---|', ...profRows, '');
-      }
-      const labels: Array<[MemoryCategory, string]> = [
-        ['preference', '## Preferences'],
-        ['project', '## Active Projects'],
-        ['note', '## Notes & Context'],
-      ];
-      for (const [cat, heading] of labels) {
-        if (!grouped[cat].length) continue;
-        sections.push(heading);
-        for (const m of grouped[cat]) {
-          sections.push(`- **${m.title}**: ${m.details}`);
-        }
-        sections.push('');
-      }
-      fs.writeFileSync(this.mdPath, sections.join('\n'), 'utf8');
-    } catch {
-      // ignore disk errors
+    const grouped: Record<MemoryCategory, MemoryEntry[]> = {
+      preference: [],
+      project: [],
+      note: [],
+    };
+    for (const item of this.items) {
+      if (item.status === 'suggested') continue;
+      grouped[item.category].push(item);
     }
+
+    const sections: string[] = ['# Mr. Handy Persistent Memory\n'];
+    const profRows: string[] = [];
+    if (this.profile.location) profRows.push(`| Location | ${escapeMdCell(this.profile.location)} |`);
+    if (this.profile.browser) profRows.push(`| Preferred Browser | ${escapeMdCell(this.profile.browser)} |`);
+    if (this.profile.musicService) profRows.push(`| Music Service | ${escapeMdCell(this.profile.musicService)} |`);
+    if (this.profile.units) profRows.push(`| Units | ${escapeMdCell(this.profile.units)} |`);
+    if (this.profile.editor) profRows.push(`| Code Editor | ${escapeMdCell(this.profile.editor)} |`);
+    if (profRows.length) {
+      sections.push('## User Profile & Defaults', '| Setting | Value |', '|---|---|', ...profRows, '');
+    }
+    const labels: Array<[MemoryCategory, string]> = [
+      ['preference', '## Preferences'],
+      ['project', '## Active Projects'],
+      ['note', '## Notes & Context'],
+    ];
+    for (const [cat, heading] of labels) {
+      if (!grouped[cat].length) continue;
+      sections.push(heading);
+      for (const m of grouped[cat]) {
+        sections.push(`- **${escapeMdCell(m.title)}**: ${escapeMdCell(m.details)}`);
+      }
+      sections.push('');
+    }
+    void atomicWriteFileAsync(this.mdPath, sections.join('\n'));
   }
 
   list(): MemoryEntry[] {
     return [...this.items].sort((a, b) => {
-      // Show pending suggestions at the top so user can approve/dismiss easily
       if (a.status !== b.status) return a.status === 'suggested' ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });
@@ -208,6 +240,7 @@ export class MemoryStore extends EventEmitter {
     if (!found) return null;
     found.status = 'confirmed';
     found.updatedAt = Date.now();
+    this.hydrateProfileFromItems();
     this.save();
     this.emit('updated');
     return { ...found };
@@ -226,10 +259,11 @@ export class MemoryStore extends EventEmitter {
       input.category === 'preference' || input.category === 'project' ? input.category : 'note';
     const nextStatus: MemoryStatus = input.status === 'suggested' ? 'suggested' : 'confirmed';
 
-    // Auto-route common generic defaults into the compact User Profile table when confirmed
-    if (nextStatus === 'confirmed' && !input.id) {
+    // Route ONLY explicit preference defaults (strict exact title match) into User Profile
+    // so projects/notes like "NAS IP address" or "Browser extension" are NEVER hijacked!
+    if (nextStatus === 'confirmed' && !input.id && cat === 'preference') {
       const tLow = cleanTitle.toLowerCase();
-      if (/\b(location|city|hometown|address|zip)\b/.test(tLow)) {
+      if (/^(?:user\s+|my\s+)?(?:location|city|hometown|weather location|home location)$/i.test(tLow)) {
         this.profile.location = cleanDetails.slice(0, 80);
         this.save();
         this.emit('updated');
@@ -242,7 +276,7 @@ export class MemoryStore extends EventEmitter {
           updatedAt: Date.now(),
         };
       }
-      if (/\b(browser)\b/.test(tLow)) {
+      if (/^(?:preferred\s+|default\s+|my\s+)?browser$/i.test(tLow)) {
         this.profile.browser = cleanDetails.slice(0, 40);
         this.save();
         this.emit('updated');
@@ -255,7 +289,7 @@ export class MemoryStore extends EventEmitter {
           updatedAt: Date.now(),
         };
       }
-      if (/\b(music|spotify|streaming)\b/.test(tLow) && cat === 'preference') {
+      if (/^(?:preferred\s+|default\s+|my\s+)?(?:music|music service|streaming service)$/i.test(tLow)) {
         this.profile.musicService = cleanDetails.slice(0, 40);
         this.save();
         this.emit('updated');
@@ -298,9 +332,6 @@ export class MemoryStore extends EventEmitter {
       updatedAt: Date.now(),
     };
     this.items.unshift(created);
-    if (this.items.length > 60) {
-      this.items = this.items.slice(0, 60);
-    }
     this.save();
     this.emit('updated');
     return { ...created };
@@ -318,7 +349,6 @@ export class MemoryStore extends EventEmitter {
       this.emit('updated');
       return true;
     }
-    // Fallback partial title match ONLY when unambiguous (exactly 1 match) so we never wipe the wrong memory
     const matches = this.items.filter((m) => m.title.toLowerCase().includes(q));
     if (matches.length === 1) {
       this.items = this.items.filter((m) => m.id !== matches[0].id);
@@ -341,9 +371,69 @@ export class MemoryStore extends EventEmitter {
   }
 
   /**
-   * Compact, token-budgeted persistent memory digest injected at session boot.
-   * Keeps token cost tiny while retaining preferences & active projects after chat context expires.
+   * Bidirectional last-write-wins (LWW) merge for Android/Companion synchronization.
+   * Preserves local entries and updates/inserts incoming entries strictly when newer.
    */
+  mergeFromRemote(input: {
+    profile?: Partial<UserProfileDefaults>;
+    memories?: Array<Partial<MemoryEntry>>;
+  }): { mergedCount: number; profileUpdated: boolean } {
+    let profileUpdated = false;
+    if (input.profile && typeof input.profile === 'object') {
+      const fields: Array<keyof UserProfileDefaults> = ['location', 'browser', 'musicService', 'units', 'editor'];
+      for (const k of fields) {
+        const val = input.profile[k];
+        if (typeof val === 'string' && val.trim() && val.trim() !== this.profile[k]) {
+          this.profile[k] = val.trim().slice(0, k === 'location' ? 80 : 40);
+          profileUpdated = true;
+        }
+      }
+    }
+
+    let mergedCount = 0;
+    if (Array.isArray(input.memories)) {
+      for (const raw of input.memories.slice(0, 60)) {
+        if (!raw || typeof raw.title !== 'string' || !raw.title.trim()) continue;
+        const cleanTitle = raw.title.trim().slice(0, 90);
+        const cleanDetails = String(raw.details || '').trim().slice(0, 1200);
+        const cat: MemoryCategory =
+          raw.category === 'preference' || raw.category === 'project' ? raw.category : 'note';
+        const status: MemoryStatus = raw.status === 'suggested' ? 'suggested' : 'confirmed';
+        const updatedAt = Number(raw.updatedAt) || Date.now();
+        const existing =
+          (raw.id ? this.items.find((m) => m.id === raw.id) : undefined) ||
+          this.items.find((m) => m.title.toLowerCase() === cleanTitle.toLowerCase());
+
+        if (existing) {
+          if (updatedAt > existing.updatedAt) {
+            existing.title = cleanTitle;
+            existing.category = cat;
+            existing.details = cleanDetails;
+            if (status === 'confirmed') existing.status = 'confirmed';
+            existing.updatedAt = updatedAt;
+            mergedCount += 1;
+          }
+        } else {
+          this.items.unshift({
+            id: String(raw.id || crypto.randomUUID()),
+            title: cleanTitle,
+            category: cat,
+            details: cleanDetails,
+            status,
+            updatedAt,
+          });
+          mergedCount += 1;
+        }
+      }
+    }
+
+    if (mergedCount > 0 || profileUpdated) {
+      this.save();
+      this.emit('updated');
+    }
+    return { mergedCount, profileUpdated };
+  }
+
   buildCompactInjection(maxChars = 900): string {
     const lines: string[] = [];
     let used = 0;
@@ -361,7 +451,6 @@ export class MemoryStore extends EventEmitter {
     }
 
     const confirmed = this.items.filter((m) => m.status !== 'suggested');
-    // Prioritize preferences & projects first, then most recent notes
     const sorted = [...confirmed].sort((a, b) => {
       const rank = (c: MemoryCategory) => (c === 'preference' ? 0 : c === 'project' ? 1 : 2);
       const rDiff = rank(a.category) - rank(b.category);
@@ -369,6 +458,16 @@ export class MemoryStore extends EventEmitter {
     });
 
     for (const m of sorted) {
+      // Avoid duplicate injection if already represented in Profile table
+      const lowT = m.title.toLowerCase();
+      if (
+        m.category === 'preference' &&
+        ((this.profile.location && /^(?:user\s+|my\s+)?(?:location|city|hometown)$/i.test(lowT)) ||
+          (this.profile.browser && /^(?:preferred\s+|default\s+|my\s+)?browser$/i.test(lowT)) ||
+          (this.profile.musicService && /^(?:preferred\s+|default\s+|my\s+)?(?:music|music service)$/i.test(lowT)))
+      ) {
+        continue;
+      }
       const snippet = m.details.length > 140 ? `${m.details.slice(0, 137)}...` : m.details;
       const line = `- [${m.category}] ${m.title}: ${snippet}`;
       if (used + line.length + 1 > maxChars) continue;

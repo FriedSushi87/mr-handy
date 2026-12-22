@@ -2,6 +2,8 @@ import { app, safeStorage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { atomicWriteFileAsync, atomicWriteFileSync } from './atomicStore';
+import { McpServerConfig } from './mcpHub';
 
 export type AssistantMode = 'gemini-live' | 'external-api' | 'offline-local';
 export type AntigravityApproval = 'ask' | 'auto';
@@ -14,12 +16,13 @@ export type PauseTolerance = 'quick' | 'normal' | 'patient';
 export type AvatarStyle = 'mr-handy' | 'glass-orb';
 export type AvatarSize = 'small' | 'medium' | 'large';
 export type VoiceBrevity = 'classic' | 'terse';
+export type OfflineTtsEngine = 'auto' | 'edge' | 'piper' | 'sapi';
 
 export interface VoiceRoutine {
   id: string;
   name: string;
   trigger: string;
-  steps: string[]; // e.g. ["open steam", "open discord", "volume up"]
+  steps: string[]; // e.g. ["open steam", "open discord", "volume 60", "ask: summarize top news"]
 }
 
 export interface AuraSettings {
@@ -63,14 +66,18 @@ export interface AuraSettings {
   autoDownloadUpdates: boolean;
   saveChatHistory: boolean;
   lmStudioBaseUrl: string;
-  lmStudioModel: string;
+  lmStudioFastModel: string; // Fast everyday voice/chat local model (e.g. qwen3-4b / qwen3-8b)
+  lmStudioModel: string; // Heavy coding/builder/vision local model (e.g. qwen/qwen4-35b-a3b)
   ollamaBaseUrl: string;
   antigravityCommand: string;
   antigravityApproval: AntigravityApproval;
   mouseGrabAbort: boolean;
   offlineVoiceName: string;
+  offlineTtsEngine: OfflineTtsEngine;
+  focusSafePopups: boolean;
   vadSensitivity: number;
   voiceRoutines: VoiceRoutine[];
+  mcpServers: McpServerConfig[];
   orbX?: number;
   orbY?: number;
   panelWidth?: number;
@@ -138,7 +145,7 @@ const DEFAULT_SETTINGS: AuraSettings = {
   geminiThinkingLevel: 'low',
   preferHighPrecisionImage: false,
   desktopAgentModel: 'gemini-4-neon',
-  deepThinkerModel: 'gemini-4-carbon',
+  deepThinkerModel: 'auto',
   micDeviceId: '',
   monitorMode: 'cursor',
   launchAtStartup: false,
@@ -146,19 +153,22 @@ const DEFAULT_SETTINGS: AuraSettings = {
   autoDownloadUpdates: false,
   saveChatHistory: true,
   lmStudioBaseUrl: 'http://127.0.0.1:1234/v1',
+  lmStudioFastModel: '',
   lmStudioModel: 'qwen/qwen4-35b-a3b',
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   antigravityCommand: 'agy',
   antigravityApproval: 'ask',
   mouseGrabAbort: true,
   offlineVoiceName: '',
+  offlineTtsEngine: 'auto',
+  focusSafePopups: true,
   vadSensitivity: 0.018,
   voiceRoutines: [
     {
       id: 'routine-gaming',
       name: 'Gaming Mode',
       trigger: 'gaming mode',
-      steps: ['open steam', 'open discord', 'volume up'],
+      steps: ['open steam', 'open discord', 'volume 65'],
     },
     {
       id: 'routine-morning',
@@ -173,14 +183,79 @@ const DEFAULT_SETTINGS: AuraSettings = {
       steps: ['pause music', 'timer 25 minutes focus'],
     },
   ],
+  mcpServers: [],
   panelWidth: 520,
   panelHeight: 690,
 };
+
+const VALID_MODES = new Set<AssistantMode>(['gemini-live', 'external-api', 'offline-local']);
+const VALID_VOICE_MODES = new Set<VoiceInputMode>(['ptt', 'handsfree']);
+const VALID_PAUSE = new Set<PauseTolerance>(['quick', 'normal', 'patient']);
+const VALID_THEMES = new Set<ThemePreset>(['nebula', 'emerald', 'solar', 'crimson', 'slate']);
+const VALID_AVATAR_STYLES = new Set<AvatarStyle>(['mr-handy', 'glass-orb']);
+const VALID_AVATAR_SIZES = new Set<AvatarSize>(['small', 'medium', 'large']);
+const VALID_BREVITY = new Set<VoiceBrevity>(['classic', 'terse']);
+const VALID_EXT_PROV = new Set<ExternalProvider>(['none', 'openrouter', 'openai', 'custom']);
+const VALID_DESKTOP_MODELS = new Set<DesktopAgentModel>(['gemini-4-neon', 'gemini-4-hydrogen']);
+const VALID_DEEP_MODELS = new Set<DeepThinkerModel>(['auto', 'gemini-4-carbon', 'gemini-4-neon', 'external']);
+const VALID_APPROVALS = new Set<AntigravityApproval>(['ask', 'auto']);
+const VALID_TTS_ENGINES = new Set<OfflineTtsEngine>(['auto', 'edge', 'piper', 'sapi']);
+
+function sanitizeUrl(val: unknown, fallback: string): string {
+  const s = String(val || '').trim();
+  if (/^https?:\/\/[a-zA-Z0-9._:-]+(\/.*)?$/i.test(s)) return s.slice(0, 260);
+  return fallback;
+}
+
+function sanitizeRoutines(raw: unknown): VoiceRoutine[] {
+  if (!Array.isArray(raw)) return DEFAULT_SETTINGS.voiceRoutines;
+  return raw
+    .slice(0, 25)
+    .filter((r) => r && typeof r === 'object')
+    .map((r: Record<string, unknown>, idx) => ({
+      id: String(r.id || `routine-${Date.now()}-${idx}`).slice(0, 60),
+      name: String(r.name || 'Routine').trim().slice(0, 60) || 'Routine',
+      trigger: String(r.trigger || r.name || '').trim().toLowerCase().slice(0, 80),
+      steps: Array.isArray(r.steps)
+        ? r.steps.map((s) => String(s || '').trim().slice(0, 200)).filter(Boolean).slice(0, 10)
+        : [],
+    }))
+    .filter((r) => r.trigger && r.steps.length > 0);
+}
+
+function sanitizeMcpServers(raw: unknown): McpServerConfig[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 12)
+    .filter((s) => s && typeof s === 'object')
+    .map((s: Record<string, unknown>, idx) => {
+      const envObj: Record<string, string> = {};
+      if (s.env && typeof s.env === 'object' && !Array.isArray(s.env)) {
+        for (const [k, v] of Object.entries(s.env as Record<string, unknown>).slice(0, 20)) {
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+            envObj[k] = String(v ?? '').slice(0, 500);
+          }
+        }
+      }
+      return {
+        id: String(s.id || `mcp-${Date.now()}-${idx}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || `mcp-${idx}`,
+        name: String(s.name || 'MCP Server').trim().slice(0, 60) || 'MCP Server',
+        command: String(s.command || '').trim().slice(0, 260),
+        args: Array.isArray(s.args)
+          ? s.args.map((a) => String(a ?? '').slice(0, 260)).slice(0, 24)
+          : [],
+        env: Object.keys(envObj).length ? envObj : undefined,
+        enabled: s.enabled !== false,
+      };
+    })
+    .filter((s) => Boolean(s.command));
+}
 
 export class SettingsStore {
   private filePath: string;
   private historyPath: string;
   private settings: AuraSettings;
+  private dragSaveTimer: NodeJS.Timeout | null = null;
 
   constructor() {
     const dir = app.getPath('userData');
@@ -189,22 +264,22 @@ export class SettingsStore {
     this.historyPath = path.join(dir, 'mr-handy-history.json');
 
     // Migrate non-secret preferences from earlier aura-assistant settings if present.
-    // Note: Do NOT copy geminiApiKeyEncrypted because Electron safeStorage encrypts per app userData Local State.
     const legacyPath = path.join(app.getPath('appData'), 'aura-assistant', 'aura-settings.json');
     if (!fs.existsSync(this.filePath) && fs.existsSync(legacyPath)) {
       try {
         const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
         delete legacy.geminiApiKeyEncrypted;
+        delete legacy.externalApiKeyEncrypted;
         const migrated: AuraSettings = {
           ...DEFAULT_SETTINGS,
           ...legacy,
-          setupCompleted: false, // Prompt once so user can paste their Gemini API key for Mr. Handy
+          setupCompleted: false,
           avatarStyle: 'mr-handy',
           geminiVoice: 'Charon',
           geminiAccent: 'en-GB',
           customPersona: DEFAULT_PERSONA,
         };
-        fs.writeFileSync(this.filePath, JSON.stringify(migrated, null, 2), 'utf8');
+        atomicWriteFileSync(this.filePath, JSON.stringify(migrated, null, 2));
       } catch {
         // ignore migration error
       }
@@ -222,6 +297,8 @@ export class SettingsStore {
           merged.imageSaveDir = DEFAULT_SAVE_DIR;
         }
         if (!merged.customPersona) merged.customPersona = DEFAULT_PERSONA;
+        merged.voiceRoutines = sanitizeRoutines(merged.voiceRoutines);
+        merged.mcpServers = sanitizeMcpServers(merged.mcpServers);
         return merged;
       }
     } catch {
@@ -230,8 +307,27 @@ export class SettingsStore {
     return { ...DEFAULT_SETTINGS };
   }
 
-  private save(): void {
-    fs.writeFileSync(this.filePath, JSON.stringify(this.settings, null, 2), 'utf8');
+  private save(asyncWrite = false): void {
+    const json = JSON.stringify(this.settings, null, 2);
+    if (asyncWrite) {
+      void atomicWriteFileAsync(this.filePath, json);
+    } else {
+      atomicWriteFileSync(this.filePath, json);
+    }
+  }
+
+  /**
+   * Debounced async save for high-frequency orb drag coordinates so window movement stays silky smooth.
+   */
+  updateOrbPosition(x: number, y: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    this.settings.orbX = Math.round(x);
+    this.settings.orbY = Math.round(y);
+    if (this.dragSaveTimer) clearTimeout(this.dragSaveTimer);
+    this.dragSaveTimer = setTimeout(() => {
+      this.dragSaveTimer = null;
+      this.save(true);
+    }, 300);
   }
 
   getRaw(): AuraSettings {
@@ -245,7 +341,11 @@ export class SettingsStore {
     const stored = this.settings.geminiApiKeyEncrypted;
     if (!stored) return '';
     try {
-      if (stored.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
+      if (stored.startsWith('enc:')) {
+        if (!safeStorage.isEncryptionAvailable()) {
+          // NEVER leak raw DPAPI ciphertext as a live API key header!
+          return '';
+        }
         const buf = Buffer.from(stored.slice(4), 'base64');
         return safeStorage.decryptString(buf).trim();
       }
@@ -254,18 +354,21 @@ export class SettingsStore {
       }
       return stored.trim();
     } catch {
-      // Clear undecryptable stale ciphertext (e.g. copied from another app profile)
-      delete this.settings.geminiApiKeyEncrypted;
-      this.save();
+      // Back up undecryptable key instead of silently destroying user data
+      try {
+        atomicWriteFileSync(`${this.filePath}.keybak`, stored);
+      } catch {
+        // ignore
+      }
       return '';
     }
   }
 
-  setGeminiApiKey(apiKey: string): void {
+  setGeminiApiKey(apiKey: string, skipSave = false): void {
     const trimmed = apiKey.trim();
     if (!trimmed) {
       delete this.settings.geminiApiKeyEncrypted;
-      this.save();
+      if (!skipSave) this.save();
       return;
     }
     if (safeStorage.isEncryptionAvailable()) {
@@ -274,14 +377,17 @@ export class SettingsStore {
     } else {
       this.settings.geminiApiKeyEncrypted = `plain:${trimmed}`;
     }
-    this.save();
+    if (!skipSave) this.save();
   }
 
   getExternalApiKey(): string {
     const stored = this.settings.externalApiKeyEncrypted;
     if (!stored) return '';
     try {
-      if (stored.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
+      if (stored.startsWith('enc:')) {
+        if (!safeStorage.isEncryptionAvailable()) {
+          return '';
+        }
         const buf = Buffer.from(stored.slice(4), 'base64');
         return safeStorage.decryptString(buf).trim();
       }
@@ -290,17 +396,15 @@ export class SettingsStore {
       }
       return stored.trim();
     } catch {
-      delete this.settings.externalApiKeyEncrypted;
-      this.save();
       return '';
     }
   }
 
-  setExternalApiKey(apiKey: string): void {
+  setExternalApiKey(apiKey: string, skipSave = false): void {
     const trimmed = apiKey.trim();
     if (!trimmed) {
       delete this.settings.externalApiKeyEncrypted;
-      this.save();
+      if (!skipSave) this.save();
       return;
     }
     if (safeStorage.isEncryptionAvailable()) {
@@ -309,24 +413,155 @@ export class SettingsStore {
     } else {
       this.settings.externalApiKeyEncrypted = `plain:${trimmed}`;
     }
-    this.save();
+    if (!skipSave) this.save();
   }
 
-  update(
-    patch: Partial<Omit<AuraSettings, 'geminiApiKeyEncrypted' | 'externalApiKeyEncrypted'>> & {
-      geminiApiKey?: string;
-      externalApiKey?: string;
+  /**
+   * Schema-validated settings update (prevents arbitrary property injection from renderer IPC).
+   */
+  update(patch: Record<string, unknown>): PublicSettings {
+    if (!patch || typeof patch !== 'object') return this.getPublic();
+    const s = this.settings;
+
+    if (typeof patch.geminiApiKey === 'string') this.setGeminiApiKey(patch.geminiApiKey, true);
+    if (typeof patch.externalApiKey === 'string') this.setExternalApiKey(patch.externalApiKey, true);
+
+    if (typeof patch.setupCompleted === 'boolean') s.setupCompleted = patch.setupCompleted;
+    if (typeof patch.mode === 'string' && VALID_MODES.has(patch.mode as AssistantMode)) {
+      s.mode = patch.mode as AssistantMode;
     }
-  ): PublicSettings {
-    const { geminiApiKey, externalApiKey, ...rest } = patch;
-    if (typeof geminiApiKey === 'string') {
-      this.setGeminiApiKey(geminiApiKey);
+    if (typeof patch.voiceInputMode === 'string' && VALID_VOICE_MODES.has(patch.voiceInputMode as VoiceInputMode)) {
+      s.voiceInputMode = patch.voiceInputMode as VoiceInputMode;
     }
-    if (typeof externalApiKey === 'string') {
-      this.setExternalApiKey(externalApiKey);
+    if (typeof patch.pauseTolerance === 'string' && VALID_PAUSE.has(patch.pauseTolerance as PauseTolerance)) {
+      s.pauseTolerance = patch.pauseTolerance as PauseTolerance;
     }
-    this.settings = { ...this.settings, ...rest };
-    this.save();
+    if (typeof patch.pttHotkey === 'string' && patch.pttHotkey.trim().length > 0 && patch.pttHotkey.length <= 64) {
+      s.pttHotkey = patch.pttHotkey.trim();
+    }
+    if (typeof patch.avatarStyle === 'string' && VALID_AVATAR_STYLES.has(patch.avatarStyle as AvatarStyle)) {
+      s.avatarStyle = patch.avatarStyle as AvatarStyle;
+    }
+    if (typeof patch.avatarSize === 'string' && VALID_AVATAR_SIZES.has(patch.avatarSize as AvatarSize)) {
+      s.avatarSize = patch.avatarSize as AvatarSize;
+    }
+    if (typeof patch.theme === 'string' && VALID_THEMES.has(patch.theme as ThemePreset)) {
+      s.theme = patch.theme as ThemePreset;
+    }
+    if (typeof patch.panelOpacity === 'number' && Number.isFinite(patch.panelOpacity)) {
+      s.panelOpacity = Math.max(80, Math.min(100, Math.round(patch.panelOpacity)));
+    }
+    if (typeof patch.imageSaveDir === 'string' && patch.imageSaveDir.trim()) {
+      s.imageSaveDir = patch.imageSaveDir.trim().slice(0, 260);
+    }
+    if (typeof patch.mediaAutoCollapseSec === 'number' && Number.isFinite(patch.mediaAutoCollapseSec)) {
+      s.mediaAutoCollapseSec = Math.max(0, Math.min(60, Math.round(patch.mediaAutoCollapseSec)));
+    }
+    if (typeof patch.externalProvider === 'string' && VALID_EXT_PROV.has(patch.externalProvider as ExternalProvider)) {
+      s.externalProvider = patch.externalProvider as ExternalProvider;
+    }
+    if (typeof patch.externalBaseUrl === 'string') {
+      s.externalBaseUrl = sanitizeUrl(patch.externalBaseUrl, s.externalBaseUrl);
+    }
+    if (typeof patch.externalFastModel === 'string') {
+      s.externalFastModel = patch.externalFastModel.trim().slice(0, 120) || 'openrouter/free';
+    }
+    if (typeof patch.externalModel === 'string') {
+      s.externalModel = patch.externalModel.trim().slice(0, 120) || 'anthropic/claude-sonnet-4';
+    }
+    if (typeof patch.externalAutoRoute === 'boolean') s.externalAutoRoute = patch.externalAutoRoute;
+    if (typeof patch.wakeWordEnabled === 'boolean') s.wakeWordEnabled = patch.wakeWordEnabled;
+    if (typeof patch.wakeWordPhrase === 'string') {
+      s.wakeWordPhrase = patch.wakeWordPhrase.trim().slice(0, 60) || 'Hey Handy';
+    }
+    if (typeof patch.wakeWordSensitivity === 'number' && Number.isFinite(patch.wakeWordSensitivity)) {
+      s.wakeWordSensitivity = Math.max(0.5, Math.min(0.96, patch.wakeWordSensitivity));
+    }
+    if (typeof patch.localQwenWebSearch === 'boolean') s.localQwenWebSearch = patch.localQwenWebSearch;
+    if (typeof patch.smartEyeDiff === 'boolean') s.smartEyeDiff = patch.smartEyeDiff;
+    if (typeof patch.activeAppContext === 'boolean') s.activeAppContext = patch.activeAppContext;
+    if (typeof patch.geminiVoice === 'string' && patch.geminiVoice.trim()) {
+      s.geminiVoice = patch.geminiVoice.trim().slice(0, 40);
+    }
+    if (typeof patch.geminiAccent === 'string' && patch.geminiAccent.trim()) {
+      s.geminiAccent = patch.geminiAccent.trim().slice(0, 20);
+    }
+    if (typeof patch.voiceBrevity === 'string' && VALID_BREVITY.has(patch.voiceBrevity as VoiceBrevity)) {
+      s.voiceBrevity = patch.voiceBrevity as VoiceBrevity;
+    }
+    if (typeof patch.memoryAutoInject === 'boolean') s.memoryAutoInject = patch.memoryAutoInject;
+    if (typeof patch.customPersona === 'string') {
+      s.customPersona = patch.customPersona.trim().slice(0, 1600) || DEFAULT_PERSONA;
+    }
+    if (
+      patch.geminiThinkingLevel === 'minimal' ||
+      patch.geminiThinkingLevel === 'low' ||
+      patch.geminiThinkingLevel === 'medium'
+    ) {
+      s.geminiThinkingLevel = patch.geminiThinkingLevel;
+    }
+    if (typeof patch.preferHighPrecisionImage === 'boolean') {
+      s.preferHighPrecisionImage = patch.preferHighPrecisionImage;
+    }
+    if (
+      typeof patch.desktopAgentModel === 'string' &&
+      VALID_DESKTOP_MODELS.has(patch.desktopAgentModel as DesktopAgentModel)
+    ) {
+      s.desktopAgentModel = patch.desktopAgentModel as DesktopAgentModel;
+    }
+    if (
+      typeof patch.deepThinkerModel === 'string' &&
+      VALID_DEEP_MODELS.has(patch.deepThinkerModel as DeepThinkerModel)
+    ) {
+      s.deepThinkerModel = patch.deepThinkerModel as DeepThinkerModel;
+    }
+    if (typeof patch.micDeviceId === 'string') s.micDeviceId = patch.micDeviceId.slice(0, 160);
+    if (typeof patch.monitorMode === 'string' && patch.monitorMode.trim()) {
+      s.monitorMode = patch.monitorMode.trim().slice(0, 40);
+    }
+    if (typeof patch.launchAtStartup === 'boolean') s.launchAtStartup = patch.launchAtStartup;
+    if (typeof patch.autoCheckUpdates === 'boolean') s.autoCheckUpdates = patch.autoCheckUpdates;
+    if (typeof patch.autoDownloadUpdates === 'boolean') s.autoDownloadUpdates = patch.autoDownloadUpdates;
+    if (typeof patch.saveChatHistory === 'boolean') s.saveChatHistory = patch.saveChatHistory;
+    if (typeof patch.lmStudioBaseUrl === 'string') {
+      s.lmStudioBaseUrl = sanitizeUrl(patch.lmStudioBaseUrl, s.lmStudioBaseUrl);
+    }
+    if (typeof patch.lmStudioFastModel === 'string') {
+      s.lmStudioFastModel = patch.lmStudioFastModel.trim().slice(0, 140);
+    }
+    if (typeof patch.lmStudioModel === 'string') {
+      s.lmStudioModel = patch.lmStudioModel.trim().slice(0, 140) || 'qwen/qwen4-35b-a3b';
+    }
+    if (typeof patch.ollamaBaseUrl === 'string') {
+      s.ollamaBaseUrl = sanitizeUrl(patch.ollamaBaseUrl, s.ollamaBaseUrl);
+    }
+    if (
+      typeof patch.antigravityApproval === 'string' &&
+      VALID_APPROVALS.has(patch.antigravityApproval as AntigravityApproval)
+    ) {
+      s.antigravityApproval = patch.antigravityApproval as AntigravityApproval;
+    }
+    if (typeof patch.mouseGrabAbort === 'boolean') s.mouseGrabAbort = patch.mouseGrabAbort;
+    if (typeof patch.offlineVoiceName === 'string') s.offlineVoiceName = patch.offlineVoiceName.slice(0, 120);
+    if (typeof patch.offlineTtsEngine === 'string' && VALID_TTS_ENGINES.has(patch.offlineTtsEngine as OfflineTtsEngine)) {
+      s.offlineTtsEngine = patch.offlineTtsEngine as OfflineTtsEngine;
+    }
+    if (typeof patch.focusSafePopups === 'boolean') s.focusSafePopups = patch.focusSafePopups;
+    if (typeof patch.vadSensitivity === 'number' && Number.isFinite(patch.vadSensitivity)) {
+      s.vadSensitivity = Math.max(0.004, Math.min(0.15, patch.vadSensitivity));
+    }
+    if (Array.isArray(patch.voiceRoutines)) s.voiceRoutines = sanitizeRoutines(patch.voiceRoutines);
+    if (Array.isArray(patch.mcpServers)) s.mcpServers = sanitizeMcpServers(patch.mcpServers);
+    if (typeof patch.orbX === 'number' && Number.isFinite(patch.orbX)) s.orbX = Math.round(patch.orbX);
+    if (typeof patch.orbY === 'number' && Number.isFinite(patch.orbY)) s.orbY = Math.round(patch.orbY);
+    if (typeof patch.panelWidth === 'number' && Number.isFinite(patch.panelWidth)) {
+      s.panelWidth = Math.max(410, Math.min(1400, Math.round(patch.panelWidth)));
+    }
+    if (typeof patch.panelHeight === 'number' && Number.isFinite(patch.panelHeight)) {
+      s.panelHeight = Math.max(500, Math.min(1100, Math.round(patch.panelHeight)));
+    }
+
+    this.save(false);
     return this.getPublic();
   }
 
@@ -351,7 +586,7 @@ export class SettingsStore {
     };
   }
 
-  // Persistent Chat History (text + links only so file stays tiny and instant)
+  // Persistent Chat History (compact async atomic write so chat never stalls the main thread)
   loadHistory(): PersistedChatEntry[] {
     if (!this.settings.saveChatHistory) return [];
     try {
@@ -367,11 +602,47 @@ export class SettingsStore {
 
   saveHistory(entries: PersistedChatEntry[]): void {
     if (!this.settings.saveChatHistory) return;
-    try {
-      fs.writeFileSync(this.historyPath, JSON.stringify(entries.slice(-80), null, 2), 'utf8');
-    } catch {
-      // ignore
+    if (!Array.isArray(entries)) return;
+    void atomicWriteFileAsync(this.historyPath, JSON.stringify(entries.slice(-80)));
+  }
+
+  mergeRemoteHistory(
+    incoming: Array<{ id?: string; role: string; text: string; source?: string; timestamp?: number }>
+  ): PersistedChatEntry[] {
+    const existing = this.loadHistory();
+    const seen = new Set<string>();
+    const combined: PersistedChatEntry[] = [];
+    const makeKey = (role: string, text: string, ts: number) =>
+      `${role}|${text.trim().slice(0, 120)}|${Math.round(ts / 5000)}`;
+
+    for (const e of existing) {
+      const ts = typeof e.timestamp === 'number' ? e.timestamp : Date.now();
+      const k = makeKey(e.role, e.text || '', ts);
+      if (!seen.has(k) && (e.text || '').trim()) {
+        seen.add(k);
+        combined.push({ ...e, timestamp: ts });
+      }
     }
+    for (const r of incoming || []) {
+      const role = r.role === 'user' || r.role === 'assistant' || r.role === 'system' ? r.role : 'assistant';
+      const txt = String(r.text || '').trim();
+      if (!txt) continue;
+      const ts = typeof r.timestamp === 'number' && Number.isFinite(r.timestamp) ? r.timestamp : Date.now();
+      const k = makeKey(role, txt, ts);
+      if (!seen.has(k)) {
+        seen.add(k);
+        combined.push({
+          role,
+          text: txt.slice(0, 8000),
+          source: r.source ? String(r.source).slice(0, 80) : undefined,
+          timestamp: ts,
+        });
+      }
+    }
+    combined.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    const trimmed = combined.slice(-80);
+    this.saveHistory(trimmed);
+    return trimmed;
   }
 
   clearHistory(): void {

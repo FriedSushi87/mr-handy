@@ -1,8 +1,10 @@
 import { app, Notification } from 'electron';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { atomicWriteFileAsync } from './atomicStore';
 import { askDeepThinker, searchLiveWeb } from './mediaAndSearch';
 import { queryLocalLmStudio, searchDuckDuckGoFree, searchSlickdealsFree } from './router';
 import { SettingsStore } from './settingsStore';
@@ -29,8 +31,24 @@ export interface BackgroundAgentRecord {
   remainingMs?: number; // saved when a reminder is paused
   runCount: number;
   lastSummary?: string;
+  lastDigest?: string; // normalized hash of prior watcher output for diff-aware notifications
   lastSources?: Array<{ title: string; url: string }>;
   lastError?: string;
+}
+
+function digestWatcherContent(text: string, sources: Array<{ title: string; url: string }>): string {
+  const normText = String(text || '')
+    .toLowerCase()
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b/gi, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .slice(0, 600);
+  const srcKey = sources
+    .slice(0, 5)
+    .map((s) => s.url)
+    .sort()
+    .join('|');
+  return crypto.createHash('sha1').update(`${normText}::${srcKey}`).digest('hex').slice(0, 16);
 }
 
 /**
@@ -44,6 +62,7 @@ export class BackgroundAgentManager extends EventEmitter {
   private agents: BackgroundAgentRecord[] = [];
   private timers = new Map<string, NodeJS.Timeout>();
   private inFlight = new Set<string>();
+  private localQueue: Promise<void> = Promise.resolve();
 
   constructor(settingsStore: SettingsStore) {
     super();
@@ -74,7 +93,8 @@ export class BackgroundAgentManager extends EventEmitter {
         if (a.status === 'error') a.lastError = 'App restarted while running';
       }
       if (a.kind === 'watcher' && a.status === 'scheduled') {
-        this.scheduleWatcher(a);
+        const remaining = a.nextRunAt ? Math.max(5000, a.nextRunAt - now) : undefined;
+        this.scheduleWatcher(a, remaining);
       } else if (a.kind === 'reminder' && a.status === 'scheduled' && a.nextRunAt) {
         const remainingMs = Math.max(2000, a.nextRunAt - now);
         this.scheduleReminderTimer(a, remainingMs);
@@ -84,11 +104,9 @@ export class BackgroundAgentManager extends EventEmitter {
   }
 
   private save(): void {
-    try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.agents.slice(0, 50), null, 2), 'utf8');
-    } catch {
-      // ignore
-    }
+    // Strip heavy artifactHtml from persisted JSON (kept cleanly on disk at artifactPath)
+    const compact = this.agents.slice(0, 50).map(({ artifactHtml: _omit, ...rest }) => rest);
+    void atomicWriteFileAsync(this.filePath, JSON.stringify(compact, null, 2));
   }
 
   private emitUpdated(): void {
@@ -97,7 +115,9 @@ export class BackgroundAgentManager extends EventEmitter {
   }
 
   list(): BackgroundAgentRecord[] {
-    return [...this.agents].sort((a, b) => b.createdAt - a.createdAt);
+    return this.agents
+      .map(({ artifactHtml: _omit, ...rest }) => rest as BackgroundAgentRecord)
+      .sort((a, b) => b.createdAt - a.createdAt);
   }
 
   create(input: {
@@ -154,6 +174,10 @@ export class BackgroundAgentManager extends EventEmitter {
 
     this.agents.unshift(record);
     if (this.agents.length > 50) {
+      const evicted = this.agents.slice(50);
+      for (const e of evicted) {
+        this.clearTimer(e.id);
+      }
       this.agents = this.agents.slice(0, 50);
     }
     this.emitUpdated();
@@ -180,18 +204,27 @@ export class BackgroundAgentManager extends EventEmitter {
     }
   }
 
-  private scheduleWatcher(record: BackgroundAgentRecord): void {
+  private scheduleWatcher(record: BackgroundAgentRecord, customDelayMs?: number): void {
     this.clearTimer(record.id);
-    const ms = Math.max(60_000, Math.round((record.intervalMinutes || 30) * 60_000));
-    record.nextRunAt = Date.now() + ms;
-    const handle = setInterval(() => {
+    const intervalMs = Math.max(60_000, Math.round((record.intervalMinutes || 30) * 60_000));
+    const delayMs = customDelayMs !== undefined ? Math.max(5000, customDelayMs) : intervalMs;
+    record.nextRunAt = Date.now() + delayMs;
+    const handle = setTimeout(() => {
+      this.timers.delete(record.id);
       const current = this.agents.find((x) => x.id === record.id);
-      if (!current || current.status === 'paused' || current.status === 'running' || this.inFlight.has(record.id)) {
+      if (!current || current.status === 'paused') return;
+      if (current.status === 'running' || this.inFlight.has(record.id)) {
+        this.scheduleWatcher(current);
         return;
       }
-      current.nextRunAt = Date.now() + ms;
-      void this.executeAgent(record.id);
-    }, ms);
+      void this.executeAgent(record.id).finally(() => {
+        const after = this.agents.find((x) => x.id === record.id);
+        if (after && after.status !== 'paused') {
+          this.scheduleWatcher(after);
+          this.save();
+        }
+      });
+    }, delayMs);
     this.timers.set(record.id, handle);
   }
 
@@ -237,7 +270,10 @@ export class BackgroundAgentManager extends EventEmitter {
       });
       return found;
     }
-    await this.executeAgent(id);
+    if (found.status === 'paused') {
+      found.status = found.kind === 'watcher' ? 'scheduled' : 'running';
+    }
+    await this.executeAgent(id, true);
     return this.agents.find((a) => a.id === id) || null;
   }
 
@@ -273,13 +309,13 @@ export class BackgroundAgentManager extends EventEmitter {
   }
 
   /**
-   * Escalates a finished/weak worker to Gemini 4 Carbon and re-runs it in the background.
+   * Escalates a finished/weak worker (never reminders) to Gemini 4 Carbon (or External Smart) and re-runs it.
    */
   retrySmarter(id?: string, feedback?: string): BackgroundAgentRecord | null {
     const target = id
-      ? this.agents.find((a) => a.id === id)
-      : this.agents.find((a) => a.status === 'completed' || a.status === 'error');
-    if (!target) return null;
+      ? this.agents.find((a) => a.id === id && a.kind !== 'reminder')
+      : this.agents.find((a) => a.kind !== 'reminder' && (a.status === 'completed' || a.status === 'error'));
+    if (!target || this.inFlight.has(target.id)) return null;
 
     target.useLocalQwen = false;
     target.modelOverride = 'gemini-4-carbon';
@@ -289,7 +325,7 @@ export class BackgroundAgentManager extends EventEmitter {
     target.status = 'running';
     target.lastError = undefined;
     this.emitUpdated();
-    void this.executeAgent(target.id);
+    void this.executeAgent(target.id, true);
     return target;
   }
 
@@ -314,10 +350,24 @@ export class BackgroundAgentManager extends EventEmitter {
     }
   }
 
-  private async executeAgent(id: string): Promise<void> {
+  private async runSerializedLocal<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.localQueue;
+    let release!: () => void;
+    this.localQueue = new Promise<void>((r) => {
+      release = r;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async executeAgent(id: string, forceManual = false): Promise<void> {
     if (this.inFlight.has(id)) return;
     const agent = this.agents.find((a) => a.id === id);
-    if (!agent || agent.status === 'paused') return;
+    if (!agent || (!forceManual && agent.status === 'paused')) return;
 
     this.inFlight.add(id);
     agent.status = 'running';
@@ -328,7 +378,9 @@ export class BackgroundAgentManager extends EventEmitter {
     const apiKey = this.settingsStore.getGeminiApiKey();
     const extKey = this.settingsStore.getExternalApiKey();
     const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+    const forceSmarterCloud = Boolean(agent.modelOverride && (apiKey || hasExt));
     const preferExternal = hasExt && (settings.mode === 'external-api' || !apiKey);
+    const useLocal = !forceSmarterCloud && (agent.useLocalQwen || settings.mode === 'offline-local' || (!apiKey && !hasExt));
 
     try {
       let answer = '';
@@ -340,12 +392,14 @@ export class BackgroundAgentManager extends EventEmitter {
       if (agent.kind === 'builder') {
         const buildPrompt = `You are Mr. Handy's autonomous Builder Subagent (running in the background while the Talker keeps conversing).\nTask: ${agent.prompt}\n\nOutput:\n1. A 1-2 sentence summary of what you built.\n2. If this is a visual widget, dashboard, calculator, game, or interactive app, provide ONE complete self-contained \`\`\`html ... \`\`\` block (dark modern theme, inline CSS & JS, zero external CDN links).\n3. If this is a script/utility, provide ONE complete fenced code block (\`\`\`python / \`\`\`js / \`\`\`powershell).`;
 
-        if (agent.useLocalQwen || settings.mode === 'offline-local' || (!apiKey && !hasExt)) {
-          const qwenRes = await queryLocalLmStudio({
-            prompt: buildPrompt,
-            baseUrl: settings.lmStudioBaseUrl,
-            model: settings.lmStudioModel,
-          });
+        if (useLocal) {
+          const qwenRes = await this.runSerializedLocal(() =>
+            queryLocalLmStudio({
+              prompt: buildPrompt,
+              baseUrl: settings.lmStudioBaseUrl,
+              model: settings.lmStudioModel,
+            })
+          );
           answer = qwenRes.text;
           modelUsed = `Local ${qwenRes.model || settings.lmStudioModel || 'Qwen4'}`;
           this.emit('metric', { type: 'qwen', amount: 1 });
@@ -368,8 +422,8 @@ export class BackgroundAgentManager extends EventEmitter {
           this.emit('metric', { type: 'deep-think', amount: 1 });
         }
 
-        // Save built code/widget artifact cleanly to ~/Documents/MrHandy-Builds
-        const fence = answer.match(/```(\w+)?\s*\n([\s\S]*?)```/);
+        // Save built code/widget artifact cleanly to ~/Documents/MrHandy-Builds (supports languages like c++, html, ts)
+        const fence = answer.match(/```([a-zA-Z0-9_+#.-]+)?\s*\n([\s\S]*)\n```/);
         if (fence && fence[2]) {
           const lang = (fence[1] || 'html').toLowerCase();
           const code = fence[2].trim();
@@ -385,23 +439,26 @@ export class BackgroundAgentManager extends EventEmitter {
             ps1: 'ps1',
             json: 'json',
             css: 'css',
+            'c++': 'cpp',
+            cpp: 'cpp',
           };
           const ext = extMap[lang] || 'txt';
           const outDir = path.join(os.homedir(), 'Documents', 'MrHandy-Builds');
           fs.mkdirSync(outDir, { recursive: true });
-          const slug = agent.title
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, '')
-            .slice(0, 36) || 'widget';
-          artifactPath = path.join(outDir, `${slug}-${Date.now().toString().slice(-4)}.${ext}`);
-          fs.writeFileSync(artifactPath, code, 'utf8');
+          const slug =
+            agent.title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '')
+              .slice(0, 36) || 'widget';
+          artifactPath = path.join(outDir, `${slug}-${Date.now()}.${ext}`);
+          await fs.promises.writeFile(artifactPath, code, 'utf8');
           if (ext === 'html') {
             artifactHtml = code;
           }
-          answer = `${answer.replace(/```[\s\S]*?```/g, '').trim() || `Built ${agent.title}.`}\nSaved build artifact: ${artifactPath}`;
+          answer = `${answer.replace(/```[\s\S]*```/g, '').trim() || `Built ${agent.title}.`}\nSaved build artifact: ${artifactPath}`;
         }
-      } else if (agent.useLocalQwen || settings.mode === 'offline-local' || (!apiKey && !hasExt)) {
+      } else if (useLocal) {
         let localPrompt = agent.prompt;
         if (settings.localQwenWebSearch !== false) {
           try {
@@ -428,16 +485,19 @@ export class BackgroundAgentManager extends EventEmitter {
             // offline fallback cleanly
           }
         }
-        const qwenRes = await queryLocalLmStudio({
-          prompt: localPrompt,
-          baseUrl: settings.lmStudioBaseUrl,
-          model: settings.lmStudioModel,
-        });
+        const qwenRes = await this.runSerializedLocal(() =>
+          queryLocalLmStudio({
+            prompt: localPrompt,
+            baseUrl: settings.lmStudioBaseUrl,
+            model: settings.lmStudioModel,
+          })
+        );
         answer = qwenRes.text;
         modelUsed = `Local ${qwenRes.model || settings.lmStudioModel || 'Qwen4'}`;
         this.emit('metric', { type: 'qwen', amount: 1 });
       } else if (
         !preferExternal &&
+        !agent.modelOverride &&
         (agent.kind === 'watcher' ||
           /\b(price|deal|sale|news|latest|today|weather|score|stock|release|update|check online|search)\b/i.test(
             agent.prompt
@@ -453,7 +513,10 @@ export class BackgroundAgentManager extends EventEmitter {
         this.emit('metric', { type: 'search', amount: 1 });
       } else {
         let q = agent.prompt;
-        if (preferExternal && (agent.kind === 'watcher' || /\b(price|deal|sale|news|latest|today|weather|score|slickdeals)\b/i.test(agent.prompt))) {
+        if (
+          agent.kind === 'watcher' ||
+          /\b(price|deal|sale|news|latest|today|weather|score|slickdeals|release|search)\b/i.test(agent.prompt)
+        ) {
           try {
             const wantsDeals = /\b(deal|deals|discount|sale|clearance|slickdeals)\b/i.test(agent.prompt);
             const [ddg, sd] = await Promise.all([
@@ -485,31 +548,40 @@ export class BackgroundAgentManager extends EventEmitter {
         this.emit('metric', { type: 'deep-think', amount: 1 });
       }
 
-      // Guard: if the user paused or deleted this agent while async work was in flight, do NOT overwrite status or notify!
       const liveAgent = this.agents.find((a) => a.id === id);
       if (!liveAgent || liveAgent.status === 'paused') {
         return;
       }
 
+      const prevDigest = liveAgent.lastDigest;
+      const nextDigest = liveAgent.kind === 'watcher' ? digestWatcherContent(answer, sources) : undefined;
+      const watcherUnchanged =
+        liveAgent.kind === 'watcher' &&
+        !forceManual &&
+        liveAgent.runCount > 0 &&
+        Boolean(prevDigest && nextDigest && prevDigest === nextDigest);
+
       liveAgent.lastRunAt = Date.now();
       liveAgent.runCount += 1;
-      liveAgent.lastSummary = answer;
+      liveAgent.lastSummary = watcherUnchanged
+        ? `${answer}\n\n_(No new changes since last check)_`
+        : answer;
+      liveAgent.lastDigest = nextDigest;
       liveAgent.lastSources = sources;
       if (modelUsed) liveAgent.modelUsed = modelUsed;
       if (artifactPath) liveAgent.artifactPath = artifactPath;
-      if (artifactHtml) liveAgent.artifactHtml = artifactHtml;
       liveAgent.status = liveAgent.kind === 'watcher' ? 'scheduled' : 'completed';
-      if (liveAgent.kind === 'watcher') {
-        liveAgent.nextRunAt = Date.now() + Math.max(60_000, Math.round((liveAgent.intervalMinutes || 30) * 60_000));
-      }
       this.emitUpdated();
 
-      this.notifyDesktop(`Mr. Handy Agent: ${liveAgent.title}`, answer);
-      this.emit('completed', {
-        agent: liveAgent,
-        summary: answer,
-        sources,
-      });
+      // Diff-aware Watcher: stay quiet when nothing materially changed since the prior check!
+      if (!watcherUnchanged) {
+        this.notifyDesktop(`Mr. Handy Agent: ${liveAgent.title}`, answer);
+        this.emit('completed', {
+          agent: { ...liveAgent, artifactHtml },
+          summary: answer,
+          sources,
+        });
+      }
     } catch (err) {
       const liveAgent = this.agents.find((a) => a.id === id);
       if (!liveAgent || liveAgent.status === 'paused') {

@@ -58,6 +58,7 @@ class McpStdioClient {
   private pending = new Map<number, PendingReq>();
   private initialized = false;
   private cachedTools: McpToolDef[] = [];
+  private connectPromise: Promise<McpToolDef[]> | null = null;
 
   private resolveServerCommand(): { command: string; args: string[]; env: Record<string, string> } {
     const withFastArgs = (baseArgs: string[]): string[] => {
@@ -109,56 +110,82 @@ class McpStdioClient {
     if (this.initialized && this.proc && !this.proc.killed && this.cachedTools.length > 0) {
       return this.cachedTools;
     }
-    this.close();
+    if (this.connectPromise) return this.connectPromise;
 
-    const { command, args, env } = this.resolveServerCommand();
-    this.proc = spawn(command, args, {
-      env: { ...process.env, ...env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    this.connectPromise = (async () => {
+      this.close();
 
-    const rl = readline.createInterface({ input: this.proc.stdout, crlfDelay: Infinity });
-    rl.on('line', (line) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('{')) return;
-      try {
-        const msg = JSON.parse(trimmed) as { id?: number; result?: unknown; error?: { message?: string } };
-        if (typeof msg.id === 'number') {
-          const p = this.pending.get(msg.id);
-          if (p) {
-            clearTimeout(p.timer);
-            this.pending.delete(msg.id);
-            if (msg.error) p.reject(new Error(msg.error.message || 'MCP error'));
-            else p.resolve(msg.result);
+      const { command, args, env } = this.resolveServerCommand();
+      const spawned = spawn(command, args, {
+        env: { ...process.env, ...env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.proc = spawned;
+      spawned.stderr.resume();
+
+      const rl = readline.createInterface({ input: spawned.stdout, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        if (this.proc !== spawned) return;
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) return;
+        try {
+          const msg = JSON.parse(trimmed) as { id?: number; result?: unknown; error?: { message?: string } };
+          if (typeof msg.id === 'number') {
+            const p = this.pending.get(msg.id);
+            if (p) {
+              clearTimeout(p.timer);
+              this.pending.delete(msg.id);
+              if (msg.error) p.reject(new Error(msg.error.message || 'MCP error'));
+              else p.resolve(msg.result);
+            }
           }
+        } catch {
+          // ignore non-JSON log lines
         }
-      } catch {
-        // ignore non-JSON log lines
-      }
-    });
+      });
 
-    this.proc.on('exit', () => {
-      this.initialized = false;
-      for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
-        p.reject(new Error('windows-mcp process exited unexpectedly'));
-      }
-      this.pending.clear();
-    });
+      spawned.on('error', (err) => {
+        if (this.proc !== spawned) return;
+        this.initialized = false;
+        this.proc = null;
+        for (const [, p] of this.pending) {
+          clearTimeout(p.timer);
+          p.reject(new Error(`windows-mcp spawn error: ${err.message}`));
+        }
+        this.pending.clear();
+      });
 
-    await this.request('initialize', {
-      protocolVersion: '2024-11-05',
-      capabilities: {},
-      clientInfo: { name: 'aura-desktop-agent', version: '1.1.0' },
-    });
+      spawned.on('exit', () => {
+        if (this.proc !== spawned) return;
+        this.initialized = false;
+        this.proc = null;
+        for (const [, p] of this.pending) {
+          clearTimeout(p.timer);
+          p.reject(new Error('windows-mcp process exited unexpectedly'));
+        }
+        this.pending.clear();
+      });
 
-    this.notify('notifications/initialized', {});
+      await this.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'aura-desktop-agent', version: '1.2.0' },
+      });
 
-    const listRes = (await this.request('tools/list', {})) as { tools?: McpToolDef[] };
-    this.cachedTools = Array.isArray(listRes?.tools) ? listRes.tools : [];
-    this.initialized = true;
-    return this.cachedTools;
+      this.notify('notifications/initialized', {});
+
+      const listRes = (await this.request('tools/list', {})) as { tools?: McpToolDef[] };
+      this.cachedTools = Array.isArray(listRes?.tools) ? listRes.tools : [];
+      this.initialized = true;
+      return this.cachedTools;
+    })();
+
+    try {
+      return await this.connectPromise;
+    } finally {
+      this.connectPromise = null;
+    }
   }
 
   private notify(method: string, params: Record<string, unknown>) {
@@ -228,14 +255,31 @@ class McpStdioClient {
   close() {
     this.initialized = false;
     this.cachedTools = [];
-    if (this.proc && !this.proc.killed) {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error('windows-mcp closed'));
+    }
+    this.pending.clear();
+    const p = this.proc;
+    this.proc = null;
+    if (p) {
+      const pid = p.pid;
       try {
-        this.proc.kill();
+        p.kill();
       } catch {
         // ignore
       }
+      if (process.platform === 'win32' && pid) {
+        try {
+          spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          }).unref();
+        } catch {
+          // ignore
+        }
+      }
     }
-    this.proc = null;
   }
 }
 
@@ -297,6 +341,7 @@ const sharedMcpClient = new McpStdioClient();
 
 let activeRunActive = false;
 let activeAbortReason: string | null = null;
+let activeAbortController: AbortController | null = null;
 const activeSteeringQueue: string[] = [];
 
 export function isDesktopAgentRunning(): boolean {
@@ -313,6 +358,11 @@ export function steerDesktopAgent(instruction: string): boolean {
 export function abortDesktopAgent(reason = 'Stopped by user'): boolean {
   if (!activeRunActive) return false;
   activeAbortReason = reason;
+  try {
+    activeAbortController?.abort();
+  } catch {
+    // ignore
+  }
   return true;
 }
 
@@ -355,7 +405,14 @@ function pruneScreenshotHistory(contents: Array<Record<string, unknown>>, maxIma
 }
 
 const DESTRUCTIVE_PS_REGEX =
-  /\b(Format-Volume|Clear-Disk|Stop-Computer|Restart-Computer|Remove-Item\b[^\n]*(-Recurse|-Force)|rd\s+\/s|del\s+\/f\s+\/s|reg\s+delete\s+HKLM)\b/i;
+  /\b(Format-Volume|Clear-Disk|Stop-Computer|Restart-Computer|Remove-Item\b[^\n]*(-Recurse|-Force|-r\b|-fo\b)|(?:rm|ri|del|erase)\b[^\n]*(-Recurse|-Force|-r\b|-fo\b|\/s\b|\/f\b)|(?:rd|rmdir)\s+\/s|shutdown\s+\/[sr]|diskpart|bcdedit|reg\s+delete\s+HK(?:LM|CU)|Invoke-Expression|\biex\b|-EncodedCommand|-enc\b)/i;
+
+function isDestructivePowerShell(toolArgs: Record<string, unknown>): boolean {
+  const combined = [toolArgs.command, toolArgs.script, toolArgs.code]
+    .filter((v) => typeof v === 'string')
+    .join('\n');
+  return DESTRUCTIVE_PS_REGEX.test(combined);
+}
 
 const SENSITIVE_CLICK_REGEX =
   /\b(place order|buy now|complete purchase|confirm purchase|pay now|delete account|permanently delete|erase all|send email|send message)\b/i;
@@ -392,6 +449,7 @@ interface BatchStepArg {
   press_enter?: boolean;
   keys?: string;
   ms?: number;
+  allow_focus_change?: boolean;
 }
 
 const LOCAL_TURBO_TOOLS = [
@@ -432,6 +490,10 @@ const LOCAL_TURBO_TOOLS = [
               press_enter: { type: 'BOOLEAN', description: 'Press Enter right after pasting/typing.' },
               keys: { type: 'STRING', description: 'Hotkey like Ctrl+L, Ctrl+V, Enter, Alt+F4, Tab.' },
               ms: { type: 'INTEGER', description: 'Wait duration in ms (max 1000).' },
+              allow_focus_change: {
+                type: 'BOOLEAN',
+                description: 'Set true if this step intentionally opens a menu/popup/dialog so the Focus-Shift guardrail allows it.',
+              },
             },
             required: ['action'],
           },
@@ -463,12 +525,21 @@ async function executeLocalTurboTool(
     if (scan.windowRect && scan.windowRect.w > 0) {
       try {
         const allDisplays = screen.getAllDisplays();
-        const match = screen.getDisplayMatching({
-          x: scan.windowRect.x,
-          y: scan.windowRect.y,
-          width: scan.windowRect.w,
-          height: scan.windowRect.h,
-        });
+        const dipRect =
+          typeof screen.screenToDipRect === 'function'
+            ? screen.screenToDipRect(null, {
+                x: scan.windowRect.x,
+                y: scan.windowRect.y,
+                width: scan.windowRect.w,
+                height: scan.windowRect.h,
+              })
+            : {
+                x: scan.windowRect.x,
+                y: scan.windowRect.y,
+                width: scan.windowRect.w,
+                height: scan.windowRect.h,
+              };
+        const match = screen.getDisplayMatching(dipRect);
         const idx = Math.max(0, allDisplays.findIndex((d) => d.id === match.id));
         displayHint = ` | Display=[${idx}] (${match.bounds.x},${match.bounds.y} ${match.bounds.width}x${match.bounds.height})`;
       } catch {
@@ -489,7 +560,8 @@ async function executeLocalTurboTool(
     if (!steps.length) return { ok: false, output: 'No steps provided to BatchActions.' };
 
     const initialFg = await uiaWorker.getForegroundWindow();
-    const initialHwnd = initialFg.hwnd;
+    let expectedHwnd = initialFg.hwnd;
+    let expectedTitle = initialFg.title;
     const log: string[] = [];
 
     for (let i = 0; i < steps.length; i++) {
@@ -499,14 +571,19 @@ async function executeLocalTurboTool(
       }
 
       const st = steps[i];
-      // Focus-Shift Abort Guardrail: check foreground HWND before each step after step 0
-      if (i > 0 && initialHwnd && initialHwnd !== '0') {
+      const prevAllowedFocusChange = i > 0 && Boolean(steps[i - 1]?.allow_focus_change);
+      if (i > 0 && expectedHwnd && expectedHwnd !== '0') {
         const curFg = await uiaWorker.getForegroundWindow();
-        if (curFg.hwnd && curFg.hwnd !== '0' && curFg.hwnd !== initialHwnd) {
-          const msg = `Focus-Shift Guardrail triggered before step ${i + 1} (${st.action}): foreground window changed from "${initialFg.title}" to "${curFg.title}". Halted remaining steps safely.`;
-          onProgress?.(msg);
-          log.push(msg);
-          return { ok: false, output: log.join('\n') };
+        if (curFg.hwnd && curFg.hwnd !== '0' && curFg.hwnd !== expectedHwnd) {
+          if (prevAllowedFocusChange || st.allow_focus_change) {
+            expectedHwnd = curFg.hwnd;
+            expectedTitle = curFg.title;
+          } else {
+            const msg = `Focus-Shift Guardrail triggered before step ${i + 1} (${st.action}): foreground window changed from "${expectedTitle}" to "${curFg.title}". Halted remaining steps safely.`;
+            onProgress?.(msg);
+            log.push(msg);
+            return { ok: false, output: log.join('\n') };
+          }
         }
       }
 
@@ -532,16 +609,23 @@ async function executeLocalTurboTool(
           log.push(`Step ${i + 1}: ${preGate}`);
           return { ok: false, output: log.join('\n') };
         }
-        const matchRes = await uiaWorker.findAndClickByText(queryText, {
+        const found = await uiaWorker.findByText(queryText);
+        if (!found.ok || !found.matched) {
+          log.push(`Step ${i + 1}: ${found.error || 'click_text failed'}`);
+          return { ok: false, output: log.join('\n') };
+        }
+        const postGate = checkSensitiveClickGate(found.matched.name, userTask);
+        if (postGate) {
+          onProgress?.(postGate);
+          log.push(`Step ${i + 1}: ${postGate}`);
+          return { ok: false, output: log.join('\n') };
+        }
+        await uiaWorker.clickAt(found.matched.cx, found.matched.cy, {
           right: st.right,
           double: st.double,
         });
-        if (!matchRes.ok || !matchRes.matched) {
-          log.push(`Step ${i + 1}: ${matchRes.error || 'click_text failed'}`);
-          return { ok: false, output: log.join('\n') };
-        }
         log.push(
-          `Step ${i + 1}: Found & clicked "${matchRes.matched.name}" (${matchRes.matched.type}) at (${matchRes.matched.cx},${matchRes.matched.cy})`
+          `Step ${i + 1}: Found & clicked "${found.matched.name}" (${found.matched.type}) at (${found.matched.cx},${found.matched.cy})`
         );
       } else if (st.action === 'click_xy') {
         const x = Number(st.x);
@@ -629,8 +713,17 @@ export async function runDirectDesktopAgent(options: {
   mouseGrabAbort?: boolean;
   onProgress?: (msg: string) => void;
 }): Promise<DesktopAgentRunResult> {
+  if (activeRunActive) {
+    return {
+      status: 'error',
+      summary: 'Another desktop control task is already running. Wait for it to finish or double-tap Esc to stop it.',
+      tierUsed: 'Desktop Control Guard',
+      stepsExecuted: 0,
+    };
+  }
+
   const model =
-    options.preferredModel || (options.complexity === 'advanced' ? 'gemini-4-neon' : 'gemini-4-neon');
+    options.preferredModel || (options.complexity === 'advanced' ? 'gemini-4-neon' : 'gemini-4-hydrogen');
   const tierLabel =
     model === 'gemini-4-neon'
       ? 'Direct Windows-MCP • Gemini 4 Neon'
@@ -680,7 +773,10 @@ export async function runDirectDesktopAgent(options: {
     };
   }>);
 
-  const ai = new genaiMod.GoogleGenAI({ apiKey: options.apiKey });
+  const ai = new genaiMod.GoogleGenAI({
+    apiKey: options.apiKey,
+    httpOptions: { timeout: 45_000 },
+  });
 
   const dynamicSkills = loadRelevantMicroSkills(options.task);
   const contents: Array<Record<string, unknown>> = [
@@ -696,6 +792,7 @@ export async function runDirectDesktopAgent(options: {
 
   activeRunActive = true;
   activeAbortReason = null;
+  activeAbortController = new AbortController();
   activeSteeringQueue.length = 0;
 
   let stepsExecuted = 0;
@@ -721,6 +818,11 @@ export async function runDirectDesktopAgent(options: {
         const dist = Math.hypot(cur.x - origin.x, cur.y - origin.y);
         if (dist >= THRESHOLD_PX) {
           activeAbortReason = 'Mouse grabbed by user — you have control!';
+          try {
+            activeAbortController?.abort();
+          } catch {
+            // ignore
+          }
           options.onProgress?.('Paused: you grabbed the mouse!');
         }
       } catch {
@@ -769,18 +871,39 @@ export async function runDirectDesktopAgent(options: {
       startMouseWatch();
       let response;
       try {
-        response = await ai.models.generateContent({
-          model,
-          contents,
-          config: {
-            thinkingConfig: {
-              thinkingLevel: 'low',
-            },
-            systemInstruction:
-              'You are Mr. Handy’s ultra-fast Skydive-speed Windows desktop control agent (powered by windows-mcp). Prefer 1-step direct commands (PowerShell Start-Process for URLs/subreddits/search pages/Steam URIs, direct shortcuts, FileSystem) over slow multi-step clicking. Take screenshots only when clicking unknown UI. Immediately obey any [LIVE USER STEERING] updates and finish in the fewest steps possible.',
-            tools: [{ functionDeclarations }],
-          },
+        const abortPromise = new Promise<never>((_, reject) => {
+          if (activeAbortController?.signal.aborted) {
+            reject(new Error('ABORTED'));
+            return;
+          }
+          activeAbortController?.signal.addEventListener('abort', () => reject(new Error('ABORTED')), { once: true });
         });
+        response = await Promise.race([
+          ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              thinkingConfig: {
+                thinkingLevel: 'low',
+              },
+              systemInstruction:
+                'You are Mr. Handy’s ultra-fast Skydive-speed Windows desktop control agent (powered by windows-mcp). Prefer 1-step direct commands (PowerShell Start-Process for URLs/subreddits/search pages/Steam URIs, direct shortcuts, FileSystem) over slow multi-step clicking. Take screenshots only when clicking unknown UI. Immediately obey any [LIVE USER STEERING] updates and finish in the fewest steps possible.',
+              tools: [{ functionDeclarations }],
+            },
+          }),
+          abortPromise,
+        ]);
+      } catch (err) {
+        if (activeAbortReason) {
+          return {
+            status: 'aborted',
+            summary: activeAbortReason,
+            tierUsed: tierLabel,
+            stepsExecuted,
+            lastScreenshotDataUrl,
+          };
+        }
+        throw err;
       } finally {
         stopMouseWatch();
       }
@@ -876,7 +999,7 @@ export async function runDirectDesktopAgent(options: {
           }
 
           // Hard Destructive Action Guardrail for PowerShell
-          if (toolName === 'PowerShell' && DESTRUCTIVE_PS_REGEX.test(String(toolArgs.command || ''))) {
+          if (toolName === 'PowerShell' && isDestructivePowerShell(toolArgs)) {
             responseParts.push({
               functionResponse: {
                 name: toolName,
@@ -978,14 +1101,28 @@ export async function runDirectDesktopAgent(options: {
     stopMouseWatch();
     activeRunActive = false;
     activeAbortReason = null;
+    activeAbortController = null;
     activeSteeringQueue.length = 0;
   }
 }
 
+function toOpenAiSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(schema)) {
+    if (k === 'type' && typeof v === 'string') {
+      out[k] = v.toLowerCase();
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = toOpenAiSchema(v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 /**
  * Direct Windows-MCP Desktop Control powered by OpenRouter / OpenAI (Smart model) when Gemini
- * credits are depleted or External mode is active! Uses the same pre-warmed Windows-MCP client,
- * 140px mouse-grab emergency stop, and live voice steering.
+ * credits are depleted or External mode is active!
  */
 export async function runExternalDesktopAgent(options: {
   baseUrl: string;
@@ -995,6 +1132,15 @@ export async function runExternalDesktopAgent(options: {
   mouseGrabAbort?: boolean;
   onProgress?: (stepMessage: string) => void;
 }): Promise<DesktopAgentRunResult> {
+  if (activeRunActive) {
+    return {
+      status: 'error',
+      summary: 'Another desktop control task is already running. Wait or double-tap Esc to stop it.',
+      tierUsed: 'Desktop Control Guard',
+      stepsExecuted: 0,
+    };
+  }
+
   const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
   const model = (options.model?.trim() || 'anthropic/claude-sonnet-4').replace(/:batch$/i, '');
   const tierLabel = `Direct Windows-MCP • External (${model})`;
@@ -1005,35 +1151,54 @@ export async function runExternalDesktopAgent(options: {
     throw new Error('Windows-MCP connected but reported 0 tools.');
   }
 
-  const oaTools = mcpTools.map((t: McpToolDef) => ({
+  const oaTurboTools = LOCAL_TURBO_TOOLS.map((t) => ({
     type: 'function',
     function: {
       name: t.name,
-      description: t.description || `Windows desktop tool ${t.name}`,
-      parameters: (t.inputSchema as Record<string, unknown>) || { type: 'object', properties: {} },
+      description: t.description,
+      parameters: toOpenAiSchema(t.parameters as Record<string, unknown>),
     },
   }));
+  const oaTools = [
+    ...oaTurboTools,
+    ...mcpTools.map((t: McpToolDef) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 320),
+        parameters: (t.inputSchema as Record<string, unknown>) || { type: 'object', properties: {} },
+      },
+    })),
+  ];
 
   const dynamicSkills = loadRelevantMicroSkills(options.task);
   const messages: Array<Record<string, unknown>> = [
     {
       role: 'system',
-      content: `You are Mr. Handy's Windows Desktop Control agent. Use the Windows-MCP tools directly to complete the user's task quickly and safely. Prefer PowerShell/App shortcuts first, never execute destructive deletes or purchases without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}`,
+      content: `You are Mr. Handy's Windows Desktop Control agent. Prefer PowerShell/App shortcuts and UIA_Scan + BatchActions first, use Screenshot only when needed, never execute destructive deletes/purchases/sends without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}`,
     },
     { role: 'user', content: options.task },
   ];
 
   activeRunActive = true;
   activeAbortReason = null;
+  activeAbortController = new AbortController();
   activeSteeringQueue.length = 0;
   let stepsExecuted = 0;
   let lastScreenshotDataUrl: string | undefined;
   const runStartMs = Date.now();
   let mouseWatchTimer: NodeJS.Timeout | null = null;
 
+  const stopMouseWatch = () => {
+    if (mouseWatchTimer) {
+      clearInterval(mouseWatchTimer);
+      mouseWatchTimer = null;
+    }
+  };
+
   const startMouseWatch = () => {
     if (options.mouseGrabAbort === false) return;
-    if (mouseWatchTimer) clearInterval(mouseWatchTimer);
+    stopMouseWatch();
     const origin = screen.getCursorScreenPoint();
     mouseWatchTimer = setInterval(() => {
       if (activeAbortReason) return;
@@ -1041,6 +1206,11 @@ export async function runExternalDesktopAgent(options: {
         const cur = screen.getCursorScreenPoint();
         if (Math.hypot(cur.x - origin.x, cur.y - origin.y) >= 140) {
           activeAbortReason = 'Mouse grabbed by user — you have control!';
+          try {
+            activeAbortController?.abort();
+          } catch {
+            // ignore
+          }
           options.onProgress?.('Paused: you grabbed the mouse!');
         }
       } catch {
@@ -1075,19 +1245,42 @@ export async function runExternalDesktopAgent(options: {
         headers['X-Title'] = 'Mr. Handy Assistant';
       }
 
-      const res = await fetch(`${cleanUrl}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model,
-          messages,
-          tools: oaTools,
-          tool_choice: 'auto',
-          temperature: 0.2,
-          max_tokens: 1200,
-        }),
-        signal: AbortSignal.timeout(45_000),
-      });
+      startMouseWatch();
+      let res: Response;
+      try {
+        const timeoutId = setTimeout(() => activeAbortController?.abort(), 45_000);
+        try {
+          res = await fetch(`${cleanUrl}/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model,
+              messages,
+              tools: oaTools,
+              tool_choice: 'auto',
+              temperature: 0.2,
+              max_tokens: 1200,
+            }),
+            signal: activeAbortController?.signal,
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      } catch (err) {
+        if (activeAbortReason) {
+          return {
+            status: 'aborted',
+            summary: activeAbortReason,
+            tierUsed: tierLabel,
+            stepsExecuted,
+            lastScreenshotDataUrl,
+          };
+        }
+        throw err;
+      } finally {
+        stopMouseWatch();
+      }
+
       if (!res.ok) {
         throw new Error(`External Desktop Agent HTTP ${res.status}: ${(await res.text()).slice(0, 220)}`);
       }
@@ -1119,9 +1312,21 @@ export async function runExternalDesktopAgent(options: {
         tool_calls: calls,
       });
 
-      for (const tc of calls.slice(0, 4)) {
-        if (activeAbortReason) break;
+      let latestImageB64: string | null = null;
+      let tookShot = false;
+
+      for (let i = 0; i < calls.length; i++) {
+        const tc = calls[i];
+        const toolCallId = tc.id || `${tc.function?.name || 'tool'}_${i}`;
         const toolName = tc.function?.name || '';
+        if (activeAbortReason || i >= 4) {
+          messages.push({
+            role: 'tool',
+            tool_call_id: toolCallId,
+            content: activeAbortReason ? `ABORTED: ${activeAbortReason}` : 'Skipped (max 4 tools per turn).',
+          });
+          continue;
+        }
         let args: Record<string, unknown> = {};
         try {
           args = JSON.parse(tc.function?.arguments || '{}');
@@ -1130,26 +1335,76 @@ export async function runExternalDesktopAgent(options: {
         }
         stepsExecuted++;
         options.onProgress?.(`Step ${stepsExecuted}: ${toolName}(${JSON.stringify(args).slice(0, 70)})`);
+
         try {
-          if (mouseWatchTimer) clearInterval(mouseWatchTimer);
+          if (toolName === 'Wait') {
+            const capMs = Math.max(150, Math.min(1000, Math.round((Number(args.duration || args.seconds) || 1) * 1000)));
+            await waitUntilScreenStable(capMs);
+            messages.push({ role: 'tool', tool_call_id: toolCallId, content: `UI settled (${capMs}ms max).` });
+            continue;
+          }
+          if (toolName === 'Screenshot' && tookShot) {
+            messages.push({ role: 'tool', tool_call_id: toolCallId, content: 'Skipped duplicate Screenshot in same turn.' });
+            continue;
+          }
+          if (toolName === 'Screenshot') tookShot = true;
+
+          if (toolName === 'UIA_Scan' || toolName === 'BatchActions') {
+            const localRes = await executeLocalTurboTool(toolName, args, options.task, options.onProgress);
+            if (localRes.image) {
+              latestImageB64 = localRes.image.data;
+              lastScreenshotDataUrl = `data:${localRes.image.mimeType};base64,${localRes.image.data}`;
+            }
+            messages.push({ role: 'tool', tool_call_id: toolCallId, content: localRes.output.slice(0, 5000) });
+            continue;
+          }
+
+          if (toolName === 'PowerShell' && isDestructivePowerShell(args)) {
+            messages.push({
+              role: 'tool',
+              tool_call_id: toolCallId,
+              content: 'Blocked by Safety Guardrail: destructive PowerShell command requires explicit user confirmation.',
+            });
+            continue;
+          }
+
           const out = await sharedMcpClient.callTool(toolName, args);
-          startMouseWatch();
           if (out.images.length) {
             const img = compressMcpImageToJpeg(out.images[0]);
+            latestImageB64 = img.data;
             lastScreenshotDataUrl = `data:${img.mimeType};base64,${img.data}`;
           }
           messages.push({
             role: 'tool',
-            tool_call_id: tc.id || toolName,
-            content: (out.text || 'OK').slice(0, 3500),
+            tool_call_id: toolCallId,
+            content: (out.text || 'OK').slice(0, 4000),
           });
         } catch (err) {
           messages.push({
             role: 'tool',
-            tool_call_id: tc.id || toolName,
+            tool_call_id: toolCallId,
             content: `ERROR: ${String((err as Error)?.message || err)}`,
           });
         }
+      }
+
+      if (latestImageB64 && !activeAbortReason) {
+        let kept = 0;
+        for (let mIdx = messages.length - 1; mIdx >= 0; mIdx--) {
+          if (Array.isArray(messages[mIdx].content)) {
+            kept++;
+            if (kept >= 2) {
+              messages[mIdx].content = '[Earlier screenshot pruned to keep latency low]';
+            }
+          }
+        }
+        messages.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Here is the updated desktop screenshot after your action. Continue or finish.' },
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${latestImageB64}` } },
+          ],
+        });
       }
     }
 
@@ -1162,9 +1417,10 @@ export async function runExternalDesktopAgent(options: {
       lastScreenshotDataUrl,
     };
   } finally {
-    if (mouseWatchTimer) clearInterval(mouseWatchTimer);
+    stopMouseWatch();
     activeRunActive = false;
     activeAbortReason = null;
+    activeAbortController = null;
     activeSteeringQueue.length = 0;
   }
 }

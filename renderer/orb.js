@@ -1,10 +1,14 @@
 /**
- * Mr. Handy Animated Floating Robot & Fluid Glass Orb Renderer (60fps HTML5 Canvas)
- * - Activity animations:
+ * Mr. Handy Animated Floating Robot & Fluid Glass Orb Renderer (deltaTime-normalized HTML5 Canvas)
+ * - Activity animations (supported on BOTH Mr. Handy & Fluid Glass Orb):
  *     thinking  -> orbiting violet/gold thought orbs + rotating gear ring
- *     searching -> sweeping translucent cyan radar cone from left scanner arm
- *     painting  -> swirling rainbow/golden prism sparkles around robot
- *     acting    -> energetic gesturing arms + warm amber orbital ring
+ *     searching -> sweeping translucent cyan radar cone / ring
+ *     painting  -> swirling rainbow/golden prism sparkles
+ *     acting    -> energetic gesturing arms / warm amber orbital ring
+ * - Performance optimizations:
+ *     - deltaTime normalized (120Hz/144Hz/240Hz monitors run at the exact same speed as 60Hz)
+ *     - pause() / resume() support when hidden or viewing Settings/Popups
+ *     - 30fps calm-idle throttle & cached static chrome gradients
  * - 3 Fun Interactive Butler Emotes (`triggerFunEmote()`):
  *     0: Joyful 360° barrel-roll spin + thruster sparkle burst
  *     1: Polite British gentleman bow + arm flourish + friendly center-eye wink
@@ -58,6 +62,7 @@
       this.time = 0;
       this.emote = null; // { kind: 'spin'|'bow'|'wave', startMs, durationMs }
       this.lastEmoteIdx = -1;
+      this.workerSprites = [];
       this.cur = {
         c1: [...PALETTES.idle.c1],
         c2: [...PALETTES.idle.c2],
@@ -65,6 +70,17 @@
         glow: [...PALETTES.idle.glow],
       };
       this.rafId = null;
+      this.paused = false;
+      this.lastTs = 0;
+      this.lastIdleDrawTs = 0;
+
+      // Cached static metallic body gradient (constant in robot local space)
+      this.cachedBodyGrad = this.ctx.createRadialGradient(-16, -18, 6, 0, 2, 45 * 1.15);
+      this.cachedBodyGrad.addColorStop(0, '#f5fbff');
+      this.cachedBodyGrad.addColorStop(0.35, '#c6d6e4');
+      this.cachedBodyGrad.addColorStop(0.75, '#728599');
+      this.cachedBodyGrad.addColorStop(1, '#394859');
+
       this.start();
     }
 
@@ -92,6 +108,21 @@
       this.workerSprites = Array.isArray(workers) ? workers.slice(0, 4) : [];
     }
 
+    pause() {
+      this.paused = true;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+
+    resume() {
+      if (!this.paused && this.rafId !== null) return;
+      this.paused = false;
+      this.lastTs = performance.now();
+      this.start();
+    }
+
     renderWorkerSprites() {
       const list = this.workerSprites;
       if (!list || !list.length) return;
@@ -114,7 +145,6 @@
             : [56, 189, 248]
           : [251, 191, 36];
 
-        // Soft glow halo
         const glow = ctx.createRadialGradient(x, y, 2, x, y, 16);
         glow.addColorStop(0, rgba(color, isRunning ? 0.65 : 0.35));
         glow.addColorStop(1, 'rgba(0,0,0,0)');
@@ -123,7 +153,6 @@
         ctx.arc(x, y, 16, 0, Math.PI * 2);
         ctx.fill();
 
-        // Tiny thruster flicker underneath
         if (isRunning) {
           const flame = 5 + Math.sin(this.time * 14 + idx) * 2.5;
           ctx.fillStyle = rgba(color, 0.85);
@@ -135,7 +164,6 @@
           ctx.fill();
         }
 
-        // Mini chrome drone body
         ctx.fillStyle = '#e2e8f0';
         ctx.beginPath();
         ctx.arc(x, y, 7, 0, Math.PI * 2);
@@ -144,7 +172,6 @@
         ctx.lineWidth = 1.6;
         ctx.stroke();
 
-        // Glowing eye dot
         ctx.fillStyle = rgba(color, 1);
         ctx.beginPath();
         ctx.arc(x + Math.cos(angle) * 2, y - 1, 2.3, 0, Math.PI * 2);
@@ -152,9 +179,6 @@
       });
     }
 
-    /**
-     * Triggers 1 of 3 fun interactive butler animations (cycles randomly without repeating twice in a row)
-     */
     triggerFunEmote() {
       const kinds = ['spin', 'bow', 'wave'];
       let idx = Math.floor(Math.random() * kinds.length);
@@ -179,30 +203,53 @@
     }
 
     start() {
-      const tick = () => {
-        this.render();
+      if (this.rafId !== null) return;
+      this.lastTs = performance.now();
+      const tick = (now) => {
+        if (this.paused) {
+          this.rafId = null;
+          return;
+        }
+        const isCalmIdle =
+          (this.state === 'idle' || this.state === 'offline') &&
+          this.smoothAudio < 0.02 &&
+          this.targetAudio < 0.02 &&
+          !this.emote &&
+          (!this.workerSprites || this.workerSprites.length === 0);
+
+        // Throttle calm idle to ~30fps to reduce desktop GPU usage
+        if (!isCalmIdle || now - this.lastIdleDrawTs >= 32) {
+          const dtFrames = Math.min(3.0, Math.max(0.2, ((now - this.lastTs) / 1000) * 60));
+          this.lastTs = now;
+          this.lastIdleDrawTs = now;
+          this.render(dtFrames);
+        }
         this.rafId = requestAnimationFrame(tick);
       };
       this.rafId = requestAnimationFrame(tick);
     }
 
-    render() {
+    render(dtFrames = 1) {
       const palette = PALETTES[this.state] || PALETTES.idle;
-      lerpColor(this.cur.c1, palette.c1, 0.08);
-      lerpColor(this.cur.c2, palette.c2, 0.08);
-      lerpColor(this.cur.c3, palette.c3, 0.08);
-      lerpColor(this.cur.glow, palette.glow, 0.08);
+      const colorStep = Math.min(1, 0.08 * dtFrames);
+      lerpColor(this.cur.c1, palette.c1, colorStep);
+      lerpColor(this.cur.c2, palette.c2, colorStep);
+      lerpColor(this.cur.c3, palette.c3, colorStep);
+      lerpColor(this.cur.glow, palette.glow, colorStep);
 
-      const rate = this.targetAudio > this.smoothAudio ? 0.34 : 0.14;
+      const rate = Math.min(1, (this.targetAudio > this.smoothAudio ? 0.34 : 0.14) * dtFrames);
       this.smoothAudio = lerp(this.smoothAudio, this.targetAudio, rate);
 
       const speed =
-        this.state === 'thinking' || this.state === 'acting' || this.state === 'searching' || this.state === 'painting'
+        this.state === 'thinking' ||
+        this.state === 'acting' ||
+        this.state === 'searching' ||
+        this.state === 'painting'
           ? 0.068
           : this.state === 'speaking' || this.state === 'listening'
           ? 0.045 + this.smoothAudio * 0.08
           : 0.028;
-      this.time += speed;
+      this.time += speed * dtFrames;
 
       if (this.style === 'glass-orb') {
         this.renderGlassOrb();
@@ -231,19 +278,16 @@
       if (emote) {
         const s = Math.sin(emote.t * Math.PI);
         if (emote.kind === 'spin') {
-          // Joyful 360° barrel roll with ease-in-out
           const eased = emote.t < 0.5 ? 2 * emote.t * emote.t : 1 - Math.pow(-2 * emote.t + 2, 2) / 2;
           emoteRot = eased * Math.PI * 2;
           emoteOffsetY = -s * 12;
           emoteScale = 1 + s * 0.06;
         } else if (emote.kind === 'bow') {
-          // Polite British gentleman bow + arm flourish + wink
           emoteRot = s * 0.24;
           emoteOffsetY = s * 10;
           emoteArmBoost = s * 18;
           winkCenter = emote.t > 0.2 && emote.t < 0.78;
         } else if (emote.kind === 'wave') {
-          // Excited plasma hover-hop + happy rapid pincer wave
           emoteOffsetY = -Math.abs(Math.sin(emote.t * Math.PI * 2)) * 16;
           emoteRot = Math.sin(emote.t * Math.PI * 4) * 0.08;
           emoteArmBoost = Math.sin(emote.t * Math.PI * 6) * 20;
@@ -280,7 +324,6 @@
       ctx.fill();
 
       // ==================== DISTINCT ACTIVITY ANIMATIONS ====================
-      // A. THINKING (Deep Carbon/Neon/Qwen): rotating dotted halo + 3 orbiting thought orbs!
       if (this.state === 'thinking') {
         ctx.save();
         ctx.rotate(this.time * 0.8);
@@ -303,7 +346,6 @@
         ctx.restore();
       }
 
-      // B. PAINTING (Nano Banana Image Gen): swirling rainbow/gold prism sparkles!
       if (this.state === 'painting') {
         const colors = ['#ffd86b', '#ff70c8', '#56f0ff', '#9c7cff', '#64ffb8'];
         for (let i = 0; i < 7; i++) {
@@ -319,7 +361,6 @@
         }
       }
 
-      // C. LISTENING / LOOKING / ACTING: organic wave ring
       if (energy > 0.04 || this.state === 'listening' || this.state === 'looking' || this.state === 'acting') {
         ctx.save();
         ctx.beginPath();
@@ -419,7 +460,6 @@
       drawJoint(lx1, ly1, 6);
       drawJoint(lx2, ly2, 5);
 
-      // SEARCHING / LOOKING RADAR BEAM projected from left scanner!
       if (this.state === 'searching' || this.state === 'looking') {
         ctx.save();
         const beamGrad = ctx.createLinearGradient(lx3 - 10, ly3, lx3 - 55, ly3 + scanSweep * 0.6);
@@ -448,7 +488,7 @@
       ctx.arc(lx3 - 7, ly3 - 2, 5.4, 0, Math.PI * 2);
       ctx.fill();
 
-      // Right Arm (Precision Articulated Pincer Claw — waves enthusiastically on 'wave' emote!)
+      // Right Arm (Precision Articulated Pincer Claw)
       const rx1 = 32, ry1 = 28;
       const rx2 = 58, ry2 = 50 - armWave2 * 0.4;
       const rx3 = 72, ry3 = 22 + armWave2 * 0.8 - emoteArmBoost;
@@ -484,15 +524,9 @@
       drawJoint(cx2, cy2, 4.8);
       drawJoint(cx3, cy3, 4.5);
 
-      // 4. Spherical Retro-Chrome Chassis Body
+      // 4. Spherical Retro-Chrome Chassis Body (uses cached metallic gradient)
       const bodyR = 45;
-      const bodyGrad = ctx.createRadialGradient(-16, -18, 6, 0, 2, bodyR * 1.15);
-      bodyGrad.addColorStop(0, '#f5fbff');
-      bodyGrad.addColorStop(0.35, '#c6d6e4');
-      bodyGrad.addColorStop(0.75, '#728599');
-      bodyGrad.addColorStop(1, '#394859');
-
-      ctx.fillStyle = bodyGrad;
+      ctx.fillStyle = this.cachedBodyGrad;
       ctx.strokeStyle = '#121a26';
       ctx.lineWidth = 3.2;
       ctx.beginPath();
@@ -568,7 +602,6 @@
         ctx.arc(headX, headY, headR * 0.68, 0, Math.PI * 2);
         ctx.fill();
 
-        // Friendly wink on center eye during 'bow' emote!
         if (isCenter && winkCenter) {
           ctx.strokeStyle = rgba(this.cur.c3, 0.98);
           ctx.lineWidth = 2.8;
@@ -599,7 +632,6 @@
       drawEyeStalk(24, -34, 44, -56 - eyeBob, 14, false);
       drawEyeStalk(0, -40, 0, -68 + eyeBob * 0.6, 17, true);
 
-      // Fun sparkle stars during spin/wave emotes!
       if (emote && (emote.kind === 'spin' || emote.kind === 'wave')) {
         const alpha = Math.sin(emote.t * Math.PI);
         ctx.fillStyle = `rgba(255, 240, 140, ${alpha})`;
@@ -628,9 +660,9 @@
       ctx.clearRect(0, 0, w, h);
 
       const bounce = emote ? Math.sin(emote.t * Math.PI * 2) * 10 : 0;
-      const baseR = w * 0.34;
+      const baseR = w * 0.31;
       const breathe = Math.sin(this.time * 1.4) * 2.4;
-      const audioExpand = this.smoothAudio * 13 + (emote ? Math.sin(emote.t * Math.PI) * 8 : 0);
+      const audioExpand = this.smoothAudio * 12 + (emote ? Math.sin(emote.t * Math.PI) * 8 : 0);
       const radius = baseR + breathe + audioExpand;
 
       const haloR = radius * (1.58 + this.smoothAudio * 0.28);
@@ -642,6 +674,56 @@
       ctx.beginPath();
       ctx.arc(cx, cy + bounce, haloR, 0, Math.PI * 2);
       ctx.fill();
+
+      // Activity rings on Glass Orb so users get full state feedback in both styles!
+      if (this.state === 'thinking') {
+        ctx.save();
+        ctx.translate(cx, cy + bounce);
+        ctx.rotate(this.time * 0.85);
+        ctx.setLineDash([5, 7]);
+        ctx.strokeStyle = rgba(this.cur.c3, 0.65);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, radius * 1.24, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (let i = 0; i < 3; i++) {
+          const a = this.time * 1.9 + (i * Math.PI * 2) / 3;
+          ctx.fillStyle = i === 0 ? '#ffe58f' : rgba(this.cur.c3, 0.95);
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * radius * 1.24, Math.sin(a) * radius * 1.24, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (this.state === 'searching' || this.state === 'looking') {
+        ctx.save();
+        ctx.translate(cx, cy + bounce);
+        ctx.rotate(this.time * 2.2);
+        ctx.strokeStyle = rgba(this.cur.c3, 0.8);
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, radius * 1.22, 0, Math.PI * 0.65);
+        ctx.stroke();
+        ctx.restore();
+      } else if (this.state === 'painting') {
+        const colors = ['#ffd86b', '#ff70c8', '#56f0ff', '#9c7cff', '#64ffb8'];
+        for (let i = 0; i < 6; i++) {
+          const a = this.time * 2.4 + (i * Math.PI * 2) / 6;
+          const dist = radius * 1.24 + Math.sin(this.time * 3 + i) * 6;
+          ctx.fillStyle = colors[i % colors.length];
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(a) * dist, cy + bounce + Math.sin(a) * dist, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (this.state === 'acting') {
+        ctx.save();
+        ctx.strokeStyle = rgba(this.cur.c3, 0.78);
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy + bounce, radius * (1.18 + Math.sin(this.time * 4) * 0.05), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       ctx.save();
       ctx.beginPath();

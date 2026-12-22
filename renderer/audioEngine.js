@@ -1,11 +1,14 @@
 /**
- * Aura Audio Engine v1.4
- * - Unified 16kHz 16-bit LE mono PCM capture for BOTH Online (Gemini 4 Live) AND Offline (Local Qwen4 WAV STT)
- * - Supports TRUE Hold-to-Talk (PTT) AND Hands-Free Auto VAD in BOTH Online & Offline modes
- * - Synthesizes crisp start/stop audio chimes + drives 60fps FluidGlassOrb waveforms
- * - Plays back 24kHz PCM from Gemini Live + Windows SpeechSynthesis TTS for Offline Qwen4
+ * Aura Audio Engine v2.0
+ * - Unified 16kHz 16-bit LE mono PCM capture for Online (Gemini Live), Offline (Local Qwen/Whisper), & External modes
+ * - Supports TRUE Hold-to-Talk (PTT) AND Hands-Free Auto VAD with ~450ms pre-roll in BOTH Online & Offline modes
+ * - Sentence-chunked streaming neural TTS (Edge Neural / 100% Offline Piper British Neural / SAPI fallback) with look-ahead prefetch
+ * - On-demand rAF output metering (zero idle CPU/GPU wakeups when silent)
+ * - Clean interrupt/barge-in handling without ever stranding AUTO-mode callbacks
  */
 (function () {
+  const MAX_OFFLINE_PCM_BYTES = 16000 * 2 * 60; // 60s hard ceiling (~1.92 MB)
+
   function floatTo16BitPCM(float32Array) {
     const buffer = new ArrayBuffer(float32Array.length * 2);
     const view = new DataView(buffer);
@@ -53,11 +56,49 @@
   }
 
   function base64ToInt16(base64) {
+    if (!base64) return new Int16Array(0);
     const binary = atob(base64);
-    const len = binary.length;
+    const len = binary.length - (binary.length % 2);
+    if (len <= 0) return new Int16Array(0);
     const bytes = new Uint8Array(len);
     for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
     return new Int16Array(bytes.buffer);
+  }
+
+  function cleanTextForSpeech(text) {
+    return String(text || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+      .replace(/https?:\/\/\S+/g, ' ')
+      .replace(/[*_`#>|]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Splits longer text into natural sentence chunks (<= 220 chars) so TTS starts speaking
+   * the first sentence immediately while prefetching the next sentence in parallel.
+   */
+  function splitSpeechChunks(clean) {
+    if (clean.length <= 180) return [clean];
+    const sentences = clean.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) || [clean];
+    const chunks = [];
+    let current = '';
+    for (const raw of sentences) {
+      const s = raw.trim();
+      if (!s) continue;
+      if (!current) {
+        current = s;
+      } else if (current.length + 1 + s.length <= 220) {
+        current += ' ' + s;
+      } else {
+        chunks.push(current);
+        current = s;
+      }
+    }
+    if (current) chunks.push(current);
+    // Cap total spoken chunks to avoid reading walls of text forever (~1000 chars)
+    return chunks.slice(0, 6);
   }
 
   class AuraAudioEngine {
@@ -73,17 +114,21 @@
       this.captureCtx = null;
       this.processor = null;
       this.isCapturing = false;
+      this.micStartToken = 0;
       this.selectedDeviceId = '';
       this.onMeterLevel = null; // optional live mic tester callback in Settings
 
       // Mode flags
       this.pttMode = true;
       this.pttGateOpen = false;
-      this.offlineMode = false; // true = buffer 16kHz PCM for local WAV STT; false = stream to Gemini Live
+      this.offlineMode = false; // true = buffer 16kHz PCM for local STT; false = stream to Gemini Live
       this.offlineChunks = [];
-      this.offlinePreRoll = []; // ~450ms ring buffer so AUTO mode never clips starting syllables!
-      this.offlinePaused = false; // pause auto-VAD while Qwen is thinking/speaking
+      this.offlineBytes = 0;
+      this.preRoll = []; // ~450ms ring buffer so AUTO mode never clips starting syllables (Online & Offline)
+      this.offlinePaused = false; // pause auto-VAD while AI is thinking/speaking
       this.speakGen = 0;
+      this.activeSpeakDone = null;
+      this.sapiWatchdog = null;
 
       this.vadThreshold = 0.016;
       this.isSpeakingNow = false;
@@ -93,6 +138,7 @@
       // 24kHz PCM playback context
       this.playCtx = null;
       this.analyser = null;
+      this.analyserBuf = null;
       this.nextPlayTime = 0;
       this.activeSources = new Set();
       this.meterRaf = null;
@@ -117,7 +163,7 @@
         this.selectedDeviceId = next;
         if (this.isCapturing) {
           this.stopMic();
-          void this.startMic();
+          this.startMic().catch(() => {});
         }
       }
     }
@@ -135,7 +181,8 @@
       if (next === this.offlineMode) return;
       this.offlineMode = next;
       this.offlineChunks = [];
-      this.offlinePreRoll = [];
+      this.offlineBytes = 0;
+      this.preRoll = [];
       this.isSpeakingNow = false;
       this.pttGateOpen = false;
     }
@@ -144,7 +191,8 @@
       this.offlinePaused = Boolean(paused);
       if (this.offlinePaused) {
         this.offlineChunks = [];
-        this.offlinePreRoll = [];
+        this.offlineBytes = 0;
+        this.preRoll = [];
         this.isSpeakingNow = false;
       }
     }
@@ -157,6 +205,8 @@
         this.pttGateOpen = false;
         this.isSpeakingNow = false;
         this.offlineChunks = [];
+        this.offlineBytes = 0;
+        this.preRoll = [];
       }
     }
 
@@ -166,6 +216,7 @@
 
       if (this.pttGateOpen && !wasOpen) {
         this.offlineChunks = [];
+        this.offlineBytes = 0;
       }
 
       if (wasOpen && !this.pttGateOpen) {
@@ -178,6 +229,12 @@
       }
     }
 
+    pushOfflineChunk(pcmBytes) {
+      if (this.offlineBytes + pcmBytes.length > MAX_OFFLINE_PCM_BYTES) return;
+      this.offlineChunks.push(pcmBytes);
+      this.offlineBytes += pcmBytes.length;
+    }
+
     flushOfflineBuffer() {
       if (!this.offlineChunks.length) {
         if (this.onOfflineAudioCaptured) this.onOfflineAudioCaptured('');
@@ -185,6 +242,7 @@
       }
       const combined = concatByteArrays(this.offlineChunks);
       this.offlineChunks = [];
+      this.offlineBytes = 0;
       if (this.onOfflineAudioCaptured) {
         this.onOfflineAudioCaptured(bytesToBase64(combined));
       }
@@ -196,7 +254,7 @@
         this.analyser = this.playCtx.createAnalyser();
         this.analyser.fftSize = 256;
         this.analyser.connect(this.playCtx.destination);
-        this.startOutputMeter();
+        this.analyserBuf = new Uint8Array(this.analyser.frequencyBinCount);
       }
       if (this.playCtx.state === 'suspended') {
         void this.playCtx.resume();
@@ -229,29 +287,41 @@
       }
     }
 
-    startOutputMeter() {
-      const data = new Uint8Array(this.analyser.frequencyBinCount);
+    ensureOutputMeter() {
+      if (this.meterRaf !== null) return;
       const tick = () => {
-        if (this.activeSources.size > 0 && this.analyser) {
-          this.analyser.getByteTimeDomainData(data);
+        if (this.activeSources.size > 0 && this.analyser && this.analyserBuf) {
+          this.analyser.getByteTimeDomainData(this.analyserBuf);
           let sum = 0;
-          for (let i = 0; i < data.length; i++) {
-            const v = (data[i] - 128) / 128;
+          for (let i = 0; i < this.analyserBuf.length; i++) {
+            const v = (this.analyserBuf[i] - 128) / 128;
             sum += v * v;
           }
-          const rms = Math.sqrt(sum / data.length);
+          const rms = Math.sqrt(sum / this.analyserBuf.length);
           this.onAmplitude(Math.min(1, rms * 3.8));
+          this.meterRaf = requestAnimationFrame(tick);
         } else if (this.offlineSpeaking) {
           const fake = 0.24 + Math.abs(Math.sin(performance.now() * 0.015)) * 0.44;
           this.onAmplitude(fake);
+          this.meterRaf = requestAnimationFrame(tick);
+        } else {
+          this.meterRaf = null;
+          if (!this.isCapturing) this.onAmplitude(0);
         }
-        this.meterRaf = requestAnimationFrame(tick);
       };
       this.meterRaf = requestAnimationFrame(tick);
     }
 
+    stopOutputMeter() {
+      if (this.meterRaf !== null) {
+        cancelAnimationFrame(this.meterRaf);
+        this.meterRaf = null;
+      }
+    }
+
     async startMic() {
       if (this.isCapturing) return;
+      const myToken = ++this.micStartToken;
       this.ensurePlaybackCtx();
 
       const audioConstraints = {
@@ -264,16 +334,23 @@
         audioConstraints.deviceId = { ideal: this.selectedDeviceId };
       }
 
-      this.micStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
       });
 
+      // If stopMic() or a newer startMic() ran while waiting on getUserMedia, tear down immediately.
+      if (myToken !== this.micStartToken) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+
+      this.micStream = stream;
       this.captureCtx = new AudioContext();
       const source = this.captureCtx.createMediaStreamSource(this.micStream);
       this.processor = this.captureCtx.createScriptProcessor(4096, 1, 1);
 
       this.processor.onaudioprocess = (ev) => {
-        if (!this.isCapturing) return;
+        if (!this.isCapturing || !this.captureCtx) return;
         const input = ev.inputBuffer.getChannelData(0);
 
         let sum = 0;
@@ -283,7 +360,7 @@
           this.onMeterLevel(Math.min(1, rms * 5.8));
         }
 
-        // Push-to-Talk mode (works identically for Online Gemini Live AND Offline Local Qwen4!)
+        // Push-to-Talk mode (works identically for Online, Offline, & External!)
         if (this.pttMode) {
           if (!this.pttGateOpen) return;
           if (this.activeSources.size === 0 && !this.offlineSpeaking) {
@@ -292,7 +369,7 @@
           const down = downsampleFloat32(input, this.captureCtx.sampleRate, 16000);
           const pcmBytes = floatTo16BitPCM(down);
           if (this.offlineMode) {
-            this.offlineChunks.push(pcmBytes);
+            this.pushOfflineChunk(pcmBytes);
           } else {
             this.onAudioChunk(bytesToBase64(pcmBytes));
           }
@@ -309,14 +386,20 @@
         }
 
         const now = performance.now();
+        const isLoud = rms >= this.vadThreshold;
+
+        // Avoid downsampling when silent in Online mode unless keeping the small 5-frame preRoll
         const down = downsampleFloat32(input, this.captureCtx.sampleRate, 16000);
         const pcmBytes = floatTo16BitPCM(down);
 
-        if (rms >= this.vadThreshold) {
-          if (!this.isSpeakingNow && this.offlineMode && this.offlinePreRoll.length) {
-            // Prepend ~450ms of pre-roll audio so opening consonants ("Can...", "Play...") are never clipped!
-            this.offlineChunks.push(...this.offlinePreRoll);
-            this.offlinePreRoll = [];
+        if (isLoud) {
+          if (!this.isSpeakingNow && this.preRoll.length) {
+            if (this.offlineMode) {
+              for (const chunk of this.preRoll) this.pushOfflineChunk(chunk);
+            } else {
+              for (const chunk of this.preRoll) this.onAudioChunk(bytesToBase64(chunk));
+            }
+            this.preRoll = [];
           }
           this.isSpeakingNow = true;
           this.lastVoiceMs = now;
@@ -324,7 +407,7 @@
 
         if (this.isSpeakingNow) {
           if (this.offlineMode) {
-            this.offlineChunks.push(pcmBytes);
+            this.pushOfflineChunk(pcmBytes);
           } else {
             this.onAudioChunk(bytesToBase64(pcmBytes));
           }
@@ -337,10 +420,10 @@
               this.onSpeechEnd();
             }
           }
-        } else if (this.offlineMode) {
-          this.offlinePreRoll.push(pcmBytes);
-          if (this.offlinePreRoll.length > 6) {
-            this.offlinePreRoll.shift();
+        } else {
+          this.preRoll.push(pcmBytes);
+          if (this.preRoll.length > 5) {
+            this.preRoll.shift();
           }
         }
       };
@@ -351,16 +434,24 @@
     }
 
     stopMic() {
+      this.micStartToken += 1;
       this.isCapturing = false;
       this.isSpeakingNow = false;
       this.pttGateOpen = false;
       this.offlineChunks = [];
+      this.offlineBytes = 0;
+      this.preRoll = [];
       if (this.processor) {
-        this.processor.disconnect();
+        try {
+          this.processor.onaudioprocess = null;
+          this.processor.disconnect();
+        } catch {
+          // ignore
+        }
         this.processor = null;
       }
       if (this.captureCtx) {
-        void this.captureCtx.close();
+        void this.captureCtx.close().catch(() => {});
         this.captureCtx = null;
       }
       if (this.micStream) {
@@ -371,8 +462,10 @@
     }
 
     playPcm24k(base64Pcm) {
-      this.ensurePlaybackCtx();
       const int16 = base64ToInt16(base64Pcm);
+      if (!int16.length) return;
+      this.ensurePlaybackCtx();
+
       const float32 = new Float32Array(int16.length);
       for (let i = 0; i < int16.length; i++) {
         float32[i] = int16[i] / 32768;
@@ -390,6 +483,7 @@
       this.nextPlayTime = startAt + audioBuffer.duration;
 
       this.activeSources.add(src);
+      this.ensureOutputMeter();
       if (this.playbackEndTimer) {
         clearTimeout(this.playbackEndTimer);
         this.playbackEndTimer = null;
@@ -411,6 +505,22 @@
       src.start(startAt);
     }
 
+    finishActiveSpeakCallback() {
+      const done = this.activeSpeakDone;
+      this.activeSpeakDone = null;
+      if (this.sapiWatchdog) {
+        clearTimeout(this.sapiWatchdog);
+        this.sapiWatchdog = null;
+      }
+      if (typeof done === 'function') {
+        try {
+          done();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     interrupt() {
       this.speakGen += 1;
       if (this.playbackEndTimer) {
@@ -419,6 +529,7 @@
       }
       for (const src of this.activeSources) {
         try {
+          src.onended = null;
           src.stop();
         } catch {
           // ignore
@@ -429,90 +540,126 @@
         this.nextPlayTime = this.playCtx.currentTime;
       }
       if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
       }
       this.offlineSpeaking = false;
+      this.stopOutputMeter();
       this.onAmplitude(0);
+      // Invoke any pending speakOffline completion callback so AUTO-mode VAD never freezes!
+      this.finishActiveSpeakCallback();
     }
 
-    async playEncodedAudio(base64Audio, onDone) {
-      const gen = this.speakGen;
-      try {
-        this.ensurePlaybackCtx();
-        const bin = atob(base64Audio);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        const audioBuffer = await this.playCtx.decodeAudioData(bytes.buffer.slice(0));
-        if (gen !== this.speakGen) return false;
-
-        const src = this.playCtx.createBufferSource();
-        src.buffer = audioBuffer;
-        src.connect(this.analyser);
-
-        this.activeSources.add(src);
-        this.offlineSpeaking = true;
-        src.onended = () => {
-          this.activeSources.delete(src);
-          if (this.activeSources.size === 0) {
-            this.offlineSpeaking = false;
-            if (!this.isCapturing) this.onAmplitude(0);
-            if (onDone) onDone();
-            if (this.onPlaybackEnded) this.onPlaybackEnded();
+    playEncodedAudioAsync(base64Audio, gen) {
+      return new Promise(async (resolve) => {
+        try {
+          this.ensurePlaybackCtx();
+          if (this.playCtx.state === 'suspended') {
+            await this.playCtx.resume().catch(() => {});
           }
-        };
-        src.start();
-        return true;
-      } catch {
-        return false;
-      }
+          if (gen !== this.speakGen) return resolve(false);
+
+          const bin = atob(base64Audio);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const audioBuffer = await this.playCtx.decodeAudioData(bytes.buffer.slice(0));
+          if (gen !== this.speakGen) return resolve(false);
+
+          const src = this.playCtx.createBufferSource();
+          src.buffer = audioBuffer;
+          src.connect(this.analyser);
+
+          this.activeSources.add(src);
+          this.offlineSpeaking = true;
+          this.ensureOutputMeter();
+          src.onended = () => {
+            this.activeSources.delete(src);
+            resolve(gen === this.speakGen);
+          };
+          src.start();
+        } catch {
+          resolve(false);
+        }
+      });
     }
 
-    speakOffline(text, preferredVoiceName, onDone) {
+    speakOffline(text, preferredVoiceName, onDone, engine = 'auto') {
       this.interrupt();
       const myGen = this.speakGen;
-      const clean = String(text || '')
-        .replace(/```[\s\S]*?```/g, ' ')
-        .replace(/[*_`#]/g, '')
-        .trim();
+      const clean = cleanTextForSpeech(text);
       if (!clean) {
         if (onDone) onDone();
         return;
       }
 
-      // Use $0 Microsoft Edge British Neural TTS (en-GB-RyanNeural by default) unless user explicitly picked a local Windows SAPI voice!
-      const wantsNeural = !preferredVoiceName || /Neural$/i.test(preferredVoiceName);
-      if (wantsNeural && window.aura && typeof window.aura.synthesizeNeuralTts === 'function') {
+      this.activeSpeakDone = typeof onDone === 'function' ? onDone : null;
+
+      // Explicit Windows SAPI mode or user picked a local SAPI voice name
+      const engineMode = String(engine || 'auto');
+      const wantsSapiOnly =
+        engineMode === 'sapi' ||
+        (engineMode !== 'piper' && preferredVoiceName && !/Neural$/i.test(preferredVoiceName));
+
+      if (!wantsSapiOnly && window.aura && typeof window.aura.synthesizeNeuralTts === 'function') {
+        const chunks = splitSpeechChunks(clean);
         this.offlineSpeaking = true;
-        void window.aura
-          .synthesizeNeuralTts({
-            text: clean,
-            voice: preferredVoiceName || 'en-GB-RyanNeural',
-          })
-          .then(async (res) => {
+        this.ensureOutputMeter();
+
+        const synth = (chunkText) =>
+          window.aura
+            .synthesizeNeuralTts({
+              text: chunkText,
+              voice: preferredVoiceName || 'en-GB-RyanNeural',
+              engine: engineMode,
+            })
+            .catch(() => ({ ok: false }));
+
+        (async () => {
+          let nextPromise = synth(chunks[0]);
+          for (let i = 0; i < chunks.length; i++) {
             if (myGen !== this.speakGen) return;
+            const res = await nextPromise;
+            if (myGen !== this.speakGen) return;
+            // Prefetch next sentence immediately while current sentence decodes & plays!
+            if (i + 1 < chunks.length) {
+              nextPromise = synth(chunks[i + 1]);
+            }
             if (res && res.ok && res.audioBase64) {
-              const played = await this.playEncodedAudio(res.audioBase64, onDone);
-              if (played) return;
+              const ok = await this.playEncodedAudioAsync(res.audioBase64, myGen);
+              if (myGen !== this.speakGen) return;
+              if (!ok) {
+                const remaining = chunks.slice(i).join(' ');
+                this.speakSapiFallback(remaining, preferredVoiceName, myGen);
+                return;
+              }
+            } else {
+              const remaining = chunks.slice(i).join(' ');
+              this.speakSapiFallback(remaining, preferredVoiceName, myGen);
+              return;
             }
-            if (myGen === this.speakGen) {
-              this.speakSapiFallback(clean, preferredVoiceName, onDone);
-            }
-          })
-          .catch(() => {
-            if (myGen === this.speakGen) {
-              this.speakSapiFallback(clean, preferredVoiceName, onDone);
-            }
-          });
+          }
+
+          if (myGen === this.speakGen) {
+            this.offlineSpeaking = false;
+            if (!this.isCapturing) this.onAmplitude(0);
+            this.finishActiveSpeakCallback();
+            if (this.onPlaybackEnded) this.onPlaybackEnded();
+          }
+        })();
         return;
       }
 
-      this.speakSapiFallback(clean, preferredVoiceName, onDone);
+      this.speakSapiFallback(clean, preferredVoiceName, myGen);
     }
 
-    speakSapiFallback(clean, preferredVoiceName, onDone) {
+    speakSapiFallback(clean, preferredVoiceName, myGen) {
+      if (myGen !== this.speakGen) return;
       if (!('speechSynthesis' in window)) {
         this.offlineSpeaking = false;
-        if (onDone) onDone();
+        this.finishActiveSpeakCallback();
         return;
       }
       window.speechSynthesis.cancel();
@@ -528,20 +675,29 @@
         if (natural) utter.voice = natural;
       }
       utter.rate = 1.04;
-      utter.onstart = () => {
-        this.offlineSpeaking = true;
-      };
-      utter.onend = () => {
+
+      const conclude = () => {
+        if (myGen !== this.speakGen) return;
         this.offlineSpeaking = false;
         this.onAmplitude(0);
-        if (onDone) onDone();
+        this.finishActiveSpeakCallback();
         if (this.onPlaybackEnded) this.onPlaybackEnded();
       };
-      utter.onerror = () => {
-        this.offlineSpeaking = false;
-        this.onAmplitude(0);
-        if (onDone) onDone();
+
+      utter.onstart = () => {
+        if (myGen !== this.speakGen) return;
+        this.offlineSpeaking = true;
+        this.ensureOutputMeter();
       };
+      utter.onend = conclude;
+      utter.onerror = conclude;
+
+      // Safety watchdog in case Chromium speechSynthesis silently drops onend
+      if (this.sapiWatchdog) clearTimeout(this.sapiWatchdog);
+      this.sapiWatchdog = setTimeout(conclude, Math.max(12000, Math.min(90000, clean.length * 145)));
+
+      this.offlineSpeaking = true;
+      this.ensureOutputMeter();
       window.speechSynthesis.speak(utter);
     }
   }

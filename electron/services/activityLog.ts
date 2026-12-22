@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileAsync, atomicWriteFileSync, redactSecrets } from './atomicStore';
 
 export type ActivityLevel = 'info' | 'warn' | 'error';
 export type ActivityCategory = 'error' | 'voice' | 'action' | 'message' | 'system';
@@ -73,8 +74,8 @@ export class ActivityLogStore extends EventEmitter {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      this.flushNow();
-    }, 450);
+      void atomicWriteFileAsync(this.filePath, JSON.stringify(this.entries));
+    }, 600);
   }
 
   flushNow(): void {
@@ -82,11 +83,7 @@ export class ActivityLogStore extends EventEmitter {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.entries, null, 2), 'utf8');
-    } catch {
-      // ignore disk errors
-    }
+    atomicWriteFileSync(this.filePath, JSON.stringify(this.entries));
   }
 
   record(input: {
@@ -96,14 +93,28 @@ export class ActivityLogStore extends EventEmitter {
     summary: string;
     detail?: string;
   }): ActivityLogEntry {
+    const rawLevel = input.level;
+    const level: ActivityLevel =
+      rawLevel === 'error' || rawLevel === 'warn' || rawLevel === 'info'
+        ? rawLevel
+        : input.category === 'error'
+          ? 'error'
+          : 'info';
+    const category: ActivityCategory =
+      input.category === 'error' ||
+      input.category === 'voice' ||
+      input.category === 'action' ||
+      input.category === 'message'
+        ? input.category
+        : 'system';
     const entry: ActivityLogEntry = {
       id: crypto.randomUUID(),
       ts: Date.now(),
-      level: input.level || (input.category === 'error' ? 'error' : 'info'),
-      category: input.category,
-      source: String(input.source || 'System').trim().slice(0, 60),
-      summary: String(input.summary || '').trim().slice(0, 360),
-      detail: input.detail ? String(input.detail).trim().slice(0, 3000) : undefined,
+      level,
+      category,
+      source: redactSecrets(String(input.source || 'System').trim()).slice(0, 60),
+      summary: redactSecrets(String(input.summary || '').trim()).slice(0, 360),
+      detail: input.detail ? redactSecrets(String(input.detail).trim()).slice(0, 3000) : undefined,
     };
     this.entries.push(entry);
     if (this.entries.length > MAX_ENTRIES) {
@@ -115,7 +126,9 @@ export class ActivityLogStore extends EventEmitter {
   }
 
   list(limit = 300): ActivityLogEntry[] {
-    return this.entries.slice(-Math.max(1, Math.min(MAX_ENTRIES, limit))).reverse();
+    const n = Number(limit);
+    const safeLimit = Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(MAX_ENTRIES, Math.round(n))) : 300;
+    return this.entries.slice(-safeLimit).reverse();
   }
 
   clear(): void {

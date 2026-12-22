@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { atomicWriteFileAsync } from './atomicStore';
 
 export type WarRoomCardKind = 'html' | 'note' | 'image' | 'widget';
 
@@ -32,26 +33,59 @@ export interface WarRoomState {
   cards: WarRoomCard[];
 }
 
+function safeFinite(v: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function escapeHtmlAttr(s: string): string {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isSafeImageSrc(src: string): boolean {
+  const s = String(src || '').trim();
+  return /^https?:\/\//i.test(s) || /^data:image\/(png|jpe?g|webp|gif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(s);
+}
+
 /**
- * API-Driven Infinite Visual Stage ("War Room") with Named Project Boards.
- * - Supports multiple saved project boards (e.g. "Default Board", "Mr. Handy Dev", "PC Upgrade").
- * - Persists all boards automatically to `%APPDATA%/.../warroom-board.json` across restarts.
- * - Exposes a local-only HTTP API (127.0.0.1:17890) so Builder scripts can push updates live.
+ * API-Driven Infinite Visual Stage ("The Workshop") with Named Project Boards.
+ * - Uses a dedicated sandboxed `warroom-preload.js` (zero privileged system IPC exposure)
+ * - Authenticated local HTTP API (127.0.0.1:17890) with per-session Bearer token + strict Host/Origin/Content-Type checks
+ * - Non-blocking atomic JSON persistence and stable board dropdown ordering
  */
 export class WarRoomManager {
   private win: BrowserWindow | null = null;
   private filePath: string;
+  private tokenPath: string;
   private boards: WarRoomBoard[] = [];
   private activeBoardId = 'default';
   private server: http.Server | null = null;
   private readonly port = 17890;
+  private readonly apiToken: string;
 
   constructor() {
     const dir = app.getPath('userData');
     fs.mkdirSync(dir, { recursive: true });
     this.filePath = path.join(dir, 'warroom-board.json');
+    this.tokenPath = path.join(dir, 'workshop-api-token.txt');
+    this.apiToken = crypto.randomBytes(24).toString('hex');
+    try {
+      fs.writeFileSync(this.tokenPath, this.apiToken, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore
+    }
     this.load();
     this.startLocalApi();
+  }
+
+  getApiToken(): string {
+    return this.apiToken;
   }
 
   private ensureDefaultBoard(): WarRoomBoard {
@@ -76,7 +110,6 @@ export class WarRoomManager {
       if (fs.existsSync(this.filePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
         if (Array.isArray(parsed)) {
-          // Migrate legacy flat cards[] array cleanly into Default Board
           this.boards = [
             {
               id: 'default',
@@ -103,29 +136,24 @@ export class WarRoomManager {
   }
 
   private save(): void {
-    try {
-      // Keep active board + most recently updated boards (up to 25) so newly created boards are never dropped
-      const ordered = [...this.boards].sort((a, b) => {
-        if (a.id === this.activeBoardId) return -1;
-        if (b.id === this.activeBoardId) return 1;
-        return (b.updatedAt || 0) - (a.updatedAt || 0);
-      });
-      this.boards = ordered.slice(0, 25);
-      fs.writeFileSync(
-        this.filePath,
-        JSON.stringify(
-          {
-            activeBoardId: this.activeBoardId,
-            boards: this.boards,
-          },
-          null,
-          2
-        ),
-        'utf8'
+    // Only trim if exceeding 25 boards; preserve dropdown ordering instead of mutating this.boards on every save!
+    if (this.boards.length > 25) {
+      const keepIds = new Set(
+        [...this.boards]
+          .sort((a, b) => {
+            if (a.id === this.activeBoardId) return -1;
+            if (b.id === this.activeBoardId) return 1;
+            return (b.updatedAt || 0) - (a.updatedAt || 0);
+          })
+          .slice(0, 25)
+          .map((b) => b.id)
       );
-    } catch {
-      // ignore
+      this.boards = this.boards.filter((b) => keepIds.has(b.id));
     }
+    void atomicWriteFileAsync(
+      this.filePath,
+      JSON.stringify({ activeBoardId: this.activeBoardId, boards: this.boards }, null, 2)
+    );
   }
 
   getState(): WarRoomState {
@@ -151,6 +179,30 @@ export class WarRoomManager {
     try {
       this.server = http.createServer((req, res) => {
         res.setHeader('Content-Type', 'application/json');
+
+        // 1. Prevent DNS rebinding: require localhost Host header
+        const host = String(req.headers.host || '').toLowerCase();
+        if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ ok: false, error: 'Forbidden host' }));
+          return;
+        }
+
+        // 2. Reject cross-site browser requests (CSRF protection)
+        if (req.headers.origin) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ ok: false, error: 'Cross-origin browser requests are blocked' }));
+          return;
+        }
+
+        // 3. Require per-session Bearer token (prevents unauthorized local/browser pinning)
+        const auth = String(req.headers.authorization || '');
+        if (auth !== `Bearer ${this.apiToken}`) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ ok: false, error: 'Missing or invalid Bearer token' }));
+          return;
+        }
+
         if (req.method === 'GET' && req.url === '/items') {
           res.end(JSON.stringify({ ok: true, ...this.getState() }));
           return;
@@ -161,18 +213,47 @@ export class WarRoomManager {
           return;
         }
         if (req.method === 'POST' && req.url === '/pin') {
-          let body = '';
-          req.on('data', (chunk) => {
-            if (body.length < 512_000) body += String(chunk);
+          const ct = String(req.headers['content-type'] || '').toLowerCase();
+          if (!ct.includes('application/json')) {
+            res.statusCode = 415;
+            res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+            return;
+          }
+          const MAX_BODY = 512_000;
+          let size = 0;
+          const chunks: Buffer[] = [];
+          let aborted = false;
+
+          req.setTimeout(10_000, () => {
+            if (aborted) return;
+            aborted = true;
+            res.statusCode = 408;
+            res.end(JSON.stringify({ ok: false, error: 'Request timeout' }));
+            req.destroy();
+          });
+
+          req.on('data', (chunk: Buffer) => {
+            if (aborted) return;
+            size += chunk.length;
+            if (size > MAX_BODY) {
+              aborted = true;
+              res.statusCode = 413;
+              res.end(JSON.stringify({ ok: false, error: 'Payload too large (max 512KB)' }));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
           });
           req.on('end', () => {
+            if (aborted) return;
             try {
-              const payload = JSON.parse(body || '{}') as Partial<WarRoomCard> & { boardName?: string };
-              if (payload.boardName) this.switchOrCreateBoard(payload.boardName);
+              const rawBody = Buffer.concat(chunks).toString('utf8');
+              const payload = JSON.parse(rawBody || '{}') as Partial<WarRoomCard> & { boardName?: string };
               const card = this.pinCard({
                 kind: payload.kind || 'html',
                 title: payload.title || 'Pinned Item',
                 content: payload.content || '',
+                boardName: payload.boardName,
                 x: payload.x,
                 y: payload.y,
                 w: payload.w,
@@ -201,7 +282,7 @@ export class WarRoomManager {
 
   open(boardName?: string): void {
     if (boardName && boardName.trim()) {
-      this.switchOrCreateBoard(boardName.trim());
+      this.switchOrCreateBoard(boardName.trim(), true);
     }
     if (this.win && !this.win.isDestroyed()) {
       this.win.show();
@@ -219,15 +300,15 @@ export class WarRoomManager {
       backgroundColor: '#090e1a',
       autoHideMenuBar: true,
       webPreferences: {
-        preload: path.join(__dirname, '..', 'preload.js'),
+        preload: path.join(__dirname, '..', 'warroom-preload.js'),
         contextIsolation: true,
         nodeIntegration: false,
+        sandbox: true,
       },
     });
 
     const htmlPath = path.join(__dirname, '..', '..', '..', 'renderer', 'warroom.html');
     void this.win.loadFile(htmlPath);
-    this.win.webContents.once('did-finish-load', () => this.broadcast());
     this.win.on('closed', () => {
       this.win = null;
     });
@@ -237,7 +318,7 @@ export class WarRoomManager {
     return [...this.ensureDefaultBoard().cards];
   }
 
-  createBoard(name: string): WarRoomState {
+  createBoard(name: string, quiet = false): WarRoomState {
     const clean = String(name || 'New Project').trim().slice(0, 60) || 'New Project';
     const board: WarRoomBoard = {
       id: crypto.randomUUID(),
@@ -247,16 +328,21 @@ export class WarRoomManager {
     };
     this.boards.push(board);
     this.activeBoardId = board.id;
-    this.save();
-    this.broadcast();
+    if (!quiet) {
+      this.save();
+      this.broadcast();
+    }
     return this.getState();
   }
 
   switchBoard(boardIdOrName: string): WarRoomState {
     const q = String(boardIdOrName || '').trim().toLowerCase();
-    const match = this.boards.find(
-      (b) => b.id.toLowerCase() === q || b.name.toLowerCase() === q || b.name.toLowerCase().includes(q)
-    );
+    if (!q) return this.getState();
+    // Exact ID or name match first, then unambiguous substring match
+    const match =
+      this.boards.find((b) => b.id.toLowerCase() === q) ||
+      this.boards.find((b) => b.name.toLowerCase() === q) ||
+      this.boards.find((b) => b.name.toLowerCase().includes(q));
     if (match) {
       this.activeBoardId = match.id;
       this.save();
@@ -265,17 +351,19 @@ export class WarRoomManager {
     return this.getState();
   }
 
-  switchOrCreateBoard(name: string): WarRoomState {
+  switchOrCreateBoard(name: string, quiet = false): WarRoomState {
     const clean = String(name || '').trim();
     if (!clean) return this.getState();
     const existing = this.boards.find((b) => b.name.toLowerCase() === clean.toLowerCase());
     if (existing) {
       this.activeBoardId = existing.id;
-      this.save();
-      this.broadcast();
+      if (!quiet) {
+        this.save();
+        this.broadcast();
+      }
       return this.getState();
     }
-    return this.createBoard(clean);
+    return this.createBoard(clean, quiet);
   }
 
   deleteBoard(boardId?: string): WarRoomState {
@@ -302,24 +390,26 @@ export class WarRoomManager {
     h?: number;
   }): WarRoomCard {
     if (input.boardName && input.boardName.trim()) {
-      this.switchOrCreateBoard(input.boardName.trim());
+      this.switchOrCreateBoard(input.boardName.trim(), true);
     }
     const board = this.ensureDefaultBoard();
     const idx = board.cards.length;
     const col = idx % 3;
     const row = Math.floor(idx / 3);
-    const defaultW = input.kind === 'widget' ? 420 : 340;
-    const defaultH = input.kind === 'widget' ? 320 : 240;
+    const kind: WarRoomCardKind =
+      input.kind === 'note' || input.kind === 'image' || input.kind === 'widget' ? input.kind : 'html';
+    const defaultW = kind === 'widget' ? 420 : 340;
+    const defaultH = kind === 'widget' ? 320 : 240;
 
     const card: WarRoomCard = {
       id: crypto.randomUUID(),
-      kind: input.kind || 'html',
+      kind,
       title: String(input.title || 'Pinned Card').slice(0, 100),
       content: String(input.content || ''),
-      x: typeof input.x === 'number' ? input.x : 60 + col * 380,
-      y: typeof input.y === 'number' ? input.y : 60 + row * 290,
-      w: typeof input.w === 'number' ? input.w : defaultW,
-      h: typeof input.h === 'number' ? input.h : defaultH,
+      x: safeFinite(input.x, 60 + col * 380, -4000, 8000),
+      y: safeFinite(input.y, 60 + row * 290, -4000, 8000),
+      w: safeFinite(input.w, defaultW, 220, 1100),
+      h: safeFinite(input.h, defaultH, 140, 900),
       createdAt: Date.now(),
     };
     board.cards.push(card);
@@ -331,22 +421,24 @@ export class WarRoomManager {
   }
 
   moveCard(id: string, x: number, y: number): boolean {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
     const board = this.ensureDefaultBoard();
     const card = board.cards.find((c) => c.id === id);
     if (!card) return false;
-    card.x = Math.round(x);
-    card.y = Math.round(y);
+    card.x = safeFinite(x, card.x, -4000, 8000);
+    card.y = safeFinite(y, card.y, -4000, 8000);
     board.updatedAt = Date.now();
     this.save();
     return true;
   }
 
   resizeCard(id: string, w: number, h: number): boolean {
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return false;
     const board = this.ensureDefaultBoard();
     const card = board.cards.find((c) => c.id === id);
     if (!card) return false;
-    card.w = Math.max(220, Math.min(1100, Math.round(w)));
-    card.h = Math.max(140, Math.min(900, Math.round(h)));
+    card.w = safeFinite(w, card.w, 220, 1100);
+    card.h = safeFinite(h, card.h, 140, 900);
     board.updatedAt = Date.now();
     this.save();
     return true;
@@ -377,31 +469,30 @@ export class WarRoomManager {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const filePath = path.join(outDir, `${slug}-${stamp}.html`);
 
-    const esc = (s: string) =>
-      String(s || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-
     const sections = board.cards
       .map((c) => {
         let body = '';
         if (c.kind === 'image') {
-          body = `<img src="${c.content}" style="max-width:100%;border-radius:8px"/>`;
-        } else if (c.kind === 'html') {
-          body = c.content;
-        } else if (c.kind === 'widget') {
-          body = `<iframe sandbox="allow-scripts" srcdoc="${esc(c.content)}" style="width:100%;height:${c.h}px;border:1px solid #334155;border-radius:8px;background:#0b1220"></iframe>`;
+          body = isSafeImageSrc(c.content)
+            ? `<img src="${escapeHtmlAttr(c.content)}" style="max-width:100%;border-radius:8px"/>`
+            : `<p style="opacity:.7">(Blocked unsafe image URL)</p>`;
+        } else if (c.kind === 'html' || c.kind === 'widget') {
+          // Isolate both HTML cards and Widgets inside sandboxed iframes (zero file:// XSS!)
+          const h = c.kind === 'widget' ? c.h : Math.max(220, Math.min(600, c.h || 280));
+          const wrappedDoc =
+            c.kind === 'widget'
+              ? c.content
+              : `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:10px;background:#0f172a;color:#e2e8f0;font-family:'Segoe UI',system-ui,sans-serif;font-size:13px;line-height:1.45}table{border-collapse:collapse;width:100%}th,td{border:1px solid #334155;padding:6px 8px;text-align:left}pre{background:#020617;padding:8px;border-radius:6px;overflow:auto}</style></head><body>${c.content}</body></html>`;
+          body = `<iframe sandbox="${c.kind === 'widget' ? 'allow-scripts' : ''}" srcdoc="${escapeHtmlAttr(wrappedDoc)}" style="width:100%;height:${h}px;border:1px solid #334155;border-radius:8px;background:#0b1220"></iframe>`;
         } else {
-          body = `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${esc(c.content)}</pre>`;
+          body = `<pre style="white-space:pre-wrap;font-family:inherit;margin:0">${escapeHtmlAttr(c.content)}</pre>`;
         }
-        return `<section style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:16px"><h2 style="margin:0 0 10px;font-size:16px;color:#38bdf8">${esc(c.title)} <small style="opacity:.6;font-size:11px">[${esc(c.kind)}]</small></h2><div>${body}</div></section>`;
+        return `<section style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:16px;margin-bottom:16px"><h2 style="margin:0 0 10px;font-size:16px;color:#38bdf8">${escapeHtmlAttr(c.title)} <small style="opacity:.6;font-size:11px">[${escapeHtmlAttr(c.kind)}]</small></h2><div>${body}</div></section>`;
       })
       .join('\n');
 
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Mr. Handy Workshop — ${esc(board.name)}</title></head><body style="background:#060a14;color:#e2e8f0;font-family:'Segoe UI',system-ui,sans-serif;max-width:960px;margin:28px auto;padding:0 18px"><h1>🛠 Mr. Handy Workshop — ${esc(board.name)}</h1><p style="opacity:.7;font-size:13px">Exported ${new Date().toLocaleString()} • ${board.cards.length} item(s)</p>${sections || '<p>No cards on this board.</p>'}</body></html>`;
-    fs.writeFileSync(filePath, html, 'utf8');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Mr. Handy Workshop — ${escapeHtmlAttr(board.name)}</title></head><body style="background:#060a14;color:#e2e8f0;font-family:'Segoe UI',system-ui,sans-serif;max-width:960px;margin:28px auto;padding:0 18px"><h1>🛠 Mr. Handy Workshop — ${escapeHtmlAttr(board.name)}</h1><p style="opacity:.7;font-size:13px">Exported ${new Date().toLocaleString()} • ${board.cards.length} item(s)</p>${sections || '<p>No cards on this board.</p>'}</body></html>`;
+    await fs.promises.writeFile(filePath, html, 'utf8');
     await shell.openPath(filePath);
     return { ok: true, filePath };
   }

@@ -17,22 +17,22 @@ export interface ScreenAnnotationItem {
 
 /**
  * Full-screen click-through transparent Co-Pilot Overlay (Skydive-style on-screen annotations).
- * Draws glowing boxes, target rings, and callout labels directly on top of any Windows app
- * without ever intercepting mouse clicks or stealing keyboard focus!
+ * - Uses monotonic generation counter so concurrent `showAnnotations()` / `clear()` calls never race
+ * - Uses `setIgnoreMouseEvents(true)` WITHOUT `{ forward: true }` (no system-wide WH_MOUSE_LL hook!)
+ * - Applies bounds twice on multi-DPI transitions so Windows scales the frameless overlay cleanly
  */
 export class ScreenOverlayManager {
   private win: BrowserWindow | null = null;
+  private readyPromise: Promise<BrowserWindow> | null = null;
   private clearTimer: NodeJS.Timeout | null = null;
-  private ready = false;
+  private generation = 0;
 
-  private async ensureWindow(bounds: { x: number; y: number; width: number; height: number }): Promise<BrowserWindow> {
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.setBounds(bounds, false);
-      return this.win;
+  private ensureWindow(bounds: { x: number; y: number; width: number; height: number }): Promise<BrowserWindow> {
+    if (this.win && !this.win.isDestroyed() && this.readyPromise) {
+      return this.readyPromise;
     }
 
-    this.ready = false;
-    this.win = new BrowserWindow({
+    const win = new BrowserWindow({
       x: bounds.x,
       y: bounds.y,
       width: bounds.width,
@@ -51,31 +51,35 @@ export class ScreenOverlayManager {
       webPreferences: {
         contextIsolation: false,
         nodeIntegration: false,
+        sandbox: true,
       },
     });
 
-    this.win.setAlwaysOnTop(true, 'screen-saver');
-    this.win.setIgnoreMouseEvents(true, { forward: true });
+    this.win = win;
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setIgnoreMouseEvents(true);
 
     const htmlPath = path.join(app.getAppPath(), 'renderer', 'overlay.html');
-    try {
-      await this.win.loadFile(htmlPath);
-      this.ready = true;
-    } catch (err) {
-      if (this.win && !this.win.isDestroyed()) {
-        this.win.destroy();
-      }
-      this.win = null;
-      this.ready = false;
-      throw err;
-    }
+    this.readyPromise = win
+      .loadFile(htmlPath)
+      .then(() => win)
+      .catch((err) => {
+        if (this.win === win) {
+          this.win = null;
+          this.readyPromise = null;
+        }
+        if (!win.isDestroyed()) win.destroy();
+        throw err;
+      });
 
-    this.win.on('closed', () => {
-      this.win = null;
-      this.ready = false;
+    win.on('closed', () => {
+      if (this.win === win) {
+        this.win = null;
+        this.readyPromise = null;
+      }
     });
 
-    return this.win;
+    return this.readyPromise;
   }
 
   async showAnnotations(options: {
@@ -84,17 +88,20 @@ export class ScreenOverlayManager {
     bannerText?: string;
     durationSec?: number;
   }): Promise<void> {
+    const myGen = ++this.generation;
     if (this.clearTimer) {
       clearTimeout(this.clearTimer);
       this.clearTimer = null;
     }
 
     const win = await this.ensureWindow(options.bounds);
-    if (!this.ready || win.isDestroyed()) return;
+    if (myGen !== this.generation || win.isDestroyed()) return;
 
+    // Two-pass setBounds ensures Windows properly recalculates frameless window size across mixed-DPI monitors
+    win.setBounds(options.bounds, false);
     win.setBounds(options.bounds, false);
     win.setAlwaysOnTop(true, 'screen-saver');
-    win.setIgnoreMouseEvents(true, { forward: true });
+    win.setIgnoreMouseEvents(true);
     win.showInactive();
     win.moveTop();
 
@@ -105,15 +112,20 @@ export class ScreenOverlayManager {
       true
     );
 
+    if (myGen !== this.generation || win.isDestroyed()) return;
+
     const sec = typeof options.durationSec === 'number' ? options.durationSec : 12;
     if (sec > 0) {
       this.clearTimer = setTimeout(() => {
-        void this.clear();
+        if (myGen === this.generation) {
+          void this.clear();
+        }
       }, Math.max(3, sec) * 1000);
     }
   }
 
   async clear(): Promise<void> {
+    this.generation++;
     if (this.clearTimer) {
       clearTimeout(this.clearTimer);
       this.clearTimer = null;
@@ -131,10 +143,15 @@ export class ScreenOverlayManager {
   }
 
   destroy(): void {
-    if (this.clearTimer) clearTimeout(this.clearTimer);
+    this.generation++;
+    if (this.clearTimer) {
+      clearTimeout(this.clearTimer);
+      this.clearTimer = null;
+    }
     if (this.win && !this.win.isDestroyed()) {
       this.win.destroy();
     }
     this.win = null;
+    this.readyPromise = null;
   }
 }

@@ -13,10 +13,11 @@
     <div id="orb-ticker" class="orb-ticker hidden"></div>
     <button id="orb-timer-chip" class="orb-timer-chip hidden" title="Click to cancel active timer">⏱ 00:00 ✕</button>
 
-    <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Open Chat History • Right-click: Fun emote • Drag to move">
+    <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Open Chat History • Right-click: Fun emote • Drag to move • Drop any file to analyze">
       <canvas id="orb-canvas" width="240" height="240"></canvas>
       <button id="orb-badge" class="orb-badge" title="Click to toggle Push-to-Talk (PTT) vs Hands-Free (AUTO)">PTT</button>
     </div>
+    <div id="orb-drop-ring" class="orb-drop-ring hidden">📄 Drop file to analyze</div>
 
     <!-- Hover Quick Control Bar -->
     <div id="orb-controls" class="orb-controls">
@@ -197,11 +198,18 @@
       <button class="chip" id="chip-ag">Control PC</button>
     </div>
 
+    <div id="chat-attach-bar" class="hidden" style="display:flex;align-items:center;gap:6px;padding:5px 10px;margin:0 10px 4px;border-radius:10px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.35);font-size:11.5px;color:#e0f2fe;">
+      <span id="chat-attach-name" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 file</span>
+      <button id="btn-attach-send-phone" type="button" class="btn-ghost tiny" title="Send attached file to your paired Android phone">📱 Send to Phone</button>
+      <button id="btn-attach-clear" type="button" class="btn-ghost tiny" title="Remove attachment">✕</button>
+    </div>
+
     <form id="chat-form" class="chat-input-row">
+      <button id="btn-chat-attach" type="button" class="icon-btn" title="Attach a file or drag/paste files &amp; screenshots into chat" style="flex:0 0 auto;">📎</button>
       <input
         id="chat-input"
         type="text"
-        placeholder="Type, press Handy hotkey, or use quick actions above..."
+        placeholder="Type, paste/drop a file or screenshot, or hold hotkey..."
         autocomplete="off"
       />
       <button type="submit" class="btn-accent send-btn">Send</button>
@@ -219,7 +227,7 @@
         <div class="wizard-logo">🤖</div>
         <div>
           <div class="brand-name">Mr. Handy — Settings &amp; Setup</div>
-          <div class="brand-sub">Alpha v0.7 • The Workshop • Persistent Memory • Multi-Provider</div>
+          <div class="brand-sub"><span id="wizard-version">v0.8.0</span> • The Workshop • Persistent Memory • Multi-Provider • MCP Hub</div>
         </div>
       </div>
       <div class="panel-header-btns">
@@ -288,6 +296,70 @@
                 <button class="btn-ghost tiny" id="btn-dl-handy">Get Handy ↗</button>
               </div>
             </div>
+
+            <div class="detect-card">
+              <div class="detect-row">
+                <strong>📱 Android Device Bridge (USB / Wireless ADB MCP)</strong>
+                <span class="badge pending" id="status-android">Checking…</span>
+              </div>
+              <div class="detect-detail" id="detail-android">
+                Control your Android phone by voice without root — screenshots, UI tap/swipe/type, apps, files, settings &amp; notifications via ADB MCP.
+              </div>
+              <div class="detect-actions" style="margin-bottom:6px">
+                <button class="btn-accent tiny" id="btn-android-toggle">Enable Android MCP Bridge</button>
+                <button class="btn-ghost tiny" id="btn-android-refresh">↻ Refresh Devices</button>
+              </div>
+              <div class="input-with-btn" style="flex-wrap:wrap;gap:6px;">
+                <input id="input-android-addr" type="text" placeholder="Wireless ADB IP:port (e.g. 192.168.1.42:37845)" style="flex:1 1 180px;" />
+                <input id="input-android-code" type="text" placeholder="Pairing code (optional)" style="flex:0 0 135px;width:135px;" />
+                <button class="btn-ghost tiny" id="btn-android-connect" type="button">Connect Wi-Fi</button>
+              </div>
+              <div id="android-feedback" class="feedback-line" style="margin-top:4px;"></div>
+            </div>
+
+            <div class="detect-card">
+              <div class="detect-row">
+                <strong>🔗 Companion Bridge &amp; Remote Sync (Phone ↔ PC)</strong>
+                <span class="badge pending" id="status-companion">Off</span>
+              </div>
+              <div class="detect-detail" id="detail-companion">
+                Syncs Persistent Memory, Profile &amp; Routines, routes phone prompts to your tiered Gemini / Local Qwen4 ($0) + Voice Bridge, and pairs securely via QR code or 6-digit one-time code.
+              </div>
+              <div class="detect-actions" style="margin-bottom:6px">
+                <button class="btn-accent tiny" id="btn-companion-toggle" type="button">Start Companion Bridge</button>
+                <button class="btn-ghost tiny" id="btn-companion-pair" type="button">📱 Pair QR / 6-Digit Code</button>
+                <button class="btn-ghost tiny" id="btn-companion-tunnel" type="button">🌐 Remote HTTPS Tunnel (No UAC)</button>
+              </div>
+              <label class="checkbox-row" style="margin-bottom:6px" title="Automatically transfers your Gemini &amp; OpenRouter API keys over the encrypted bridge into your phone's Android Keystore during pairing or key sync so your phone works standalone without the PC">
+                <input id="check-companion-share-keys" type="checkbox" checked />
+                <span>Share API keys with paired Android devices (Android Keystore)</span>
+              </label>
+              <details style="margin-bottom:6px;font-size:11.5px;color:#cbd5e1;">
+                <summary style="cursor:pointer;color:#7dd3fc;">⚙ Permanent Named Cloudflare Tunnel (Optional — Fixed Domain)</summary>
+                <div class="form-grid" style="margin-top:6px;">
+                  <label>
+                    <span>Public Hostname</span>
+                    <input id="input-cf-hostname" type="text" placeholder="https://handy.yourdomain.com" />
+                  </label>
+                  <label>
+                    <span>Cloudflare Tunnel Token</span>
+                    <input id="input-cf-token" type="password" placeholder="Paste token (leave blank for Quick Tunnel)" />
+                  </label>
+                </div>
+                <button id="btn-save-cf-tunnel" type="button" class="btn-ghost tiny" style="margin-top:6px;">Save Permanent Tunnel Config</button>
+              </details>
+              <div id="companion-pair-box" class="ext-recommend-box hidden" style="margin-top:4px;margin-bottom:6px;">
+                <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+                  <img id="companion-pair-qr" alt="Companion Pairing QR Code" style="width:136px;height:136px;border-radius:10px;background:#fff;padding:4px;display:none;" />
+                  <div style="flex:1;min-width:180px;">
+                    <div id="companion-pair-text" style="font-size:12px;line-height:1.45;color:#e6f4ff;"></div>
+                    <div style="font-size:11px;color:#94a3b8;margin-top:4px;">Scan this QR code in the Mr. Handy Android app (<strong>Config → Scan QR Code</strong>) for instant 1-tap setup.</div>
+                  </div>
+                </div>
+              </div>
+              <div id="companion-devices-list" class="routines-list" style="margin-top:4px;"></div>
+              <div id="companion-feedback" class="feedback-line" style="margin-top:4px;"></div>
+            </div>
           </div>
         </section>
 
@@ -331,8 +403,8 @@
               <span>Fast / Everyday Model (Free or Cheap)</span>
               <input id="input-ext-fast-model" type="text" value="openrouter/free" placeholder="e.g. openrouter/free or google/gemini-2.5-flash" />
             </label>
-            <label>
-              <span>Smart / Deep Thinking Model (Code, Vision &amp; Analysis)</span>
+            <div class="field-group">
+              <span class="field-label">Smart / Deep Thinking Model (Code, Vision &amp; Analysis)</span>
               <input id="input-ext-model" type="text" value="anthropic/claude-sonnet-4" placeholder="e.g. anthropic/claude-sonnet-4 or deepseek/deepseek-r1" />
               <div class="preset-chip-row">
                 <button type="button" class="preset-chip" data-smart-preset="anthropic/claude-sonnet-4">Claude Sonnet 4</button>
@@ -341,9 +413,9 @@
                 <button type="button" class="preset-chip" data-smart-preset="deepseek/deepseek-r1">DeepSeek R1</button>
                 <button type="button" class="preset-chip" data-smart-preset="openrouter/auto">OpenRouter Auto</button>
               </div>
-            </label>
-            <label style="grid-column: 1 / -1;">
-              <span>Browse Live Models, Capabilities &amp; Pricing (👁 Vision • 🔧 Tools • 🧠 Reasoning)</span>
+            </div>
+            <div class="field-group" style="grid-column: 1 / -1;">
+              <span class="field-label">Browse Live Models, Capabilities &amp; Pricing (👁 Vision • 🔧 Tools • 🧠 Reasoning)</span>
               <div class="input-with-btn" style="flex-wrap:wrap;gap:6px;">
                 <select id="select-ext-price-filter" style="flex:0 0 142px;width:142px;" title="Sort & filter fetched models by capability or price">
                   <option value="recommended">⭐ Recommended</option>
@@ -370,7 +442,7 @@
                   <button id="btn-apply-rec-free" type="button" class="btn-ghost tiny">Apply $0 Free + Smart Picks</button>
                 </div>
               </div>
-            </label>
+            </div>
             <label>
               <span>External API Key (BYOK • Encrypted)</span>
               <input id="input-ext-key" type="password" placeholder="Paste OpenRouter (sk-or-...) or OpenAI (sk-...) key" />
@@ -380,6 +452,35 @@
               <span style="font-size:12px;line-height:1.35;">Auto-Route Fast vs Smart (everyday chat uses Fast/Free; coding, vision &amp; deep analysis auto-escalate to Smart)</span>
             </label>
           </div>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>🔌 External MCP Server Hub (Stdio Tools)</h3>
+            <button id="btn-mcp-reconnect" type="button" class="btn-ghost tiny">↻ Reconnect Servers</button>
+          </div>
+          <p class="helper-text">
+            Attach any local Stdio <strong>Model Context Protocol (MCP)</strong> server (Obsidian, GitHub, Filesystem, Notion, Postgres, etc.). Connected tools become instantly callable by voice in Online Gemini Live &amp; External Provider modes!
+          </p>
+          <div id="mcp-servers-list" class="routines-list"></div>
+          <div class="form-grid" style="margin-top:8px;">
+            <label>
+              <span>Server Name</span>
+              <input id="input-mcp-name" type="text" placeholder="e.g. filesystem, obsidian, github" />
+            </label>
+            <label>
+              <span>Command</span>
+              <input id="input-mcp-cmd" type="text" placeholder="e.g. npx, uvx, node, python" />
+            </label>
+            <div class="field-group" style="grid-column: 1 / -1;">
+              <span class="field-label">Arguments (space-separated)</span>
+              <div class="input-with-btn">
+                <input id="input-mcp-args" type="text" placeholder="e.g. -y @modelcontextprotocol/server-filesystem C:\Users\You\Notes" />
+                <button id="btn-add-mcp" type="button" class="btn-accent tiny">+ Add Server</button>
+              </div>
+            </div>
+          </div>
+          <div id="mcp-feedback" class="feedback-line"></div>
         </section>
       </div>
 
@@ -391,7 +492,7 @@
             <span class="badge pending" id="hotkey-status-badge">Checking…</span>
           </div>
           <p class="helper-text">
-            <strong>Works from ANY Windows app!</strong> Hold this key combo to speak; release to send.
+            <strong>Works from ANY Windows app!</strong> Hold this key combo to speak; release to send. Supports keyboard combos plus <strong>Mouse4 / Mouse5</strong> side buttons, <strong>RightAlt</strong>, and <strong>F13–F24</strong>!
           </p>
           <div class="hotkey-box">
             <div id="hotkey-display" class="hotkey-display">Ctrl+Space</div>
@@ -498,9 +599,33 @@
               </select>
             </label>
             <label>
-              <span>Offline Windows Voice (Local Mode)</span>
+              <span>Offline Windows Voice (Local / External)</span>
               <select id="select-offline-voice"></select>
             </label>
+            <label>
+              <span>Offline Voice Engine</span>
+              <select id="select-offline-tts-engine">
+                <option value="auto">Auto (Edge Neural → Local Piper → Windows SAPI)</option>
+                <option value="edge">Edge Neural Online ($0, British Ryan)</option>
+                <option value="piper">100% Offline Piper British Neural ($0, Air-Gapped)</option>
+                <option value="sapi">Windows Built-in SAPI Voice</option>
+              </select>
+            </label>
+          </div>
+          <div class="detect-card" style="margin-top:10px">
+            <div class="detect-row" style="margin-bottom:4px">
+              <strong>🎙 100% Offline British Neural Voice (Piper — Alan en_GB)</strong>
+              <span class="badge pending" id="piper-voice-status">Checking…</span>
+            </div>
+            <div class="detect-detail" id="piper-voice-detail">
+              Downloads a ~63 MB local ONNX British voice model so Mr. Handy sounds crisp &amp; British even completely offline (zero internet, $0).
+            </div>
+            <div class="detect-actions">
+              <button id="btn-download-piper" type="button" class="btn-accent tiny">Download Offline British Voice (~63 MB)</button>
+            </div>
+            <div id="piper-progress-wrap" class="update-progress-wrap hidden" style="margin-top:7px;">
+              <div id="piper-progress-fill" class="update-progress-fill" style="width:0%"></div>
+            </div>
           </div>
           <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--text-dim);margin-top:10px">
             <span>Custom Assistant Persona / Instructions</span>
@@ -525,13 +650,13 @@
               <span>Voice Trigger Phrase</span>
               <input id="input-routine-trigger" type="text" placeholder="e.g. chill mode" />
             </label>
-            <label style="grid-column: 1 / -1;">
-              <span>Steps (comma-separated: e.g. <code>play ott, volume down, timer 30 minutes</code>)</span>
+            <div class="field-group" style="grid-column: 1 / -1;">
+              <span class="field-label">Steps (comma-separated: e.g. <code>open spotify, volume 65, wait 2s, ask: give me a morning brief</code>)</span>
               <div class="input-with-btn">
-                <input id="input-routine-steps" type="text" placeholder="open spotify, play ott, volume down" />
+                <input id="input-routine-steps" type="text" placeholder="open spotify, play ott, volume 65, wait 2s, brightness 80" />
                 <button id="btn-add-routine" type="button" class="btn-accent tiny">+ Add Routine</button>
               </div>
-            </label>
+            </div>
           </div>
         </section>
       </div>
@@ -710,6 +835,10 @@
               <input id="check-active-app" type="checkbox" checked />
               <span>Active-App Context (focused window title)</span>
             </label>
+            <label class="checkbox-row" title="Pop-up visual cards appear over your screen without stealing keyboard focus from full-screen games or editors">
+              <input id="check-focus-safe" type="checkbox" checked />
+              <span>Focus-Safe Pop-Up Cards (never steal focus from games)</span>
+            </label>
           </div>
           <div class="input-with-btn">
             <input id="input-save-dir" type="text" placeholder="C:\Users\...\Pictures\MrHandy" />
@@ -759,10 +888,23 @@
                 <option value="pro">Nano Banana 3 (High Precision • Paid)</option>
               </select>
             </label>
-            <label>
-              <span>Local Model ID (LM Studio)</span>
+            <div class="field-group">
+              <span class="field-label">Local Fast Model ID (Optional — Everyday Chat)</span>
+              <input id="input-lm-fast-model" type="text" placeholder="Optional: e.g. qwen/qwen3-4b or qwen/qwen3-8b" />
+              <div class="preset-chip-row">
+                <button type="button" class="preset-chip" data-lm-fast-preset="qwen/qwen3-4b">Qwen3 4B</button>
+                <button type="button" class="preset-chip" data-lm-fast-preset="qwen/qwen3-8b">Qwen3 8B</button>
+                <button type="button" class="preset-chip" data-lm-fast-preset="">Same as Heavy</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <span class="field-label">Local Heavy Model ID (LM Studio — Coding / Vision)</span>
               <input id="input-lm-model" type="text" value="qwen/qwen4-35b-a3b" />
-            </label>
+              <div class="preset-chip-row">
+                <button type="button" class="preset-chip" data-lm-heavy-preset="qwen/qwen4-35b-a3b">Qwen4 35B</button>
+                <button type="button" class="preset-chip" data-lm-heavy-preset="google/gemma-3-12b">Gemma 3 12B</button>
+              </div>
+            </div>
             <label>
               <span>LM Studio Server URL</span>
               <input id="input-lm-url" type="text" value="http://127.0.0.1:1234/v1" />
@@ -873,6 +1015,23 @@
     <div class="resize-e" data-resize="e"></div>
     <div class="resize-s" data-resize="s"></div>
     <div class="resize-se" data-resize="se"></div>
+  </div>
+
+  <!-- QUICK COMMAND PALETTE (Ctrl+K) -->
+  <div id="cmd-palette" class="cmd-palette-backdrop hidden">
+    <div class="cmd-palette-box">
+      <div class="cmd-palette-head">
+        <span>⌘</span>
+        <input id="cmd-palette-input" type="text" placeholder="Run a routine, switch mode, open Workshop, search memories…" autocomplete="off" />
+        <kbd>Esc</kbd>
+      </div>
+      <div id="cmd-palette-list" class="cmd-palette-list"></div>
+      <div class="cmd-palette-foot">
+        <span>↑↓ Navigate</span>
+        <span>Enter Run</span>
+        <span>Ctrl+K Toggle</span>
+      </div>
+    </div>
   </div>
 
   <script src="./orb.js"></script>

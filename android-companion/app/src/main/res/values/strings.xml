@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mr. Handy</string>
+    <string name="accessibility_service_description">Allows Mr. Handy to inspect active screen controls and execute taps, swipes, scrolling, and text entry on your behalf without root.</string>
+</resources>

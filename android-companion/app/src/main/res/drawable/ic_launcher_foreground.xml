@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Thruster Glow Jet -->
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.85"
+        android:pathData="M48,72 L54,87 L60,72 Z" />
+    <path
+        android:fillColor="#E0F2FE"
+        android:pathData="M51,72 L54,81 L57,72 Z" />
+
+    <!-- Thruster Bell Nozzle -->
+    <path
+        android:fillColor="#475569"
+        android:pathData="M46,66 L62,66 L65,73 L43,73 Z" />
+
+    <!-- Left & Right Articulated Arms -->
+    <path
+        android:strokeColor="#94A3B8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M34,55 C26,58 24,66 28,72" />
+    <path
+        android:strokeColor="#94A3B8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M74,55 C82,58 84,66 80,72" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M28,72 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M80,72 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+
+    <!-- Top Optical Eye Stalks -->
+    <path
+        android:strokeColor="#CBD5E1"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M43,35 L38,24" />
+    <path
+        android:strokeColor="#CBD5E1"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M65,35 L70,24" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M37,23 m-4.2,0 a4.2,4.2 0 1,0 8.4,0 a4.2,4.2 0 1,0 -8.4,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M37,23 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M71,23 m-4.2,0 a4.2,4.2 0 1,0 8.4,0 a4.2,4.2 0 1,0 -8.4,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M71,23 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+
+    <!-- Main Chrome-Slate Spherical Chassis -->
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M54,31 A20,20 0 1,0 54,71 A20,20 0 1,0 54,31 Z" />
+    <path
+        android:fillColor="#64748B"
+        android:pathData="M35,51 A19,19 0 0,0 73,51 L35,51 Z" />
+    <!-- Equatorial Metallic Seam Band -->
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M34,48.5 L74,48.5 L74,53.5 L34,53.5 Z" />
+
+    <!-- Iconic Central Cyan Optical Lens -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M54,43 A8,8 0 1,0 54,59 A8,8 0 1,0 54,43 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,45.5 A5.5,5.5 0 1,0 54,56.5 A5.5,5.5 0 1,0 54,45.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M52,48 A2,2 0 1,0 52,52 A2,2 0 1,0 52,48 Z" />
+</vector>

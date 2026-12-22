@@ -1,0 +1,288 @@
+package com.mrhandy.companion.automation
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.util.Base64
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Non-root On-Device UI Automation Service.
+ * - Aggregates descendant text & contentDescription onto clickable containers (fixes Spotify/YouTube unlabeled tabs!)
+ * - Returns both interactive `elements` AND `visibleText` lines so Mr. Handy can read alarms, messages, and screens aloud
+ * - Supports instant tap (by text or coordinates), swipe, text input, and system navigation
+ */
+class HandyAccessibilityService : AccessibilityService() {
+
+  companion object {
+    @Volatile
+    var instance: HandyAccessibilityService? = null
+      private set
+
+    private val _connected = MutableStateFlow(false)
+    val connected: StateFlow<Boolean> = _connected
+  }
+
+  override fun onServiceConnected() {
+    super.onServiceConnected()
+    instance = this
+    _connected.value = true
+  }
+
+  override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+    // Passive on-demand querying keeps idle CPU & battery at ~0%
+  }
+
+  override fun onInterrupt() {
+    // no-op
+  }
+
+  override fun onDestroy() {
+    super.onDestroy()
+    if (instance === this) instance = null
+    _connected.value = false
+  }
+
+  private fun collectDescendantLabel(node: AccessibilityNodeInfo?, maxDepth: Int = 3): String {
+    if (node == null || maxDepth < 0) return ""
+    val parts = LinkedHashSet<String>()
+    fun gather(n: AccessibilityNodeInfo?, d: Int) {
+      if (n == null || d > maxDepth || parts.size >= 4) return
+      n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add(it.take(60)) }
+      n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add(it.take(60)) }
+      for (i in 0 until n.childCount) {
+        if (parts.size >= 4) break
+        gather(n.getChild(i), d + 1)
+      }
+    }
+    gather(node, 0)
+    return parts.joinToString(" • ").take(120)
+  }
+
+  fun dumpCompactUiTree(filter: String = "", maxNodes: Int = 65): JSONObject {
+    val root = rootInActiveWindow
+    val arr = JSONArray()
+    val visibleText = LinkedHashSet<String>()
+    val fLow = filter.trim().lowercase()
+    var counter = 0
+
+    fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+      if (node == null || depth > 22) return
+      val ownText = node.text?.toString()?.trim().orEmpty()
+      val ownDesc = node.contentDescription?.toString()?.trim().orEmpty()
+      val resId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
+      val clickable = node.isClickable
+      val scrollable = node.isScrollable
+      val editable = node.isEditable
+      val rect = Rect()
+      node.getBoundsInScreen(rect)
+
+      if (rect.width() > 0 && rect.height() > 0) {
+        if (ownText.isNotEmpty() && visibleText.size < 40) {
+          visibleText.add(ownText.take(120))
+        } else if (ownDesc.isNotEmpty() && visibleText.size < 40) {
+          visibleText.add(ownDesc.take(120))
+        }
+
+        val combinedLabel = when {
+          ownText.isNotEmpty() -> ownText
+          ownDesc.isNotEmpty() -> ownDesc
+          clickable || editable -> collectDescendantLabel(node, 3)
+          else -> ""
+        }
+
+        if (counter < maxNodes && (clickable || editable || scrollable || ownText.isNotEmpty() || ownDesc.isNotEmpty())) {
+          val searchable = "$ownText $ownDesc $combinedLabel $resId".lowercase()
+          val matches = fLow.isEmpty() || searchable.contains(fLow)
+          if (matches && (clickable || editable || scrollable || fLow.isNotEmpty())) {
+            counter++
+            val item = JSONObject()
+              .put("id", counter)
+              .put("cx", rect.centerX())
+              .put("cy", rect.centerY())
+              .put("bounds", JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom)))
+            if (combinedLabel.isNotEmpty()) item.put("label", combinedLabel.take(120))
+            if (ownText.isNotEmpty() && ownText != combinedLabel) item.put("text", ownText.take(120))
+            if (ownDesc.isNotEmpty() && ownDesc != combinedLabel) item.put("desc", ownDesc.take(120))
+            if (resId.isNotEmpty()) item.put("resId", resId)
+            if (clickable) item.put("clickable", true)
+            if (scrollable) item.put("scrollable", true)
+            if (editable) item.put("editable", true)
+            arr.put(item)
+          }
+        }
+      }
+
+      for (i in 0 until node.childCount) {
+        walk(node.getChild(i), depth + 1)
+      }
+    }
+
+    walk(root, 0)
+    return JSONObject()
+      .put("package", root?.packageName?.toString().orEmpty())
+      .put("count", arr.length())
+      .put("visibleText", JSONArray(visibleText.toList()))
+      .put("elements", arr)
+  }
+
+  fun tapCoords(x: Float, y: Float): Boolean {
+    val path = Path().apply { moveTo(x, y) }
+    val stroke = GestureDescription.StrokeDescription(path, 0, 70)
+    return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+  }
+
+  fun tapByText(query: String): Pair<Boolean, String> {
+    val root = rootInActiveWindow ?: return false to "No active window visible."
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return false to "Empty target text."
+
+    val matches = root.findAccessibilityNodeInfosByText(query)
+    val chosen = matches.firstOrNull { it.isClickable } ?: matches.firstOrNull()
+    if (chosen != null) {
+      var cur: AccessibilityNodeInfo? = chosen
+      while (cur != null) {
+        if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+          return true to "Clicked \"${chosen.text ?: chosen.contentDescription ?: query}\""
+        }
+        cur = cur.parent
+      }
+      val r = Rect()
+      chosen.getBoundsInScreen(r)
+      if (r.width() > 0 && r.height() > 0) {
+        tapCoords(r.centerX().toFloat(), r.centerY().toFloat())
+        return true to "Tapped (${r.centerX()}, ${r.centerY()}) on \"$query\""
+      }
+    }
+
+    // Fallback scan across content descriptions & aggregated descendant labels
+    val tree = dumpCompactUiTree(filter = q, maxNodes = 8)
+    val els = tree.optJSONArray("elements")
+    if (els != null && els.length() > 0) {
+      val first = els.getJSONObject(0)
+      val cx = first.optDouble("cx").toFloat()
+      val cy = first.optDouble("cy").toFloat()
+      tapCoords(cx, cy)
+      return true to "Tapped (${cx.toInt()}, ${cy.toInt()}) on \"${first.optString("label", first.optString("text", query))}\""
+    }
+    return false to "No UI element matching \"$query\" found on screen."
+  }
+
+  fun swipeDirection(direction: String): Boolean {
+    val dm = resources.displayMetrics
+    val w = dm.widthPixels.toFloat()
+    val h = dm.heightPixels.toFloat()
+    val cx = w * 0.5f
+    val cy = h * 0.5f
+    val (x1, y1, x2, y2) = when (direction.lowercase()) {
+      "up" -> listOf(cx, h * 0.74f, cx, h * 0.26f)
+      "down" -> listOf(cx, h * 0.26f, cx, h * 0.74f)
+      "left" -> listOf(w * 0.8f, cy, w * 0.2f, cy)
+      else -> listOf(w * 0.2f, cy, w * 0.8f, cy)
+    }
+    val path = Path().apply {
+      moveTo(x1, y1)
+      lineTo(x2, y2)
+    }
+    val stroke = GestureDescription.StrokeDescription(path, 0, 280)
+    return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+  }
+
+  fun typeIntoFocused(text: String): Boolean {
+    val root = rootInActiveWindow ?: return false
+    val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+    val args = Bundle().apply {
+      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+    }
+    return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+  }
+
+  fun performSystemNav(action: String): Boolean {
+    val code = when (action.lowercase()) {
+      "home" -> GLOBAL_ACTION_HOME
+      "back" -> GLOBAL_ACTION_BACK
+      "recents" -> GLOBAL_ACTION_RECENTS
+      "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+      "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+      else -> return false
+    }
+    return performGlobalAction(code)
+  }
+
+  /**
+   * Non-root Android 11+ Screen Vision snapshot (zero MediaProjection dialog!).
+   * Returns a compressed Base64 JPEG ready for Gemini or OpenRouter multimodal vision analysis.
+   */
+  fun captureScreenBase64Jpeg(maxWidth: Int = 860): Pair<String?, String?> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+      return null to "Screen vision requires Android 11 or newer."
+    }
+    val latch = CountDownLatch(1)
+    val b64Ref = AtomicReference<String?>(null)
+    val errRef = AtomicReference<String?>(null)
+
+    try {
+      takeScreenshot(
+        Display.DEFAULT_DISPLAY,
+        mainExecutor,
+        object : TakeScreenshotCallback {
+          override fun onSuccess(screenshot: ScreenshotResult) {
+            try {
+              val hwBuf = screenshot.hardwareBuffer
+              val cs = screenshot.colorSpace
+              val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, cs)
+              hwBuf.close()
+              if (hwBmp == null) {
+                errRef.set("Could not wrap screenshot buffer.")
+                latch.countDown()
+                return
+              }
+              val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+              hwBmp.recycle()
+              val scaled = if (soft.width > maxWidth && soft.width > 0) {
+                val targetH = ((soft.height.toLong() * maxWidth) / soft.width).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(soft, maxWidth, targetH, true).also {
+                  if (it !== soft) soft.recycle()
+                }
+              } else soft
+
+              val out = ByteArrayOutputStream()
+              scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
+              scaled.recycle()
+              b64Ref.set(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+            } catch (e: Exception) {
+              errRef.set(e.message ?: "Screenshot encoding failed")
+            } finally {
+              latch.countDown()
+            }
+          }
+
+          override fun onFailure(errorCode: Int) {
+            errRef.set("Android screenshot capture failed (code $errorCode).")
+            latch.countDown()
+          }
+        }
+      )
+      if (!latch.await(6, TimeUnit.SECONDS)) {
+        return null to "Screen capture timed out."
+      }
+      return b64Ref.get() to errRef.get()
+    } catch (e: Exception) {
+      return null to (e.message ?: "Screen capture failed")
+    }
+  }
+}

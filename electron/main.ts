@@ -10,11 +10,14 @@ import {
   shell,
   Tray,
 } from 'electron';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ActivityCategory, ActivityLevel, ActivityLogStore } from './services/activityLog';
+import { redactSecrets } from './services/atomicStore';
 import { BackgroundAgentKind, BackgroundAgentManager } from './services/backgroundAgents';
+import { CompanionBridgeServer } from './services/companionBridge';
 import {
   abortDesktopAgent,
   prewarmDesktopAgent,
@@ -26,12 +29,15 @@ import {
 import { ApprovalDecision, GeminiLiveManager } from './services/geminiLiveManager';
 import { GlobalWindowsPtt } from './services/globalPtt';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './services/mediaAndSearch';
+import { McpHubManager } from './services/mcpHub';
 import {
   prewarmOfflineSpeech,
   stopOfflineSpeech,
   transcribeOfflinePcm16k,
 } from './services/offlineSpeech';
 import {
+  downloadPiperBritishVoice,
+  getPiperVoiceStatus,
   prewarmNeuralTts,
   stopNeuralTts,
   synthesizeNeuralTts,
@@ -54,6 +60,7 @@ import {
   searchDuckDuckGoFree,
   searchSlickdealsFree,
   selectExternalModelForPrompt,
+  selectLocalModelForPrompt,
   testGeminiApiKey,
 } from './services/router';
 import { TimerManager } from './services/timerManager';
@@ -90,27 +97,32 @@ let memoryStore: MemoryStore;
 let warRoom: WarRoomManager;
 let activityLog: ActivityLogStore;
 let timerManager: TimerManager;
+let mcpHub: McpHubManager;
+let companionBridge: CompanionBridgeServer;
 let currentViewMode: WindowViewMode = 'orb';
+let orbExtraHeightPx = 0;
 const recentErrors: string[] = [];
 
 function recordError(msg: string, source = 'System', detail?: string) {
-  recentErrors.push(`[${new Date().toISOString()}] ${msg}`);
+  const safeMsg = redactSecrets(msg);
+  recentErrors.push(`[${new Date().toISOString()}] ${safeMsg}`);
   if (recentErrors.length > 25) recentErrors.shift();
   activityLog?.record({
     level: 'error',
     category: 'error',
     source,
-    summary: msg,
-    detail,
+    summary: safeMsg,
+    detail: detail ? redactSecrets(detail) : undefined,
   });
 }
 
 function getViewSize(mode: WindowViewMode): { width: number; height: number } {
   const raw = settingsStore.getRaw();
   if (mode === 'orb') {
-    if (raw.avatarSize === 'small') return { width: 224, height: 212 };
-    if (raw.avatarSize === 'large') return { width: 292, height: 282 };
-    return { width: 260, height: 250 };
+    const extra = Math.max(0, Math.min(110, Math.round(orbExtraHeightPx)));
+    if (raw.avatarSize === 'small') return { width: 224, height: 226 + extra };
+    if (raw.avatarSize === 'large') return { width: 292, height: 296 + extra };
+    return { width: 260, height: 266 + extra };
   }
   if (mode === 'media') return { width: 470, height: 430 };
   if (mode === 'wizard') return { width: 670, height: 730 };
@@ -181,6 +193,9 @@ function setWindowViewMode(mode: WindowViewMode) {
   }
 
   mainWindow.setBounds({ x: nextX, y: nextY, width: target.width, height: target.height }, false);
+  if (mode === 'media' && settingsStore.getRaw().focusSafePopups !== false) {
+    mainWindow.showInactive();
+  }
 }
 
 function startGlobalPttWatcher(requested?: string): { ok: boolean; shortcut: string } {
@@ -232,7 +247,6 @@ function createWindow() {
     title: '',
     icon: fs.existsSync(icoPath) ? icoPath : undefined,
     frame: false,
-    titleBarStyle: 'hidden',
     transparent: true,
     alwaysOnTop: true,
     resizable: false,
@@ -248,7 +262,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
@@ -266,7 +280,7 @@ function createWindow() {
   mainWindow.on('moved', () => {
     if (!mainWindow || currentViewMode !== 'orb') return;
     const b = mainWindow.getBounds();
-    settingsStore.update({ orbX: b.x, orbY: b.y });
+    settingsStore.updateOrbPosition(b.x, b.y);
   });
 
   mainWindow.on('closed', () => {
@@ -331,6 +345,7 @@ function sendToRenderer(channel: string, payload?: unknown) {
 function wireLiveEvents() {
   activityLog.on('entry', (entry) => sendToRenderer('logs:entry', entry));
   activityLog.on('cleared', () => sendToRenderer('logs:cleared'));
+  mcpHub.on('updated', (list) => sendToRenderer('mcp:updated', list));
   timerManager.on('updated', (list) => sendToRenderer('aura:timers-updated', list));
   timerManager.on('done', (info: { id: string; label: string; durationSec: number }) => {
     activityLog.record({
@@ -463,6 +478,17 @@ function registerIpc() {
     return { mode };
   });
 
+  ipcMain.on('window:set-orb-extra-height', (_e, extraPx: number) => {
+    const clamped = Number.isFinite(Number(extraPx)) ? Math.max(0, Math.min(110, Math.round(Number(extraPx)))) : 0;
+    if (clamped === orbExtraHeightPx) return;
+    orbExtraHeightPx = clamped;
+    if (currentViewMode === 'orb') {
+      setWindowViewMode('orb');
+    }
+  });
+
+  ipcMain.handle('app:get-version', () => app.getVersion());
+
   ipcMain.on('window:move-by', (_e, { dx, dy }: { dx: number; dy: number }) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const b = mainWindow.getBounds();
@@ -510,6 +536,9 @@ function registerIpc() {
       typeof patch.wakeWordSensitivity === 'number'
     ) {
       syncWakeWordSetting();
+    }
+    if (Array.isArray(patch.mcpServers)) {
+      mcpHub.syncServers(settingsStore.getRaw().mcpServers);
     }
     return updated;
   });
@@ -675,6 +704,7 @@ function registerIpc() {
   ipcMain.handle('history:load', () => settingsStore.loadHistory());
   ipcMain.handle('history:save', (_e, entries: PersistedChatEntry[]) => {
     settingsStore.saveHistory(entries);
+    companionBridge?.notifyLocalChatUpdated();
     return { ok: true };
   });
   ipcMain.handle('history:clear', () => {
@@ -703,18 +733,325 @@ function registerIpc() {
 
   ipcMain.handle(
     'tts:synthesize',
-    async (_e, payload: { text: string; voice?: string }) => {
-      const res = await synthesizeNeuralTts(payload?.text || '', payload?.voice);
+    async (_e, payload: { text: string; voice?: string; engine?: string }) => {
+      const raw = settingsStore.getRaw();
+      const engine =
+        payload?.engine === 'edge' || payload?.engine === 'piper' || payload?.engine === 'sapi' || payload?.engine === 'auto'
+          ? payload.engine
+          : raw.offlineTtsEngine || 'auto';
+      const res = await synthesizeNeuralTts(payload?.text || '', payload?.voice, engine);
       if (!res.ok) {
         activityLog.record({
           level: 'warn',
           category: 'voice',
           source: 'Neural TTS',
           summary: `Fallback to SAPI: ${res.error || 'synthesis failed'}`,
-          detail: `voice=${payload?.voice || 'default'}`,
+          detail: `voice=${payload?.voice || 'default'} engine=${engine}`,
         });
       }
       return res;
+    }
+  );
+  ipcMain.handle('tts:piper-status', () => getPiperVoiceStatus());
+  ipcMain.handle('tts:piper-download', async () => {
+    activityLog.record({
+      level: 'info',
+      category: 'action',
+      source: 'Piper Offline TTS',
+      summary: 'Downloading offline British neural voice (en_GB-alan-medium)…',
+    });
+    return downloadPiperBritishVoice((p) => sendToRenderer('tts:piper-progress', p));
+  });
+
+  // External MCP Server Hub IPC
+  ipcMain.handle('mcp:list-status', () => mcpHub.listStatus());
+  ipcMain.handle('mcp:reconnect', async () => {
+    mcpHub.syncServers(settingsStore.getRaw().mcpServers);
+    await mcpHub.connectEnabled();
+    return mcpHub.listStatus();
+  });
+
+  // Companion Bridge (LAN / Remote Sync, Local Qwen Routing & Voice Bridge) IPC
+  ipcMain.handle('companion:status', () => companionBridge.getStatus());
+  ipcMain.handle('companion:set-enabled', (_e, enable: boolean) => companionBridge.setEnabled(Boolean(enable)));
+  ipcMain.handle('companion:set-share-keys', (_e, enable: boolean) => companionBridge.setShareApiKeys(Boolean(enable)));
+  ipcMain.handle('companion:set-named-tunnel', (_e, payload: { token?: string; hostname?: string }) =>
+    companionBridge.setNamedTunnelConfig(String(payload?.token || ''), String(payload?.hostname || ''))
+  );
+  ipcMain.handle('companion:send-file-to-phone', (_e, filePath: string) =>
+    companionBridge.queueFileForPhone(String(filePath || ''))
+  );
+  ipcMain.handle('files:pick-file', async () => {
+    if (!mainWindow) return { canceled: true };
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Attach File for Mr. Handy',
+      properties: ['openFile'],
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    const fp = res.filePaths[0];
+    return { canceled: false, filePath: fp, name: path.basename(fp) };
+  });
+  ipcMain.handle('files:save-pasted', (_e, payload: { filename?: string; dataBase64?: string }) => {
+    const rawB64 = String(payload?.dataBase64 || '');
+    if (!rawB64) throw new Error('No pasted file data.');
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.length > 20 * 1024 * 1024) throw new Error('Pasted file exceeds 20 MB.');
+    const safe = path.basename(String(payload?.filename || 'pasted.png')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    const dir = path.join(os.tmpdir(), 'mrhandy-pasted');
+    fs.mkdirSync(dir, { recursive: true });
+    const fp = path.join(dir, `${Date.now()}-${safe}`);
+    fs.writeFileSync(fp, buf);
+    return { ok: true, filePath: fp, name: safe };
+  });
+  ipcMain.handle('companion:pair-code', () => companionBridge.generatePairingCode());
+  ipcMain.handle('companion:revoke', (_e, deviceId: string) => ({
+    ok: companionBridge.revokeDevice(String(deviceId || '')),
+    status: companionBridge.getStatus(),
+  }));
+  ipcMain.handle('companion:tunnel-start', () => companionBridge.startQuickTunnel());
+  ipcMain.handle('companion:tunnel-stop', () => {
+    companionBridge.stopQuickTunnel();
+    return companionBridge.getStatus();
+  });
+
+  // Android Companion / ADB MCP Bridge IPC
+  const resolveAdbPath = (): string => {
+    const candidates = [
+      process.env.ADB_PATH,
+      process.env.LOCALAPPDATA
+        ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools', 'adb.exe')
+        : '',
+      process.env.ANDROID_HOME ? path.join(process.env.ANDROID_HOME, 'platform-tools', 'adb.exe') : '',
+      path.join(os.homedir(), 'AppData', 'Local', 'Android', 'Sdk', 'platform-tools', 'adb.exe'),
+    ].filter(Boolean) as string[];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return '';
+  };
+
+  const resolveAndroidMcpScript = (): string => {
+    const devPath = path.join(app.getAppPath(), 'mcp-android', 'server.mjs');
+    if (fs.existsSync(devPath)) return devPath;
+    const unpackedPath = devPath.replace('app.asar', 'app.asar.unpacked');
+    if (fs.existsSync(unpackedPath)) return unpackedPath;
+    return devPath;
+  };
+
+  ipcMain.handle('android:status', async () => {
+    const adbPath = resolveAdbPath();
+    const adbCmd = adbPath || 'adb.exe';
+    let adbInstalled = Boolean(adbPath);
+    let devices: Array<{ serial: string; state: string; model?: string; transport: string }> = [];
+    let error = '';
+
+    try {
+      const { stdout } = await new Promise<{ stdout: string }>((resolve, reject) => {
+        execFile(adbCmd, ['devices', '-l'], { timeout: 6000, windowsHide: true }, (err, out) => {
+          if (err) reject(err);
+          else resolve({ stdout: String(out || '') });
+        });
+      });
+      adbInstalled = true;
+      devices = stdout
+        .split(/\r?\n/)
+        .slice(1)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const parts = line.split(/\s+/);
+          const serial = parts[0] || '';
+          const state = parts[1] || 'unknown';
+          const modelTok = parts.find((p) => p.startsWith('model:'));
+          return {
+            serial,
+            state,
+            model: modelTok ? modelTok.slice(6).replace(/_/g, ' ') : undefined,
+            transport: serial.includes(':') ? 'wireless' : serial.startsWith('emulator-') ? 'emulator' : 'usb',
+          };
+        })
+        .filter((d) => d.serial);
+    } catch (err) {
+      error = adbInstalled ? String((err as Error)?.message || err).slice(0, 160) : 'ADB not installed';
+    }
+
+    const mcpEntry = (settingsStore.getRaw().mcpServers || []).find((s) => s.id === 'builtin-android');
+    const mcpStatus = mcpHub.listStatus().find((s) => s.id === 'builtin-android');
+
+    return {
+      adbInstalled,
+      adbPath: adbPath || (adbInstalled ? 'adb.exe (PATH)' : ''),
+      devices,
+      mcpAttached: Boolean(mcpEntry && mcpEntry.enabled),
+      mcpConnected: Boolean(mcpStatus?.connected),
+      mcpToolCount: mcpStatus?.toolCount || 0,
+      error: error || undefined,
+    };
+  });
+
+  ipcMain.handle(
+    'android:connect-wireless',
+    async (_e, payload: { address: string; pairingCode?: string; pairAddress?: string }) => {
+      const adbCmd = resolveAdbPath() || 'adb.exe';
+      const address = String(payload?.address || '').trim();
+      if (!/^[a-zA-Z0-9._-]+:\d{2,5}$/.test(address)) {
+        return { ok: false, message: 'Enter a valid IP:port (e.g. 192.168.1.42:37845).' };
+      }
+      const run = (args: string[]) =>
+        new Promise<string>((resolve, reject) => {
+          execFile(adbCmd, args, { timeout: 12000, windowsHide: true }, (err, out, errOut) => {
+            const combined = `${out || ''}\n${errOut || ''}`.trim();
+            if (err) reject(new Error(combined || err.message));
+            else resolve(combined);
+          });
+        });
+
+      try {
+        const notes: string[] = [];
+        const code = String(payload?.pairingCode || '').replace(/\D/g, '').slice(0, 8);
+        if (code) {
+          const pairAddr = String(payload?.pairAddress || address).trim();
+          notes.push(await run(['pair', pairAddr, code]));
+        }
+        notes.push(await run(['connect', address]));
+        const summary = notes.filter(Boolean).join(' • ').slice(0, 260);
+        activityLog.record({
+          level: 'info',
+          category: 'action',
+          source: 'Android Bridge',
+          summary: `Wireless ADB: ${summary}`,
+        });
+        return { ok: true, message: summary || `Connected to ${address}` };
+      } catch (err) {
+        return { ok: false, message: String((err as Error)?.message || err).slice(0, 240) };
+      }
+    }
+  );
+
+  ipcMain.handle('android:toggle-mcp', async (_e, enable: boolean) => {
+    const raw = settingsStore.getRaw();
+    const existing = Array.isArray(raw.mcpServers) ? raw.mcpServers : [];
+    const filtered = existing.filter((s) => s.id !== 'builtin-android');
+    if (enable) {
+      const scriptPath = resolveAndroidMcpScript();
+      const adbPath = resolveAdbPath();
+      filtered.unshift({
+        id: 'builtin-android',
+        name: 'Android Phone',
+        command: process.execPath === process.argv[0] && /electron/i.test(process.execPath) ? 'node' : 'node',
+        args: [scriptPath],
+        env: adbPath ? { ADB_PATH: adbPath } : undefined,
+        enabled: true,
+      });
+    }
+    const updated = settingsStore.update({ mcpServers: filtered });
+    mcpHub.syncServers(updated.mcpServers);
+    await mcpHub.connectEnabled();
+    sendToRenderer('aura:settings-updated', settingsStore.getPublic());
+    const st = mcpHub.listStatus().find((s) => s.id === 'builtin-android');
+    return {
+      ok: true,
+      attached: Boolean(enable),
+      connected: Boolean(st?.connected),
+      toolCount: st?.toolCount || 0,
+    };
+  });
+
+  // Drag-and-Drop File Analysis on Mr. Handy's Orb / Chat
+  ipcMain.handle(
+    'files:analyze-dropped',
+    async (_e, payload: { filePath: string; instruction?: string }) => {
+      const rawPath = String(payload?.filePath || '').trim();
+      if (!rawPath || !fs.existsSync(rawPath)) {
+        throw new Error('Dropped file could not be read.');
+      }
+      const stat = fs.statSync(rawPath);
+      if (!stat.isFile()) {
+        throw new Error('Please drop a single file (not a folder).');
+      }
+      const ext = path.extname(rawPath).toLowerCase();
+      const baseName = path.basename(rawPath);
+      const isImage = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']).has(ext);
+      const instruction =
+        String(payload?.instruction || '').trim() ||
+        (isImage
+          ? `Analyze this dropped image ("${baseName}") and give me a crisp summary.`
+          : `Summarize and explain the key points of this file ("${baseName}").`);
+
+      let imageBase64: string | undefined;
+      let imageDataUrl: string | undefined;
+      let fileContext = '';
+      if (isImage) {
+        if (stat.size > 12 * 1024 * 1024) throw new Error('Image is larger than 12MB.');
+        let ni = nativeImage.createFromPath(rawPath);
+        if (ni.isEmpty()) throw new Error('Could not decode dropped image.');
+        const sz = ni.getSize();
+        if (sz.width > 1280) {
+          ni = ni.resize({ width: 1280, height: Math.max(1, Math.round((sz.height * 1280) / sz.width)) });
+        }
+        const jpg = ni.toJPEG(78);
+        imageBase64 = jpg.toString('base64');
+        imageDataUrl = `data:image/jpeg;base64,${imageBase64}`;
+      } else {
+        const fd = fs.openSync(rawPath, 'r');
+        try {
+          const cap = Math.min(stat.size, 80_000);
+          const buf = Buffer.alloc(cap);
+          const read = fs.readSync(fd, buf, 0, cap, 0);
+          fileContext = buf.subarray(0, read).toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (stat.size > 80_000) {
+          fileContext += `\n\n[Truncated at 80KB of ${Math.round(stat.size / 1024)}KB]`;
+        }
+      }
+
+      const settings = settingsStore.getRaw();
+      const apiKey = settingsStore.getGeminiApiKey();
+      const extKey = settingsStore.getExternalApiKey();
+      const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+      const fullPrompt = fileContext
+        ? `${instruction}\n\n--- FILE: ${baseName} ---\n${fileContext}`
+        : instruction;
+
+      if (settings.mode === 'offline-local' || (!apiKey && !hasExt)) {
+        const reply = await queryLocalLmStudio({
+          prompt: fullPrompt,
+          systemPrompt: settings.customPersona,
+          imageBase64,
+          baseUrl: settings.lmStudioBaseUrl,
+          model: settings.lmStudioModel,
+        });
+        sendToRenderer('aura:metric', { type: 'qwen', amount: 1 });
+        return {
+          text: reply.text,
+          source: `Dropped File • Local ${reply.model} ($0)`,
+          fileName: baseName,
+          imageDataUrl,
+        };
+      }
+
+      const useExternal = settings.mode === 'external-api' || !apiKey;
+      const res = await askDeepThinker({
+        apiKey,
+        question: fullPrompt,
+        model: useExternal ? 'external' : settings.deepThinkerModel || 'auto',
+        imageBase64,
+        externalConfig: {
+          provider: settings.externalProvider,
+          baseUrl: settings.externalBaseUrl,
+          apiKey: extKey,
+          model: settings.externalModel,
+        },
+      });
+      sendToRenderer('aura:metric', { type: 'deep-think', amount: 1 });
+      return {
+        text: res.answer,
+        source: `Dropped File • ${res.modelUsed}`,
+        fileName: baseName,
+        imageDataUrl,
+      };
     }
   );
 
@@ -832,6 +1169,39 @@ function registerIpc() {
     }
   );
 
+  const runRoutineAiStep = async (aiPrompt: string): Promise<string> => {
+    const raw = settingsStore.getRaw();
+    const apiKey = settingsStore.getGeminiApiKey();
+    const extKey = settingsStore.getExternalApiKey();
+    const hasExt = Boolean(extKey && raw.externalProvider !== 'none');
+    if (raw.mode === 'offline-local' || (!apiKey && !hasExt)) {
+      const pick = selectLocalModelForPrompt({
+        prompt: aiPrompt,
+        fastModel: raw.lmStudioFastModel,
+        heavyModel: raw.lmStudioModel,
+      });
+      const r = await queryLocalLmStudio({
+        prompt: aiPrompt,
+        systemPrompt: raw.customPersona,
+        baseUrl: raw.lmStudioBaseUrl,
+        model: pick.model,
+      });
+      return r.text;
+    }
+    const r = await askDeepThinker({
+      apiKey,
+      question: aiPrompt,
+      model: raw.mode === 'external-api' || !apiKey ? 'external' : raw.deepThinkerModel || 'auto',
+      externalConfig: {
+        provider: raw.externalProvider,
+        baseUrl: raw.externalBaseUrl,
+        apiKey: extKey,
+        model: raw.externalModel,
+      },
+    });
+    return r.answer;
+  };
+
   // Instant Timers & Custom Voice Routines
   ipcMain.handle('timers:list', () => timerManager.list());
   ipcMain.handle('timers:cancel', (_e, idOrLabel?: string) => timerManager.cancel(idOrLabel));
@@ -841,7 +1211,7 @@ function registerIpc() {
       triggerOrName,
       memoryStore.getProfile(),
       (patch) => memoryStore.updateProfile(patch),
-      { timerManager, routines: settings.voiceRoutines }
+      { timerManager, routines: settings.voiceRoutines, runAiStep: runRoutineAiStep }
     );
     activityLog.record({
       level: 'info',
@@ -854,8 +1224,11 @@ function registerIpc() {
 
   ipcMain.handle('web:search', async (_e, query: string) => {
     const apiKey = settingsStore.getGeminiApiKey();
-    if (!apiKey) throw new Error('Gemini Studio API key is required for Live Web Search.');
-    const res = await searchLiveWeb({ apiKey, query });
+    const res = await searchLiveWeb({
+      apiKey: apiKey || '',
+      query,
+      units: memoryStore.getProfile().units,
+    });
     sendToRenderer('aura:metric', { type: 'search', amount: 1 });
     return res;
   });
@@ -869,6 +1242,7 @@ function registerIpc() {
       apiKey,
       instruction,
       monitorMode: raw.monitorMode,
+      clearOverlayFirst: () => overlayManager.clear(),
     });
     if (res.annotations.length) {
       await overlayManager.showAnnotations({
@@ -956,7 +1330,6 @@ function registerIpc() {
       _e,
       payload: { kind?: WarRoomCardKind; title: string; content: string; boardName?: string }
     ) => {
-      if (payload.boardName) warRoom.switchOrCreateBoard(payload.boardName);
       const card = warRoom.pinCard(payload);
       warRoom.open();
       return card;
@@ -1038,7 +1411,7 @@ function registerIpc() {
           prompt,
           memoryStore.getProfile(),
           (patch) => memoryStore.updateProfile(patch),
-          { timerManager, routines: settings.voiceRoutines }
+          { timerManager, routines: settings.voiceRoutines, runAiStep: runRoutineAiStep }
         );
         if (fast.handled && fast.text) {
           activityLog.record({
@@ -1175,12 +1548,50 @@ function registerIpc() {
         baseUrl: settings.externalBaseUrl,
         apiKey: extKey,
         model: routed.model,
-        systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), and run instant Windows quick actions.`,
+        systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), run instant Windows quick actions, and call user-connected MCP Hub servers.`,
         prompt: effectivePrompt,
         imageBase64,
         history: payload.history,
+        extraMcpTools: mcpHub.listTools(),
         toolExecutor: async (call) => {
           const a = call.args || {};
+          if (mcpHub.hasTool(call.name)) {
+            const toolDef = mcpHub.getTool(call.name);
+            const label = toolDef ? `${toolDef.serverName} → ${toolDef.name}` : call.name;
+            if (toolDef?.requiresConfirmation && settingsStore.getRaw().antigravityApproval === 'ask') {
+              const decision = await liveManager.requestUserApproval(
+                `Allow ${label} with ${JSON.stringify(a).slice(0, 180)}?`,
+                'fast'
+              );
+              if (decision === 'cancel') {
+                sendToRenderer('aura:chat', {
+                  role: 'system',
+                  text: `Cancelled MCP action: ${label}`,
+                  source: 'Safety Gate',
+                });
+                return { ok: false, cancelledByUser: true };
+              }
+            }
+            const mcpRes = await mcpHub.callTool(call.name, a);
+            const firstImg = mcpRes.images?.[0];
+            if (firstImg) {
+              const imageDataUrl = `data:${firstImg.mimeType};base64,${firstImg.data}`;
+              sendToRenderer('aura:visual', {
+                kind: 'image',
+                title: label,
+                caption: mcpRes.output.slice(0, 180),
+                src: imageDataUrl,
+                durationSec: settings.mediaAutoCollapseSec,
+              });
+            }
+            activityLog.record({
+              level: mcpRes.ok ? 'info' : 'warn',
+              category: 'action',
+              source: `MCP • ${label}`,
+              summary: mcpRes.output.slice(0, 200),
+            });
+            return { ok: mcpRes.ok, output: mcpRes.output, imageAttached: Boolean(firstImg) };
+          }
           if (call.name === 'spawn_background_agent') {
             const kind =
               a.kind === 'builder' || a.kind === 'watcher' || a.kind === 'reminder'
@@ -1459,7 +1870,7 @@ function registerIpc() {
           prompt,
           memoryStore.getProfile(),
           (patch) => memoryStore.updateProfile(patch),
-          { timerManager, routines: settings.voiceRoutines }
+          { timerManager, routines: settings.voiceRoutines, runAiStep: runRoutineAiStep }
         );
         if (fast.handled && fast.text) {
           activityLog.record({
@@ -1476,31 +1887,51 @@ function registerIpc() {
         }
       }
 
+      const extKey = settingsStore.getExternalApiKey();
+      const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
       const wantsPcControl =
         /\b(antigravity|take control|click on|control my screen|open steam|maximize|edit my file|run a script|install )\b/.test(
           lower
         );
-      if (wantsPcControl && apiKey) {
+      if (wantsPcControl && (apiKey || hasExt)) {
         const complexity = /\b(build|refactor|debug|architect|project|app)\b/.test(lower)
           ? 'advanced'
           : 'fast';
-        const res = await runDirectDesktopAgent({
-          apiKey,
-          task: prompt,
-          complexity,
-          preferredModel: settings.desktopAgentModel,
-          onProgress: (stepMsg) => {
-            sendToRenderer('aura:status', stepMsg);
-            sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
-          },
-        });
-        sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
-        return {
-          text: res.summary,
-          source: res.tierUsed,
-          routedTo: 'antigravity',
-          imageDataUrl: res.lastScreenshotDataUrl,
-        };
+        sendToRenderer('aura:pc-active', true);
+        try {
+          const res = apiKey
+            ? await runDirectDesktopAgent({
+                apiKey,
+                task: prompt,
+                complexity,
+                preferredModel: settings.desktopAgentModel,
+                mouseGrabAbort: settings.mouseGrabAbort !== false,
+                onProgress: (stepMsg) => {
+                  sendToRenderer('aura:status', stepMsg);
+                  sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+                },
+              })
+            : await runExternalDesktopAgent({
+                baseUrl: settings.externalBaseUrl,
+                apiKey: extKey,
+                model: settings.externalModel || 'anthropic/claude-sonnet-4',
+                task: prompt,
+                mouseGrabAbort: settings.mouseGrabAbort !== false,
+                onProgress: (stepMsg) => {
+                  sendToRenderer('aura:status', stepMsg);
+                  sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+                },
+              });
+          sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
+          return {
+            text: res.summary,
+            source: res.tierUsed,
+            routedTo: 'antigravity',
+            imageDataUrl: res.lastScreenshotDataUrl,
+          };
+        } finally {
+          sendToRenderer('aura:pc-active', false);
+        }
       }
 
       let effectivePrompt = prompt;
@@ -1520,9 +1951,9 @@ function registerIpc() {
           );
           if (wantsRewrite) {
             copyBackLocal = true;
-            effectivePrompt = `${prompt}\n\n[User Clipboard Content]:\n${clip.text}\n\nReturn ONLY the clean transformed text with no intro or markdown fences.`;
+            effectivePrompt = `${effectivePrompt}\n\n[User Clipboard Content]:\n${clip.text}\n\nReturn ONLY the clean transformed text with no intro or markdown fences.`;
           } else {
-            effectivePrompt = `${prompt}\n\n[User Clipboard Content]:\n${clip.text}`;
+            effectivePrompt = `${effectivePrompt}\n\n[User Clipboard Content]:\n${clip.text}`;
           }
         }
       }
@@ -1562,12 +1993,18 @@ function registerIpc() {
 
       const memDigest =
         settings.memoryAutoInject !== false ? memoryStore.buildCompactInjection(700) : '';
+      const localPick = selectLocalModelForPrompt({
+        prompt,
+        fastModel: settings.lmStudioFastModel,
+        heavyModel: settings.lmStudioModel,
+        includeScreen: autoLook,
+      });
       const reply = await queryLocalLmStudio({
         prompt: effectivePrompt,
         systemPrompt: `${settings.customPersona}${memDigest}`,
         imageBase64,
         baseUrl: settings.lmStudioBaseUrl,
-        model: settings.lmStudioModel,
+        model: localPick.model,
         history: payload.history,
       });
 
@@ -1634,16 +2071,61 @@ app.whenReady().then(() => {
   memoryStore = new MemoryStore();
   warRoom = new WarRoomManager();
   timerManager = new TimerManager();
-  liveManager = new GeminiLiveManager(settingsStore, overlayManager, agentManager, memoryStore, warRoom);
+  mcpHub = new McpHubManager();
+  mcpHub.syncServers(settingsStore.getRaw().mcpServers);
+  companionBridge = new CompanionBridgeServer(
+    settingsStore,
+    memoryStore,
+    timerManager,
+    agentManager,
+    warRoom,
+    activityLog
+  );
+  companionBridge.on('updated', (st) => sendToRenderer('companion:updated', st));
+  companionBridge.on('chat-synced', (entries) => sendToRenderer('companion:chat-synced', entries));
+  companionBridge.on('file-received', (info) => sendToRenderer('companion:file-received', info));
+  if (process.argv.includes('--companion-tunnel') || process.argv.includes('--companion-pair')) {
+    void (async () => {
+      await companionBridge.setEnabled(true);
+      let tunnelUrl: string | undefined;
+      let tunnelError: string | undefined;
+      if (process.argv.includes('--companion-tunnel')) {
+        const t = await companionBridge.startQuickTunnel();
+        tunnelUrl = t.url;
+        tunnelError = t.error;
+      }
+      const pair = process.argv.includes('--companion-pair') ? await companionBridge.generatePairingCode() : null;
+      console.log(
+        '[COMPANION_PAIR_READY] ' +
+          JSON.stringify({
+            tunnelUrl,
+            tunnelError,
+            code: pair?.code,
+            expiresAt: pair?.expiresAt,
+            urls: pair?.urls,
+            qrPayload: pair?.qrPayload,
+          })
+      );
+    })();
+  }
+  liveManager = new GeminiLiveManager(
+    settingsStore,
+    overlayManager,
+    agentManager,
+    memoryStore,
+    warRoom,
+    timerManager,
+    mcpHub
+  );
   globalPtt = new GlobalWindowsPtt();
   wakeWord = new LocalWakeWordEngine();
   wireLiveEvents();
   registerIpc();
   createWindow();
   setupTray();
-  prewarmOfflineSpeech();
-  prewarmNeuralTts();
-  prewarmDesktopAgent();
+  setTimeout(() => prewarmDesktopAgent(), 400);
+  setTimeout(() => prewarmOfflineSpeech(), 1400);
+  setTimeout(() => prewarmNeuralTts(), 2400);
   syncWakeWordSetting();
 
   // Silent non-intrusive GitHub Releases update check 6s after boot
@@ -1687,6 +2169,8 @@ app.on('will-quit', () => {
   agentManager?.shutdown();
   warRoom?.shutdown();
   timerManager?.shutdown();
+  companionBridge?.shutdown();
+  mcpHub?.shutdown();
   overlayManager?.destroy();
   activityLog?.flushNow();
 });

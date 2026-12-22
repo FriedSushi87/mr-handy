@@ -75,7 +75,7 @@ export async function generateImageViaExternal(options: {
     const outDir = options.saveDir?.trim() || path.join(os.homedir(), 'Pictures', 'MrHandy');
     fs.mkdirSync(outDir, { recursive: true });
     const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const stamp = `${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${Math.random().toString(36).slice(2, 6)}`;
     const filePath = path.join(outDir, `mr-handy-${stamp}.${ext}`);
     fs.writeFileSync(filePath, Buffer.from(b64, 'base64'));
     return {
@@ -241,7 +241,7 @@ export async function generateCustomImage(options: {
         const outDir = options.saveDir?.trim() || path.join(os.homedir(), 'Pictures', 'MrHandy');
         fs.mkdirSync(outDir, { recursive: true });
         const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : 'png';
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const stamp = `${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}-${Math.random().toString(36).slice(2, 6)}`;
         const filePath = path.join(outDir, `mr-handy-${stamp}.${ext}`);
         fs.writeFileSync(filePath, Buffer.from(imgData, 'base64'));
 
@@ -304,9 +304,10 @@ const WMO_WEATHER_LABELS: Record<number, string> = {
 /**
  * Ultra-fast (<350ms, $0) live weather via Open-Meteo Geocoding + Forecast API (no API key required).
  */
-export async function fetchInstantWeather(location: string): Promise<WebSearchResult | null> {
+export async function fetchInstantWeather(location: string, units = '°F / mph'): Promise<WebSearchResult | null> {
   const cleanLoc = location.replace(/[?!.,]+$/g, '').trim();
   if (!cleanLoc || cleanLoc.length < 2) return null;
+  const preferMetric = /°c|celsius|km\/h|metric/i.test(String(units || ''));
 
   try {
     const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanLoc)}&count=1&language=en&format=json`;
@@ -349,21 +350,35 @@ export async function fetchInstantWeather(location: string): Promise<WebSearchRe
     const tempF = Math.round(cur.temperature_2m);
     const tempC = Math.round(((cur.temperature_2m - 32) * 5) / 9);
     const feelsF = typeof cur.apparent_temperature === 'number' ? Math.round(cur.apparent_temperature) : tempF;
+    const feelsC = Math.round(((feelsF - 32) * 5) / 9);
     const hum = typeof cur.relative_humidity_2m === 'number' ? Math.round(cur.relative_humidity_2m) : null;
-    const wind = typeof cur.wind_speed_10m === 'number' ? Math.round(cur.wind_speed_10m) : null;
+    const windMph = typeof cur.wind_speed_10m === 'number' ? Math.round(cur.wind_speed_10m) : null;
+    const windKmh = windMph !== null ? Math.round(windMph * 1.60934) : null;
     const cond = WMO_WEATHER_LABELS[Number(cur.weather_code ?? -1)] || 'Clear';
     const hiF = wx.daily?.temperature_2m_max?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_max[0]) : null;
     const loF = wx.daily?.temperature_2m_min?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_min[0]) : null;
+    const hiC = hiF !== null ? Math.round(((hiF - 32) * 5) / 9) : null;
+    const loC = loF !== null ? Math.round(((loF - 32) * 5) / 9) : null;
 
     const placeLabel = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
     const lines = [
       `**Current Weather — ${placeLabel}**`,
-      `- **Temperature:** ${tempF}°F (${tempC}°C)${feelsF !== tempF ? ` • Feels like ${feelsF}°F` : ''}`,
+      preferMetric
+        ? `- **Temperature:** ${tempC}°C (${tempF}°F)${feelsC !== tempC ? ` • Feels like ${feelsC}°C` : ''}`
+        : `- **Temperature:** ${tempF}°F (${tempC}°C)${feelsF !== tempF ? ` • Feels like ${feelsF}°F` : ''}`,
       `- **Conditions:** ${cond}`,
     ];
     if (hum !== null) lines.push(`- **Humidity:** ${hum}%`);
-    if (wind !== null) lines.push(`- **Wind:** ${wind} mph`);
-    if (hiF !== null && loF !== null) lines.push(`- **Today's Range:** High ${hiF}°F / Low ${loF}°F`);
+    if (windMph !== null) {
+      lines.push(preferMetric ? `- **Wind:** ${windKmh} km/h` : `- **Wind:** ${windMph} mph`);
+    }
+    if (hiF !== null && loF !== null) {
+      lines.push(
+        preferMetric
+          ? `- **Today's Range:** High ${hiC}°C / Low ${loC}°C`
+          : `- **Today's Range:** High ${hiF}°F / Low ${loF}°F`
+      );
+    }
 
     return {
       answer: lines.join('\n'),
@@ -395,11 +410,12 @@ function extractWeatherLocation(query: string): string | null {
 export async function searchLiveWeb(options: {
   apiKey: string;
   query: string;
+  units?: string;
 }): Promise<WebSearchResult> {
   // Fast-path #1: Instant Weather (<350ms, $0)
   const weatherLoc = extractWeatherLocation(options.query);
   if (weatherLoc) {
-    const instant = await fetchInstantWeather(weatherLoc);
+    const instant = await fetchInstantWeather(weatherLoc, options.units);
     if (instant) return instant;
   }
 
@@ -422,6 +438,26 @@ export async function searchLiveWeb(options: {
     }
   }
 
+  // If no Gemini key is configured, go straight to $0 DuckDuckGo + Slickdeals!
+  if (!options.apiKey?.trim()) {
+    const [ddg, sd] = await Promise.all([
+      searchDuckDuckGoFree(options.query),
+      slickdealsPromise || Promise.resolve({ contextText: '', sources: [] }),
+    ]);
+    const combined = [sd.contextText ? `### Slickdeals Live Feed\n${sd.contextText}` : '', ddg.contextText]
+      .filter(Boolean)
+      .join('\n\n');
+    const sources = [...sd.sources, ...ddg.sources].slice(0, 8);
+    if (combined) {
+      return {
+        answer: combined,
+        sources,
+        modelUsed: 'DuckDuckGo + Slickdeals ($0)',
+      };
+    }
+    throw new Error('No web results found. Add a Gemini API key for Google Search grounding.');
+  }
+
   const genaiMod = await loadGenAI();
   const ai = new genaiMod.GoogleGenAI({
     apiKey: options.apiKey,
@@ -429,6 +465,7 @@ export async function searchLiveWeb(options: {
   });
 
   const model = 'gemini-4-hydrogen';
+  let timeoutHandle: NodeJS.Timeout | null = null;
   try {
     const res = await Promise.race([
       ai.models.generateContent({
@@ -439,10 +476,11 @@ export async function searchLiveWeb(options: {
           tools: [{ googleSearch: {} }],
         },
       }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Live search timed out after 15s')), 15_000)
-      ),
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('Live search timed out after 15s')), 15_000);
+      }),
     ]);
+    if (timeoutHandle) clearTimeout(timeoutHandle);
 
     const chunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
     const sources: Array<{ title: string; url: string }> = [];
@@ -477,6 +515,7 @@ export async function searchLiveWeb(options: {
       modelUsed: model,
     };
   } catch {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
     // Fast DuckDuckGo $0 fallback if Gemini Search grounding stalls
     const ddg = await searchDuckDuckGoFree(options.query);
     if (ddg.contextText) {
@@ -571,16 +610,16 @@ export async function askDeepThinker(options: {
     model: string;
   };
 }): Promise<DeepThinkResult> {
-  if (
-    options.model === 'external' &&
+  const hasExternal = Boolean(
     options.externalConfig &&
-    options.externalConfig.provider !== 'none' &&
-    options.externalConfig.apiKey
-  ) {
+      options.externalConfig.provider !== 'none' &&
+      options.externalConfig.apiKey
+  );
+  if ((options.model === 'external' || (options.model === 'auto' && !options.apiKey?.trim())) && hasExternal) {
     return askExternalOpenAiCompatible({
-      baseUrl: options.externalConfig.baseUrl,
-      apiKey: options.externalConfig.apiKey,
-      model: options.externalConfig.model,
+      baseUrl: options.externalConfig!.baseUrl,
+      apiKey: options.externalConfig!.apiKey,
+      model: options.externalConfig!.model,
       question: options.question,
       imageBase64: options.imageBase64,
       clipboardText: options.clipboardText,
@@ -588,7 +627,10 @@ export async function askDeepThinker(options: {
   }
 
   const genaiMod = await loadGenAI();
-  const ai = new genaiMod.GoogleGenAI({ apiKey: options.apiKey });
+  const ai = new genaiMod.GoogleGenAI({
+    apiKey: options.apiKey,
+    httpOptions: { timeout: 90_000 },
+  });
 
   const primaryModel = options.model === 'gemini-4-neon' ? 'gemini-4-neon' : 'gemini-4-carbon';
   const fallbackModel = primaryModel === 'gemini-4-carbon' ? 'gemini-4-neon' : 'gemini-4-carbon';
@@ -630,5 +672,141 @@ export async function askDeepThinker(options: {
     }
   }
 
+  // Automatic failover to External OpenRouter/OpenAI Smart model if Gemini Deep Thinker fails!
+  if (hasExternal) {
+    return askExternalOpenAiCompatible({
+      baseUrl: options.externalConfig!.baseUrl,
+      apiKey: options.externalConfig!.apiKey,
+      model: options.externalConfig!.model,
+      question: options.question,
+      imageBase64: options.imageBase64,
+      clipboardText: options.clipboardText,
+    });
+  }
+
   throw new Error(`Deep Thinker escalation failed. ${lastErr}`);
+}
+
+export interface TieredGeminiResult {
+  answer: string;
+  modelUsed: string;
+  tier: 'Flash' | 'Hydrogen' | 'Neon' | 'Carbon';
+  latencyMs: number;
+}
+
+/**
+ * Smart cost- and latency-aware Gemini chat router:
+ * - Casual chat / quick Q&A -> gemini-2.5-flash (sub-second, pennies)
+ * - Complex reasoning / coding / math -> gemini-4-hydrogen (fallback: gemini-2.5-flash)
+ * - MCP / multi-step tool control -> gemini-4-neon (fallback: gemini-4-hydrogen -> gemini-2.5-flash)
+ * - Explicit deep-thinker request -> gemini-4-carbon (only when requested!)
+ */
+export async function askGeminiTieredChat(options: {
+  apiKey: string;
+  systemPrompt: string;
+  prompt: string;
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  imageBase64?: string;
+  requiresTools?: boolean;
+}): Promise<TieredGeminiResult> {
+  const t0 = Date.now();
+  const cleanPrompt = String(options.prompt || '').trim();
+  const low = cleanPrompt.toLowerCase();
+
+  const wantsCarbon =
+    /\b(think deeper|deep think|deep research|use carbon|gemini carbon|thorough architecture|comprehensive audit)\b/i.test(
+      low
+    );
+  const wantsNeon =
+    Boolean(options.requiresTools) ||
+    /\b(use neon|gemini neon|mcp|automate|control my pc|control my phone|multi-step|workflow)\b/i.test(low);
+  const wantsHydrogen =
+    Boolean(options.imageBase64) ||
+    cleanPrompt.length > 260 ||
+    /\b(code|debug|refactor|typescript|kotlin|python|javascript|sql|algorithm|regex|compare|analyze|strategy|plan|explain in detail|write a script|build a|math|prove)\b/i.test(
+      low
+    );
+
+  const isCasualChitChat =
+    !options.imageBase64 &&
+    cleanPrompt.length <= 80 &&
+    /^(hi|hey|hello|good (morning|afternoon|evening|night)|how are you|what'?s up|sup|thanks|thank you|cool|nice|ok|okay|lol|haha|bye|goodbye|who are you|tell me a joke)\b/i.test(
+      low
+    );
+
+  const wantsLiveWeb =
+    /\b(rating|ratings|score|scores|news|latest|today|yesterday|price|prices|cost|release|weather|forecast|season|episode|imdb|rotten tomatoes|stock|crypto|election|who won|when does|current|2025|2026|2027)\b/i.test(
+      low
+    );
+
+  const tier: TieredGeminiResult['tier'] = wantsCarbon
+    ? 'Carbon'
+    : wantsNeon
+      ? 'Neon'
+      : wantsHydrogen
+        ? 'Hydrogen'
+        : 'Flash';
+
+  const candidates: string[] =
+    tier === 'Carbon'
+      ? ['gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']
+      : tier === 'Neon'
+        ? ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']
+        : tier === 'Hydrogen'
+          ? ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']
+          : isCasualChitChat && !wantsLiveWeb
+            ? ['gemini-3.5-flash-lite', 'gemini-3.8-flash']
+            : ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+
+  const genaiMod = await loadGenAI();
+  const ai = new genaiMod.GoogleGenAI({
+    apiKey: options.apiKey,
+    httpOptions: { timeout: tier === 'Carbon' ? 75_000 : 30_000 },
+  });
+
+  const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+  for (const h of (options.history || []).slice(-8)) {
+    const txt = String(h.text || '').trim();
+    if (!txt) continue;
+    contents.push({
+      role: h.role === 'user' ? 'user' : 'model',
+      parts: [{ text: txt }],
+    });
+  }
+  const userParts: Array<Record<string, unknown>> = [{ text: cleanPrompt }];
+  if (options.imageBase64) {
+    userParts.push({ inlineData: { mimeType: 'image/jpeg', data: options.imageBase64 } });
+  }
+  contents.push({ role: 'user', parts: userParts });
+
+  let lastErr = '';
+  for (const model of candidates) {
+    try {
+      const cfg: Record<string, unknown> = {
+        systemInstruction:
+          `${options.systemPrompt}\nNever reply with placeholder promises like "Let me fetch that" without providing the actual answer.`,
+      };
+      if (wantsLiveWeb) {
+        cfg.tools = [{ googleSearch: {} }];
+      }
+      const res = await ai.models.generateContent({
+        model,
+        contents,
+        config: cfg,
+      });
+      const answer = (res.text || '').trim();
+      if (answer) {
+        return {
+          answer,
+          modelUsed: model,
+          tier: model.includes('flash') ? 'Flash' : tier,
+          latencyMs: Date.now() - t0,
+        };
+      }
+    } catch (err) {
+      lastErr = `${model}: ${String((err as Error)?.message || err)}`;
+    }
+  }
+
+  throw new Error(`Gemini chat failed: ${lastErr || 'empty response'}`);
 }

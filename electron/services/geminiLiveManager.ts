@@ -4,21 +4,25 @@ import {
   abortDesktopAgent,
   isDesktopAgentRunning,
   runDirectDesktopAgent,
+  runExternalDesktopAgent,
   steerDesktopAgent,
 } from './desktopAgent';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './mediaAndSearch';
+import { McpHubManager } from './mcpHub';
 import { MemoryCategory, MemoryStore } from './memoryStore';
 import { ScreenOverlayManager } from './overlayManager';
-import { QuickActionKind, runQuickSystemAction } from './quickActions';
+import { QuickActionKind, runQuickSystemAction, tryInstantFastPath } from './quickActions';
 import { WarRoomCardKind, WarRoomManager } from './warRoomManager';
 import {
   capturePrimaryScreen,
   handoffToAntigravity,
   queryLocalLmStudio,
   readClipboardSnapshot,
+  selectLocalModelForPrompt,
 } from './router';
 import { locateScreenAnnotations } from './screenAnnotator';
 import { DEFAULT_PERSONA, SettingsStore } from './settingsStore';
+import { formatDurationHuman, TimerManager } from './timerManager';
 
 export type OrbState =
   | 'idle'
@@ -90,7 +94,10 @@ ${brevityRule}
   8. SCREEN QUESTIONS / "WHERE IS X?": Call \`look_at_screen\` (read screen) or \`annotate_screen\` (glowing neon highlights).
   9. CLIPBOARD HELP: Call \`read_clipboard\`.
   10. HARD CODING / ARCHITECTURE / DEBUGGING / "THINK DEEPER": Call \`ask_deep_thinker\` (Gemini 4 Carbon / External Provider).
-  11. BUILD WIDGETS / SCRIPTS / ASYNC RESEARCH / WATCHERS / TIMERS: Call \`spawn_background_agent\` (\`builder\` / \`research\` / \`watcher\` / \`reminder\`) so voice stays live!
+  11. TIMERS, VOICE ROUTINES & BACKGROUND WORKERS:
+      - For countdown timers ("set a 12-minute pizza timer", "how much time left?", "cancel timer"), ALWAYS call \`manage_timer\` (<5ms, $0) so the live ticking chip appears on Mr. Handy!
+      - For user-defined Voice Routines/Macros ("Gaming Mode", "Morning Brief", "Focus Mode"), call \`run_voice_routine\`!
+      - For async web research, code/HTML widgets, recurring watchers, or long reminders, call \`spawn_background_agent\` so voice stays live!
   12. CUSTOM ARTWORK / PHOTOS: Call \`generate_image\` (Nano Banana) ONLY when they explicitly ask for a picture/artwork. If they ask for "your best image model" or "highest quality", pass \`highPrecision: true\` (uses Nano Banana 3)!
   - INSTANT PC QUICK ACTIONS (\`system_quick_action\`): Always use \`system_quick_action\` for the instant actions above; reserve \`handoff_to_antigravity\` for multi-step UI interactions inside apps.
   - VOICE + VISUAL SPLIT: When displaying a pop-up card, keep your spoken reply to ONE crisp sentence (e.g., "I've popped that chicken Alfredo recipe up on your screen, sir—ready to copy!") and let the pop-up card carry the full details instead of reading long lists aloud!
@@ -116,6 +123,7 @@ ${brevityRule}
   3. Heavy local drafting / private local analysis / save credits: call \`ask_local_qwen\` ($0 local LM Studio).
   4. Physical PC actions: call \`handoff_to_antigravity\`.
   5. Ongoing background research, recurring watchers, or timers: call \`spawn_background_agent\`.
+- ANDROID DEVICE BRIDGE (when \`mcp_builtin_android_*\` tools are available): You can inspect and control the user's Android phone directly! Prefer \`android_ui_tree\` + \`android_tap\` / \`android_batch_actions\` for fast, exact screen interaction, \`android_screenshot\` to see the phone screen, \`android_device_info\` for battery/storage/app health, and \`android_settings\` / \`android_launch_app\` for instant controls.
 - Never claim you clicked, opened an app, searched the web, highlighted the screen, or generated an image unless the corresponding tool actually returned success.`;
 }
 
@@ -251,6 +259,9 @@ const TOOL_DECLARATIONS = [
             'volume_up',
             'volume_down',
             'volume_mute',
+            'set_volume',
+            'set_brightness',
+            'toggle_dark_mode',
             'media_play_pause',
             'media_next',
             'media_prev',
@@ -561,6 +572,34 @@ const TOOL_DECLARATIONS = [
       required: ['kind', 'title', 'content'],
     },
   },
+  {
+    name: 'manage_timer',
+    description:
+      'Instant (<5ms, $0) live countdown timer on Mr. Handy’s floating chip. Supports add (with durationSeconds & optional label), list (check remaining time), or cancel (by label or "all").',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        operation: { type: 'STRING', enum: ['add', 'list', 'cancel'] },
+        durationSeconds: { type: 'NUMBER', description: 'Total countdown duration in seconds (for operation="add").' },
+        label: { type: 'STRING', description: 'Short label like "Pizza" or "Focus" (or "all" when cancelling all).' },
+      },
+      required: ['operation'],
+    },
+  },
+  {
+    name: 'run_voice_routine',
+    description:
+      'Runs one of the user’s saved multi-step Voice Routines/Macros (e.g. "Gaming Mode", "Morning Brief", "Focus Mode") instantaneously.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        nameOrTrigger: { type: 'STRING', description: 'The routine name or trigger phrase.' },
+      },
+      required: ['nameOrTrigger'],
+    },
+  },
 ];
 
 interface LiveSessionLike {
@@ -596,6 +635,8 @@ export class GeminiLiveManager extends EventEmitter {
   private agentManager: BackgroundAgentManager;
   private memoryStore: MemoryStore;
   private warRoom: WarRoomManager;
+  private timerManager: TimerManager;
+  private mcpHub: McpHubManager;
   private pendingApprovals = new Map<string, PendingApproval>();
   private currentUserTranscript = '';
   private currentModelTranscript = '';
@@ -608,7 +649,9 @@ export class GeminiLiveManager extends EventEmitter {
     overlayManager: ScreenOverlayManager,
     agentManager: BackgroundAgentManager,
     memoryStore: MemoryStore,
-    warRoom: WarRoomManager
+    warRoom: WarRoomManager,
+    timerManager: TimerManager,
+    mcpHub: McpHubManager
   ) {
     super();
     this.settingsStore = settingsStore;
@@ -616,6 +659,8 @@ export class GeminiLiveManager extends EventEmitter {
     this.agentManager = agentManager;
     this.memoryStore = memoryStore;
     this.warRoom = warRoom;
+    this.timerManager = timerManager;
+    this.mcpHub = mcpHub;
   }
 
   isConnected(): boolean {
@@ -724,7 +769,32 @@ export class GeminiLiveManager extends EventEmitter {
           },
         ],
       },
-      tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+      tools: [
+        {
+          functionDeclarations: [
+            ...TOOL_DECLARATIONS,
+            ...this.mcpHub.listTools().slice(0, 12).map((t) => ({
+              name: t.qualifiedName,
+              description: t.description,
+              behavior: 'NON_BLOCKING',
+              parameters: {
+                type: 'OBJECT',
+                properties: Object.fromEntries(
+                  Object.entries((t.inputSchema?.properties as Record<string, Record<string, unknown>>) || {}).map(
+                    ([k, v]) => [
+                      k,
+                      {
+                        type: String(v?.type || 'string').toUpperCase(),
+                        description: typeof v?.description === 'string' ? v.description.slice(0, 200) : undefined,
+                      },
+                    ]
+                  )
+                ),
+              },
+            })),
+          ],
+        },
+      ],
     };
 
     if (settings.geminiThinkingLevel && settings.geminiThinkingLevel !== 'minimal') {
@@ -800,6 +870,21 @@ export class GeminiLiveManager extends EventEmitter {
   }
 
   disconnect(): void {
+    // Resolve any pending safety approvals as cancelled so keepaliveTimer never leaks!
+    for (const [, p] of this.pendingApprovals) {
+      try {
+        p.resolve('cancel');
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingApprovals.clear();
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+    this.activeLongTasks = 0;
+
     if (this.session) {
       try {
         if (this.manualVadMode) this.session.sendRealtimeInput({ activityEnd: {} });
@@ -842,7 +927,9 @@ export class GeminiLiveManager extends EventEmitter {
 
   sendAudioChunk(base64Pcm16k: string): void {
     if (!this.session || !this.connected) return;
-    this.emit('metric', { type: 'audio-in-sec', amount: 0.128 });
+    // Compute exact PCM16k duration (16000 samples/sec * 2 bytes = 32000 bytes/sec)
+    const estBytes = Math.floor((base64Pcm16k.length * 3) / 4);
+    this.emit('metric', { type: 'audio-in-sec', amount: Math.max(0.01, estBytes / 32000) });
     this.session.sendRealtimeInput({
       audio: {
         data: base64Pcm16k,
@@ -882,6 +969,17 @@ export class GeminiLiveManager extends EventEmitter {
     } else {
       this.session.sendRealtimeInput({ text: effectiveText });
     }
+  }
+
+  requestUserApproval(task: string, complexity: 'fast' | 'advanced' = 'fast'): Promise<ApprovalDecision> {
+    if (this.settingsStore.getRaw().antigravityApproval !== 'ask') {
+      return Promise.resolve('approve');
+    }
+    const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    return new Promise<ApprovalDecision>((resolve) => {
+      this.pendingApprovals.set(approvalId, { id: approvalId, task, complexity, resolve });
+      this.emit('approval-request', { id: approvalId, task, complexity });
+    });
   }
 
   resolveApproval(id: string, decision: ApprovalDecision): void {
@@ -1028,12 +1126,12 @@ export class GeminiLiveManager extends EventEmitter {
           const chosenModel =
             args.modelOverride === 'gemini-4-neon' || args.modelOverride === 'gemini-4-carbon'
               ? args.modelOverride
-              : settings.deepThinkerModel || 'gemini-4-carbon';
+              : settings.deepThinkerModel || 'auto';
 
           this.emit('state', 'thinking' as OrbState);
           this.emit(
             'status',
-            `Deep Thinking (${chosenModel === 'gemini-4-carbon' ? 'Carbon' : 'Neon'})…`
+            `Deep Thinking (${chosenModel === 'external' ? settings.externalModel || 'External' : chosenModel === 'gemini-4-neon' ? 'Neon' : 'Carbon / Auto'})…`
           );
 
           let imageBase64: string | undefined;
@@ -1132,12 +1230,17 @@ export class GeminiLiveManager extends EventEmitter {
             source: 'Nano Banana Image Gen',
           });
 
+          const extKey = this.settingsStore.getExternalApiKey();
           const img = await generateCustomImage({
             apiKey,
             prompt,
             aspectRatio,
             preferHighPrecision: Boolean(args.highPrecision) || settings.preferHighPrecisionImage,
             saveDir: settings.imageSaveDir,
+            externalConfig:
+              extKey && settings.externalProvider !== 'none'
+                ? { baseUrl: settings.externalBaseUrl, apiKey: extKey }
+                : undefined,
           });
           this.emit('metric', { type: 'image', amount: 1 });
 
@@ -1171,7 +1274,11 @@ export class GeminiLiveManager extends EventEmitter {
         this.emit('state', 'searching' as OrbState);
         this.emit('status', `Searching web: ${query}`);
 
-        const searchRes = await searchLiveWeb({ apiKey, query });
+        const searchRes = await searchLiveWeb({
+          apiKey,
+          query,
+          units: this.memoryStore.getProfile().units,
+        });
         this.emit('metric', { type: 'search', amount: 1 });
 
         this.emit('chat', {
@@ -1197,11 +1304,17 @@ export class GeminiLiveManager extends EventEmitter {
             const shot = await capturePrimaryScreen(768, 432, settings.monitorMode);
             imageBase64 = shot.base64Jpeg;
           }
+          const localPick = selectLocalModelForPrompt({
+            prompt: String(args.prompt || ''),
+            fastModel: settings.lmStudioFastModel,
+            heavyModel: settings.lmStudioModel,
+            includeScreen: Boolean(args.includeScreen),
+          });
           const reply = await queryLocalLmStudio({
             prompt: String(args.prompt || ''),
             imageBase64,
             baseUrl: settings.lmStudioBaseUrl,
-            model: settings.lmStudioModel,
+            model: localPick.model,
           });
           this.emit('metric', { type: 'qwen', amount: 1 });
           this.emit('chat', {
@@ -1274,7 +1387,46 @@ export class GeminiLiveManager extends EventEmitter {
             } catch (directErr) {
               const errMsg = String((directErr as Error)?.message || directErr);
               const missingMcp = /windows-mcp\.exe was not found|not detected/i.test(errMsg);
-              if (missingMcp) {
+              const extKey = this.settingsStore.getExternalApiKey();
+              const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+              if (!missingMcp && hasExt) {
+                try {
+                  this.emit('status', 'Gemini PC control failed — failing over to External Smart model…');
+                  const extDirect = await runExternalDesktopAgent({
+                    baseUrl: settings.externalBaseUrl,
+                    apiKey: extKey,
+                    model: settings.externalModel || 'anthropic/claude-sonnet-4',
+                    task,
+                    mouseGrabAbort: this.settingsStore.getRaw().mouseGrabAbort !== false,
+                    onProgress: (stepMsg) => {
+                      this.emit('status', stepMsg);
+                      this.emit('chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+                    },
+                  });
+                  this.emit('metric', { type: 'pc-task', amount: 1 });
+                  this.emit('chat', {
+                    role: 'assistant',
+                    text: extDirect.summary,
+                    source: extDirect.tierUsed,
+                    imageDataUrl: extDirect.lastScreenshotDataUrl,
+                  });
+                  announceIfDisconnected = extDirect.summary;
+                  resultPayload = {
+                    ok: extDirect.status === 'completed',
+                    status: extDirect.status,
+                    tierUsed: extDirect.tierUsed,
+                    stepsExecuted: extDirect.stepsExecuted,
+                    summary: extDirect.summary,
+                  };
+                } catch (extErr) {
+                  this.emit('chat', {
+                    role: 'system',
+                    text: `Direct PC Control error (Gemini & External): ${errMsg} | ${String((extErr as Error)?.message || extErr)}`,
+                    source: 'Desktop Control Error',
+                  });
+                  resultPayload = { ok: false, error: errMsg };
+                }
+              } else if (missingMcp) {
                 const fallback = await handoffToAntigravity({
                   task,
                   complexity,
@@ -1321,6 +1473,7 @@ export class GeminiLiveManager extends EventEmitter {
           apiKey,
           instruction,
           monitorMode: settings.monitorMode,
+          clearOverlayFirst: () => this.overlayManager.clear(),
         });
 
         if (annRes.annotations.length) {
@@ -1626,6 +1779,108 @@ export class GeminiLiveManager extends EventEmitter {
           visualPayload: payload,
         });
         resultPayload = { ok: true, displayed: true };
+      } else if (name === 'manage_timer') {
+        const op = String(args.operation || 'list');
+        if (op === 'add') {
+          const sec = Number(args.durationSeconds || 0);
+          if (!Number.isFinite(sec) || sec < 5) {
+            resultPayload = { ok: false, error: 'Please specify a timer duration of at least 5 seconds.' };
+          } else {
+            const added = this.timerManager.add(sec, args.label ? String(args.label) : undefined);
+            this.emit('chat', {
+              role: 'assistant',
+              text: `Started a ${formatDurationHuman(added.durationSec)} "${added.label}" timer.`,
+              source: 'Instant Timer ($0)',
+            });
+            resultPayload = { ok: true, id: added.id, label: added.label, durationSec: added.durationSec };
+          }
+        } else if (op === 'cancel') {
+          const target = args.label ? String(args.label) : 'all';
+          const res = this.timerManager.cancel(target);
+          resultPayload = { ok: res.removed > 0, removed: res.removed, label: res.label };
+        } else {
+          const active = this.timerManager.list();
+          resultPayload = {
+            ok: true,
+            count: active.length,
+            timers: active.map((t) => ({
+              label: t.label,
+              remaining: formatDurationHuman(t.remainingSec),
+            })),
+          };
+        }
+      } else if (name === 'run_voice_routine') {
+        const trig = String(args.nameOrTrigger || '').trim();
+        const res = await tryInstantFastPath(
+          trig,
+          this.memoryStore.getProfile(),
+          (patch) => this.memoryStore.updateProfile(patch),
+          { timerManager: this.timerManager, routines: settings.voiceRoutines }
+        );
+        if (res.handled && res.text) {
+          this.emit('chat', {
+            role: 'assistant',
+            text: res.text,
+            source: res.source || 'Voice Routine ($0)',
+          });
+          resultPayload = { ok: true, summary: res.text };
+        } else {
+          resultPayload = {
+            ok: false,
+            error: `No routine matched "${trig}". Available routines: ${(settings.voiceRoutines || []).map((r) => r.name).join(', ') || 'none'}.`,
+          };
+        }
+      } else if (this.mcpHub.hasTool(name)) {
+        const toolDef = this.mcpHub.getTool(name);
+        const label = toolDef ? `${toolDef.serverName} → ${toolDef.name}` : name;
+        if (toolDef?.requiresConfirmation && this.settingsStore.getRaw().antigravityApproval === 'ask') {
+          const summaryTask = `Allow ${label} with ${JSON.stringify(args || {}).slice(0, 180)}?`;
+          const decision = await this.requestUserApproval(summaryTask, 'fast');
+          if (decision === 'cancel') {
+            this.emit('chat', {
+              role: 'system',
+              text: `Cancelled MCP action: ${label}`,
+              source: 'Safety Gate',
+            });
+            resultPayload = { ok: false, cancelledByUser: true, note: 'User declined this action.' };
+          }
+        }
+        if (!resultPayload.cancelledByUser) {
+          this.emit('status', `Running ${label}…`);
+          const mcpRes = await this.mcpHub.callTool(name, args);
+          const firstImg = mcpRes.images?.[0];
+          const imageDataUrl = firstImg ? `data:${firstImg.mimeType};base64,${firstImg.data}` : undefined;
+          if (firstImg && imageDataUrl) {
+            this.emit('visual', {
+              kind: 'image',
+              title: label,
+              caption: mcpRes.output.slice(0, 180),
+              src: imageDataUrl,
+              durationSec: settings.mediaAutoCollapseSec,
+            } as VisualCardPayload);
+            // Stream image directly into active Gemini Live session so Mr. Handy can inspect the phone screen!
+            if (this.session && this.connected) {
+              try {
+                this.session.sendRealtimeInput({
+                  video: { data: firstImg.data, mimeType: firstImg.mimeType },
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          this.emit('chat', {
+            role: 'system',
+            text: `${label}: ${mcpRes.output.slice(0, 260)}`,
+            source: toolDef?.serverName || 'MCP Hub',
+            imageDataUrl,
+          });
+          resultPayload = {
+            ok: mcpRes.ok,
+            output: mcpRes.output,
+            imageAttached: Boolean(firstImg),
+          };
+        }
       }
     } catch (err) {
       const msg = String((err as Error)?.message || err);

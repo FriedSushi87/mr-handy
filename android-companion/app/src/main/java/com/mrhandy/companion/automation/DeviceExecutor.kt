@@ -1,0 +1,1128 @@
+package com.mrhandy.companion.automation
+
+import android.Manifest
+import android.app.ActivityManager
+import android.app.AlarmManager
+import android.app.SearchManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.location.Geocoder
+import android.location.LocationManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Environment
+import android.os.StatFs
+import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.provider.Settings
+import android.view.KeyEvent
+import androidx.core.content.ContextCompat
+import com.mrhandy.companion.data.DeviceHealthSnapshot
+import com.mrhandy.companion.data.InstalledAppItem
+import com.mrhandy.companion.data.PermissionHealth
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+
+/**
+ * Non-Root On-Device Executor for Android APIs:
+ * - Device health (battery, storage, RAM, brightness, volume)
+ * - Native 1-step Android daily intents: Media Play-From-Search (Spotify/YT Music), Media Controls,
+ *   Alarms & Default Clock (AlarmManager + AlarmClock), Google Maps Navigation, Calls/SMS/Email/Inline-Reply,
+ *   Calendar Events, Flashlight/Torch, Ringer/Volume/Brightness, Clipboard, URL & Camera
+ * - Scoped user storage file operations (/sdcard)
+ * - Installed app discovery & launching
+ * - Delegates UI automation to HandyAccessibilityService & notifications to HandyNotificationService
+ */
+class DeviceExecutor(private val context: Context) {
+
+  private val appCtx = context.applicationContext
+  @Volatile private var torchEnabled = false
+  private val netHttp = OkHttpClient.Builder()
+    .connectTimeout(10, TimeUnit.SECONDS)
+    .readTimeout(18, TimeUnit.SECONDS)
+    .build()
+
+  fun getPermissionHealth(): PermissionHealth {
+    val overlay = Settings.canDrawOverlays(appCtx)
+    val a11y = HandyAccessibilityService.connected.value
+    val notifListener = HandyNotificationService.connected.value
+    val mic = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val postNotif = if (Build.VERSION.SDK_INT >= 33) {
+      ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    } else true
+    val allFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      Environment.isExternalStorageManager()
+    } else {
+      ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+    val writeSettings = Settings.System.canWrite(appCtx)
+    val contacts = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    val calendar = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+    val location = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+      ContextCompat.checkSelfPermission(appCtx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val sms = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+    return PermissionHealth(
+      overlayGranted = overlay,
+      accessibilityEnabled = a11y,
+      notificationAccessEnabled = notifListener,
+      micGranted = mic,
+      notificationsPostGranted = postNotif,
+      allFilesGranted = allFiles,
+      writeSettingsGranted = writeSettings,
+      contactsGranted = contacts,
+      calendarGranted = calendar,
+      locationGranted = location,
+      smsGranted = sms
+    )
+  }
+
+  fun openOverlayPermissionSettings() {
+    val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${appCtx.packageName}"))
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    appCtx.startActivity(intent)
+  }
+
+  fun openAccessibilitySettings() {
+    appCtx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+  }
+
+  fun openNotificationAccessSettings() {
+    appCtx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+  }
+
+  fun openWriteSettingsPermission() {
+    val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${appCtx.packageName}"))
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    appCtx.startActivity(intent)
+  }
+
+  fun openAllFilesPermission() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${appCtx.packageName}"))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+    }
+  }
+
+  fun openAppDetailsSettings() {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${appCtx.packageName}"))
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    appCtx.startActivity(intent)
+  }
+
+  fun getDeviceHealth(): DeviceHealthSnapshot {
+    val bm = appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val level = bm?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = bm?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+    val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+    val status = bm?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+
+    val stat = StatFs(Environment.getDataDirectory().path)
+    val totalGb = (stat.totalBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
+    val freeGb = (stat.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0))
+
+    val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    val memInfo = ActivityManager.MemoryInfo()
+    am.getMemoryInfo(memInfo)
+    val availRamGb = memInfo.availMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+    val totalRamGb = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+
+    val brightness = try {
+      Settings.System.getInt(appCtx.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+    } catch (_: Exception) {
+      128
+    }
+
+    val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val vol = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+    val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+
+    return DeviceHealthSnapshot(
+      model = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+      androidVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+      batteryPercent = pct,
+      isCharging = charging,
+      freeStorageGb = freeGb,
+      totalStorageGb = totalGb,
+      availRamGb = availRamGb,
+      totalRamGb = totalRamGb,
+      brightness = brightness,
+      mediaVolume = vol,
+      mediaMaxVolume = maxVol
+    )
+  }
+
+  fun listLaunchableApps(filter: String = "", includeSystem: Boolean = false): List<InstalledAppItem> {
+    val pm = appCtx.packageManager
+    val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+    val resolved = pm.queryIntentActivities(intent, 0)
+    val fLow = filter.trim().lowercase()
+    return resolved
+      .mapNotNull { ri ->
+        val ai = ri.activityInfo?.applicationInfo ?: return@mapNotNull null
+        val isSys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+        if (!includeSystem && isSys && ai.packageName !in setOf(
+            "com.android.settings", "com.android.chrome", "com.google.android.youtube",
+            "com.google.android.gm", "com.google.android.apps.maps", "com.google.android.deskclock",
+            "com.google.android.calendar", "com.google.android.apps.messaging"
+          )
+        ) return@mapNotNull null
+        val label = ri.loadLabel(pm).toString().trim().ifBlank { ai.packageName }
+        if (fLow.isNotEmpty() && !label.lowercase().contains(fLow) && !ai.packageName.lowercase().contains(fLow)) {
+          return@mapNotNull null
+        }
+        InstalledAppItem(packageName = ai.packageName, label = label, isSystem = isSys)
+      }
+      .distinctBy { it.packageName }
+      .sortedBy { it.label.lowercase() }
+  }
+
+  fun launchApp(nameOrPackage: String): Pair<Boolean, String> {
+    val q = nameOrPackage.trim()
+    if (q.isEmpty()) return false to "App name is empty."
+    val pm = appCtx.packageManager
+
+    // Try exact package first
+    pm.getLaunchIntentForPackage(q)?.let { intent ->
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+      return true to "Opened $q"
+    }
+
+    // Fuzzy match against launchable apps
+    val apps = listLaunchableApps(includeSystem = true)
+    val qLow = q.lowercase()
+    val match = apps.firstOrNull { it.label.lowercase() == qLow }
+      ?: apps.firstOrNull { it.label.lowercase().startsWith(qLow) }
+      ?: apps.firstOrNull { it.label.lowercase().contains(qLow) || it.packageName.lowercase().contains(qLow) }
+      ?: return false to "Could not find an installed app matching \"$q\"."
+
+    val launch = pm.getLaunchIntentForPackage(match.packageName)
+      ?: return false to "App ${match.label} cannot be launched directly."
+    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    appCtx.startActivity(launch)
+    return true to "Opened ${match.label}"
+  }
+
+  // ==================== NATIVE 1-STEP ANDROID DAILY COMMANDS ====================
+
+  fun playMedia(query: String, preferredApp: String = ""): Pair<Boolean, String> {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isEmpty()) return false to "Specify an artist, song, or playlist to play."
+
+    val pm = appCtx.packageManager
+    val targetPkg = when {
+      preferredApp.contains("spotify", true) -> "com.spotify.music"
+      preferredApp.contains("youtube_music", true) || preferredApp.contains("yt music", true) -> "com.google.android.apps.youtube.music"
+      preferredApp.contains("youtube", true) -> "com.google.android.youtube"
+      preferredApp.contains("apple", true) -> "com.apple.android.music"
+      preferredApp.contains("amazon", true) -> "com.amazon.mp3"
+      pm.getLaunchIntentForPackage("com.spotify.music") != null -> "com.spotify.music"
+      pm.getLaunchIntentForPackage("com.google.android.apps.youtube.music") != null -> "com.google.android.apps.youtube.music"
+      else -> ""
+    }
+
+    // 1. Official Android MEDIA_PLAY_FROM_SEARCH (Spotify & YT Music start playing immediately!)
+    try {
+      val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+        putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+        putExtra(SearchManager.QUERY, cleanQuery)
+        putExtra(MediaStore.EXTRA_MEDIA_ARTIST, cleanQuery)
+        if (targetPkg.isNotBlank()) setPackage(targetPkg)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      if (intent.resolveActivity(pm) != null) {
+        appCtx.startActivity(intent)
+        val appLabel = when (targetPkg) {
+          "com.spotify.music" -> "Spotify"
+          "com.google.android.apps.youtube.music" -> "YouTube Music"
+          "com.google.android.youtube" -> "YouTube"
+          else -> "your music player"
+        }
+        return true to "Playing \"$cleanQuery\" on $appLabel."
+      }
+    } catch (_: Exception) {
+      // fall through
+    }
+
+    // 2. Fallback: Spotify URI search deep-link or generic media search
+    if (targetPkg == "com.spotify.music") {
+      try {
+        val spIntent = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(cleanQuery)}"))
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        appCtx.startActivity(spIntent)
+        return true to "Opened Spotify search for \"$cleanQuery\"."
+      } catch (_: Exception) {}
+    }
+
+    return try {
+      val generic = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+        putExtra(SearchManager.QUERY, cleanQuery)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(generic)
+      true to "Requested playback for \"$cleanQuery\"."
+    } catch (e: Exception) {
+      false to "Could not start media playback: ${e.message}"
+    }
+  }
+
+  fun controlMediaPlayback(action: String): Pair<Boolean, String> {
+    val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val keyCode = when (action.lowercase()) {
+      "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+      "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+      "play_pause", "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+      "next", "skip" -> KeyEvent.KEYCODE_MEDIA_NEXT
+      "previous", "prev", "back" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+      "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+      else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+    }
+    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    return true to "Media command sent: $action."
+  }
+
+  fun getNextAlarmSummary(): Pair<Boolean, String> {
+    val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val info = am.nextAlarmClock
+      ?: return true to "No upcoming alarms are currently scheduled on this phone."
+    val fmt = SimpleDateFormat("EEE, MMM d 'at' h:mm a", Locale.getDefault())
+    val whenStr = fmt.format(Date(info.triggerTime))
+    val pkg = info.showIntent?.creatorPackage.orEmpty()
+    val pkgNote = if (pkg.isNotBlank()) " (set by $pkg)" else ""
+    return true to "Your next alarm is set for $whenStr$pkgNote."
+  }
+
+  fun showDefaultAlarms(): Pair<Boolean, String> {
+    return try {
+      // First check nextAlarmClock's showIntent (opens the exact clock app that owns the user's alarms!)
+      val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+      val nextShow = am.nextAlarmClock?.showIntent
+      if (nextShow != null) {
+        nextShow.send()
+        return true to "Opened your clock app's alarms."
+      }
+      val intent = Intent(AlarmClock.ACTION_SHOW_ALARMS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+      true to "Opened your default Clock app alarms."
+    } catch (e: Exception) {
+      false to "Could not open default Clock alarms: ${e.message}"
+    }
+  }
+
+  fun setAlarm(hour: Int, minute: Int, label: String = ""): Pair<Boolean, String> {
+    return try {
+      val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+        putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+        putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+        if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
+        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      true to String.format(Locale.US, "Set alarm for %02d:%02d%s.", hour, minute, if (label.isNotBlank()) " ($label)" else "")
+    } catch (e: Exception) {
+      false to "Could not set alarm: ${e.message}"
+    }
+  }
+
+  fun setCountdownTimer(seconds: Int, label: String = ""): Pair<Boolean, String> {
+    val sec = seconds.coerceAtLeast(1)
+    return try {
+      val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+        putExtra(AlarmClock.EXTRA_LENGTH, sec)
+        if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
+        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      true to "Started ${sec}s timer${if (label.isNotBlank()) " ($label)" else ""}."
+    } catch (e: Exception) {
+      false to "Could not start timer: ${e.message}"
+    }
+  }
+
+  fun navigateMaps(destination: String, mode: String = "drive"): Pair<Boolean, String> {
+    val dest = destination.trim()
+    if (dest.isEmpty()) return false to "Destination is empty."
+    val modeCode = when (mode.lowercase()) {
+      "walk", "walking" -> "w"
+      "bike", "bicycle" -> "b"
+      "transit" -> "r"
+      else -> "d"
+    }
+    return try {
+      val uri = if (mode.lowercase() == "search") {
+        Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
+      } else {
+        Uri.parse("google.navigation:q=${Uri.encode(dest)}&mode=$modeCode")
+      }
+      val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      true to "Launched navigation to \"$dest\"."
+    } catch (e: Exception) {
+      false to "Could not launch Maps: ${e.message}"
+    }
+  }
+
+  fun dialNumber(phoneNumber: String): Pair<Boolean, String> {
+    val clean = phoneNumber.trim()
+    if (clean.isEmpty()) return false to "No phone number provided."
+    return try {
+      val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(clean)}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+      true to "Opened dialer for $clean."
+    } catch (e: Exception) {
+      false to "Could not open dialer: ${e.message}"
+    }
+  }
+
+  fun composeSms(to: String, body: String): Pair<Boolean, String> {
+    return try {
+      val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(to.trim())}")).apply {
+        putExtra("sms_body", body)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      true to "Opened SMS draft to ${to.ifBlank { "recipient" }}."
+    } catch (e: Exception) {
+      false to "Could not open SMS app: ${e.message}"
+    }
+  }
+
+  fun composeEmail(to: String, subject: String, body: String): Pair<Boolean, String> {
+    return try {
+      val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${Uri.encode(to.trim())}")).apply {
+        if (subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, subject)
+        if (body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, body)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      true to "Opened email draft to ${to.ifBlank { "recipient" }}."
+    } catch (e: Exception) {
+      false to "Could not open email app: ${e.message}"
+    }
+  }
+
+  fun createCalendarEvent(title: String, startMs: Long, durationMin: Int, location: String, notes: String): Pair<Boolean, String> {
+    return try {
+      val start = if (startMs > 0) startMs else System.currentTimeMillis() + 3600_000L
+      val end = start + durationMin.coerceAtLeast(15) * 60_000L
+      val intent = Intent(Intent.ACTION_INSERT).apply {
+        data = CalendarContract.Events.CONTENT_URI
+        putExtra(CalendarContract.Events.TITLE, title.ifBlank { "Mr. Handy Event" })
+        putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
+        putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
+        if (location.isNotBlank()) putExtra(CalendarContract.Events.EVENT_LOCATION, location)
+        if (notes.isNotBlank()) putExtra(CalendarContract.Events.DESCRIPTION, notes)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      true to "Opened calendar event draft: \"${title.ifBlank { "Mr. Handy Event" }}\"."
+    } catch (e: Exception) {
+      false to "Could not open Calendar: ${e.message}"
+    }
+  }
+
+  fun setFlashlight(mode: String): Pair<Boolean, String> {
+    return try {
+      val cm = appCtx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+      val camId = cm.cameraIdList.firstOrNull { id ->
+        cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+      } ?: return false to "No flashlight hardware found on this device."
+      val target = when (mode.lowercase()) {
+        "on", "true", "enable" -> true
+        "off", "false", "disable" -> false
+        else -> !torchEnabled
+      }
+      cm.setTorchMode(camId, target)
+      torchEnabled = target
+      true to if (target) "Flashlight turned ON." else "Flashlight turned OFF."
+    } catch (e: Exception) {
+      false to "Could not control flashlight: ${e.message}"
+    }
+  }
+
+  fun setRingerMode(mode: String): Pair<Boolean, String> {
+    return try {
+      val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      val target = when (mode.lowercase()) {
+        "silent", "mute" -> AudioManager.RINGER_MODE_SILENT
+        "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
+        else -> AudioManager.RINGER_MODE_NORMAL
+      }
+      audio.ringerMode = target
+      true to "Ringer mode set to ${mode.lowercase()}."
+    } catch (e: Exception) {
+      false to "Could not change ringer mode (Do Not Disturb access may be required): ${e.message}"
+    }
+  }
+
+  fun openUrl(rawUrl: String): Pair<Boolean, String> {
+    val u = rawUrl.trim().let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
+    return try {
+      appCtx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      true to "Opened $u"
+    } catch (e: Exception) {
+      false to "Could not open URL: ${e.message}"
+    }
+  }
+
+  fun openCamera(): Pair<Boolean, String> {
+    return try {
+      appCtx.startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      true to "Opened Camera."
+    } catch (e: Exception) {
+      false to "Could not open Camera: ${e.message}"
+    }
+  }
+
+  fun getClipboardText(): Pair<Boolean, String> {
+    return try {
+      val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(appCtx)?.toString().orEmpty()
+      true to if (txt.isBlank()) "(Clipboard is empty or restricted in background)" else txt.take(2000)
+    } catch (e: Exception) {
+      false to "Clipboard read failed: ${e.message}"
+    }
+  }
+
+  fun setClipboardText(text: String): Pair<Boolean, String> {
+    return try {
+      val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+      cm.setPrimaryClip(ClipData.newPlainText("Mr. Handy", text))
+      true to "Copied text to clipboard."
+    } catch (e: Exception) {
+      false to "Clipboard write failed: ${e.message}"
+    }
+  }
+
+  // ==================== LIVE INFO, CONTACTS, CALENDAR, LOCATION & SMS ====================
+
+  fun getDateTimeInfo(): JSONObject {
+    val now = Date()
+    val tz = TimeZone.getDefault()
+    return JSONObject()
+      .put("ok", true)
+      .put("localDateTime", SimpleDateFormat("EEEE, MMMM d, yyyy 'at' h:mm a", Locale.getDefault()).format(now))
+      .put("isoDate", SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now))
+      .put("time24h", SimpleDateFormat("HH:mm", Locale.US).format(now))
+      .put("timezone", tz.id)
+      .put("epochMillis", now.time)
+  }
+
+  fun searchContacts(query: String): JSONObject {
+    if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+      return JSONObject().put("ok", false).put("error", "Grant Contacts permission in Device tab -> Permission Health first.")
+    }
+    val q = query.trim()
+    if (q.isEmpty()) return JSONObject().put("ok", false).put("error", "Specify a contact name to search.")
+    val results = JSONArray()
+    val seen = HashSet<String>()
+    try {
+      val proj = arrayOf(
+        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+        ContactsContract.CommonDataKinds.Phone.NUMBER
+      )
+      appCtx.contentResolver.query(
+        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+        proj,
+        "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+        arrayOf("%$q%"),
+        "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+      )?.use { c ->
+        while (c.moveToNext() && results.length() < 12) {
+          val name = c.getString(0).orEmpty().trim()
+          val num = c.getString(1).orEmpty().trim()
+          val key = "$name|$num"
+          if (name.isNotEmpty() && num.isNotEmpty() && seen.add(key)) {
+            results.put(JSONObject().put("name", name).put("phone", num))
+          }
+        }
+      }
+      // Also search emails if fewer than 10 matches
+      appCtx.contentResolver.query(
+        ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+        arrayOf(ContactsContract.CommonDataKinds.Email.DISPLAY_NAME, ContactsContract.CommonDataKinds.Email.ADDRESS),
+        "${ContactsContract.CommonDataKinds.Email.DISPLAY_NAME} LIKE ?",
+        arrayOf("%$q%"),
+        null
+      )?.use { c ->
+        while (c.moveToNext() && results.length() < 16) {
+          val name = c.getString(0).orEmpty().trim()
+          val email = c.getString(1).orEmpty().trim()
+          val key = "$name|$email"
+          if (name.isNotEmpty() && email.isNotEmpty() && seen.add(key)) {
+            results.put(JSONObject().put("name", name).put("email", email))
+          }
+        }
+      }
+      return JSONObject().put("ok", true).put("count", results.length()).put("contacts", results)
+    } catch (e: Exception) {
+      return JSONObject().put("ok", false).put("error", e.message ?: "Contacts lookup failed")
+    }
+  }
+
+  fun readCalendarEvents(daysAhead: Int = 7): JSONObject {
+    if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
+      return JSONObject().put("ok", false).put("error", "Grant Calendar permission in Device tab -> Permission Health first.")
+    }
+    val days = daysAhead.coerceIn(1, 31)
+    val startMs = System.currentTimeMillis() - 3600_000L
+    val endMs = System.currentTimeMillis() + days.toLong() * 86_400_000L
+    val fmt = SimpleDateFormat("EEE, MMM d h:mm a", Locale.getDefault())
+    val arr = JSONArray()
+    try {
+      val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+      android.content.ContentUris.appendId(builder, startMs)
+      android.content.ContentUris.appendId(builder, endMs)
+      val proj = arrayOf(
+        CalendarContract.Instances.TITLE,
+        CalendarContract.Instances.BEGIN,
+        CalendarContract.Instances.END,
+        CalendarContract.Instances.EVENT_LOCATION
+      )
+      appCtx.contentResolver.query(
+        builder.build(),
+        proj,
+        null,
+        null,
+        "${CalendarContract.Instances.BEGIN} ASC"
+      )?.use { c ->
+        while (c.moveToNext() && arr.length() < 25) {
+          val title = c.getString(0).orEmpty().ifBlank { "(Untitled)" }
+          val begin = c.getLong(1)
+          val end = c.getLong(2)
+          val loc = c.getString(3).orEmpty()
+          arr.put(
+            JSONObject()
+              .put("title", title)
+              .put("start", fmt.format(Date(begin)))
+              .put("end", fmt.format(Date(end)))
+              .put("location", loc)
+          )
+        }
+      }
+      return JSONObject().put("ok", true).put("daysAhead", days).put("count", arr.length()).put("events", arr)
+    } catch (e: Exception) {
+      return JSONObject().put("ok", false).put("error", e.message ?: "Calendar read failed")
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  fun getCurrentLocation(): JSONObject {
+    val hasFine = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val hasCoarse = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    if (!hasFine && !hasCoarse) {
+      return JSONObject().put("ok", false).put("error", "Grant Location permission in Device tab -> Permission Health first.")
+    }
+    return try {
+      val lm = appCtx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+      val providers = listOf(LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+      var best: android.location.Location? = null
+      for (p in providers) {
+        val loc = try { lm.getLastKnownLocation(p) } catch (_: Exception) { null }
+        if (loc != null && (best == null || loc.time > best.time)) best = loc
+      }
+      if (best == null) {
+        return JSONObject().put("ok", false).put("error", "No recent GPS fix cached yet. Open Maps briefly or enable Location.")
+      }
+      var city = ""
+      var region = ""
+      try {
+        val addrs = Geocoder(appCtx, Locale.getDefault()).getFromLocation(best.latitude, best.longitude, 1)
+        val a = addrs?.firstOrNull()
+        city = a?.locality ?: a?.subAdminArea ?: ""
+        region = listOfNotNull(a?.adminArea, a?.countryCode).joinToString(", ")
+      } catch (_: Exception) {}
+      JSONObject()
+        .put("ok", true)
+        .put("latitude", best.latitude)
+        .put("longitude", best.longitude)
+        .put("city", city)
+        .put("region", region)
+        .put("label", listOf(city, region).filter { it.isNotBlank() }.joinToString(", ").ifBlank { "${best.latitude}, ${best.longitude}" })
+    } catch (e: Exception) {
+      JSONObject().put("ok", false).put("error", e.message ?: "Location lookup failed")
+    }
+  }
+
+  fun readRecentSms(query: String = "", limit: Int = 10): JSONObject {
+    if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+      return JSONObject().put("ok", false).put("error", "Grant SMS permission in Device tab -> Permission Health first.")
+    }
+    val qLow = query.trim().lowercase()
+    val max = limit.coerceIn(1, 20)
+    val fmt = SimpleDateFormat("MMM d h:mm a", Locale.getDefault())
+    val arr = JSONArray()
+    try {
+      appCtx.contentResolver.query(
+        Uri.parse("content://sms/inbox"),
+        arrayOf("address", "body", "date"),
+        null,
+        null,
+        "date DESC"
+      )?.use { c ->
+        while (c.moveToNext() && arr.length() < max) {
+          val from = c.getString(0).orEmpty()
+          val body = c.getString(1).orEmpty()
+          val ts = c.getLong(2)
+          if (qLow.isNotEmpty() && !from.lowercase().contains(qLow) && !body.lowercase().contains(qLow)) continue
+          arr.put(
+            JSONObject()
+              .put("from", from)
+              .put("body", body.take(260))
+              .put("time", fmt.format(Date(ts)))
+          )
+        }
+      }
+      return JSONObject().put("ok", true).put("count", arr.length()).put("messages", arr)
+    } catch (e: Exception) {
+      return JSONObject().put("ok", false).put("error", e.message ?: "SMS read failed")
+    }
+  }
+
+  fun fetchWeatherOpenMeteo(locationQuery: String, imperial: Boolean = true): JSONObject {
+    val q = locationQuery.trim()
+    if (q.isEmpty()) return JSONObject().put("ok", false).put("error", "Provide a city name or set your Location in Profile.")
+    return try {
+      val geoUrl = "https://geocoding-api.open-meteo.com/v1/search?name=${URLEncoder.encode(q, "UTF-8")}&count=1&language=en&format=json"
+      val geoJson = netHttp.newCall(Request.Builder().url(geoUrl).get().build()).execute().use { res ->
+        JSONObject(res.body?.string().orEmpty().ifBlank { "{}" })
+      }
+      val first = geoJson.optJSONArray("results")?.optJSONObject(0)
+        ?: return JSONObject().put("ok", false).put("error", "Could not locate \"$q\".")
+      val lat = first.getDouble("latitude")
+      val lon = first.getDouble("longitude")
+      val place = listOf(first.optString("name"), first.optString("admin1"), first.optString("country_code"))
+        .filter { it.isNotBlank() }.joinToString(", ")
+
+      val tempUnit = if (imperial) "fahrenheit" else "celsius"
+      val windUnit = if (imperial) "mph" else "kmh"
+      val wUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code" +
+        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=3" +
+        "&temperature_unit=$tempUnit&wind_speed_unit=$windUnit&timezone=auto"
+      val wJson = netHttp.newCall(Request.Builder().url(wUrl).get().build()).execute().use { res ->
+        JSONObject(res.body?.string().orEmpty().ifBlank { "{}" })
+      }
+      val cur = wJson.optJSONObject("current") ?: JSONObject()
+      val daily = wJson.optJSONObject("daily") ?: JSONObject()
+      val unitSym = if (imperial) "°F" else "°C"
+      val summary = "$place: ${cur.optDouble("temperature_2m").toInt()}$unitSym (feels like ${cur.optDouble("apparent_temperature").toInt()}$unitSym), " +
+        "humidity ${cur.optInt("relative_humidity_2m")}%, wind ${cur.optDouble("wind_speed_10m").toInt()} $windUnit."
+      JSONObject()
+        .put("ok", true)
+        .put("place", place)
+        .put("summary", summary)
+        .put("current", cur)
+        .put("daily", daily)
+    } catch (e: Exception) {
+      JSONObject().put("ok", false).put("error", e.message ?: "Weather lookup failed")
+    }
+  }
+
+  private fun decodeHtmlEntities(raw: String): String =
+    raw.replace(Regex("<[^>]+>"), " ")
+      .replace("&amp;", "&")
+      .replace("&quot;", "\"")
+      .replace("&#39;", "'")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&nbsp;", " ")
+      .replace(Regex("\\s+"), " ")
+      .trim()
+
+  fun searchWebStandalone(query: String): JSONObject {
+    val q = query.trim()
+    if (q.isEmpty()) return JSONObject().put("ok", false).put("error", "Search query is empty.")
+    val lines = mutableListOf<String>()
+    val sources = JSONArray()
+
+    // 1. DuckDuckGo HTML search ($0, zero API key!)
+    try {
+      val url = "https://html.duckduckgo.com/html/?q=${URLEncoder.encode(q, "UTF-8")}"
+      val req = Request.Builder()
+        .url(url)
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+        .get()
+        .build()
+      val html = netHttp.newCall(req).execute().use { res -> if (res.isSuccessful) res.body?.string().orEmpty() else "" }
+      val titleRe = Regex("""<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+      val snipRe = Regex("""<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+      val titles = titleRe.findAll(html).take(6).toList()
+      val snips = snipRe.findAll(html).take(6).toList()
+      titles.forEachIndexed { idx, m ->
+        val t = decodeHtmlEntities(m.groupValues[2])
+        val s = snips.getOrNull(idx)?.groupValues?.getOrNull(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+        var href = m.groupValues[1]
+        Regex("uddg=([^&]+)").find(href)?.let { u ->
+          href = try { java.net.URLDecoder.decode(u.groupValues[1], "UTF-8") } catch (_: Exception) { href }
+        }
+        if (t.isNotBlank()) {
+          lines.add("${idx + 1}. $t${if (s.isNotBlank()) " — $s" else ""}")
+          sources.put(JSONObject().put("title", t).put("url", href))
+        }
+      }
+    } catch (_: Exception) {
+      // fall through to Wikipedia fallback
+    }
+
+    // 2. Wikipedia OpenSearch + Summary fallback if DuckDuckGo returned few results
+    if (lines.size < 2) {
+      try {
+        val wikiUrl = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${URLEncoder.encode(q, "UTF-8")}&utf8=&format=json&srlimit=4"
+        val wJson = netHttp.newCall(Request.Builder().url(wikiUrl).header("User-Agent", "MrHandyAndroid/0.9").get().build())
+          .execute().use { JSONObject(it.body?.string().orEmpty().ifBlank { "{}" }) }
+        val arr = wJson.optJSONObject("query")?.optJSONArray("search") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+          val item = arr.optJSONObject(i) ?: continue
+          val t = item.optString("title")
+          val s = decodeHtmlEntities(item.optString("snippet"))
+          if (t.isNotBlank()) lines.add("Wiki: $t — $s")
+        }
+      } catch (_: Exception) {}
+    }
+
+    return if (lines.isNotEmpty()) {
+      JSONObject()
+        .put("ok", true)
+        .put("results", lines.joinToString("\n"))
+        .put("sources", sources)
+    } else {
+      JSONObject().put("ok", false).put("error", "No live web results returned for \"$q\".")
+    }
+  }
+
+  fun fetchReadableWebpage(rawUrl: String): JSONObject {
+    val u = rawUrl.trim().let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
+    return try {
+      val req = Request.Builder()
+        .url(u)
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+        .get()
+        .build()
+      netHttp.newCall(req).execute().use { res ->
+        if (!res.isSuccessful) return JSONObject().put("ok", false).put("error", "HTTP ${res.code} fetching $u")
+        val raw = res.body?.string().orEmpty().take(180_000)
+        val noScripts = raw
+          .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("<noscript[\\s\\S]*?</noscript>", RegexOption.IGNORE_CASE), " ")
+        val clean = decodeHtmlEntities(noScripts).take(5500)
+        JSONObject().put("ok", true).put("url", u).put("text", clean)
+      }
+    } catch (e: Exception) {
+      JSONObject().put("ok", false).put("error", e.message ?: "Failed to fetch webpage")
+    }
+  }
+
+  fun setMediaVolume(level: Int): Pair<Boolean, String> {
+    val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    val clamped = level.coerceIn(0, max)
+    audio.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+    return true to "Media volume set to $clamped/$max."
+  }
+
+  fun setBrightness(level: Int): Pair<Boolean, String> {
+    if (!Settings.System.canWrite(appCtx)) {
+      openWriteSettingsPermission()
+      return false to "Grant 'Modify system settings' permission to adjust brightness."
+    }
+    val clamped = level.coerceIn(10, 255)
+    Settings.System.putInt(appCtx.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+    Settings.System.putInt(appCtx.contentResolver, Settings.System.SCREEN_BRIGHTNESS, clamped)
+    return true to "Screen brightness set to $clamped/255."
+  }
+
+  fun openSystemPanel(panel: String): Pair<Boolean, String> {
+    val action = when (panel.lowercase()) {
+      "wifi", "internet" -> if (Build.VERSION.SDK_INT >= 29) Settings.Panel.ACTION_INTERNET_CONNECTIVITY else Settings.ACTION_WIFI_SETTINGS
+      "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+      "volume" -> if (Build.VERSION.SDK_INT >= 29) Settings.Panel.ACTION_VOLUME else Settings.ACTION_SOUND_SETTINGS
+      "display" -> Settings.ACTION_DISPLAY_SETTINGS
+      "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+      else -> Settings.ACTION_SETTINGS
+    }
+    appCtx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    return true to "Opened $panel settings."
+  }
+
+  private fun resolveScopedStorageFile(relativePath: String): File {
+    val root = Environment.getExternalStorageDirectory().canonicalFile
+    val cleaned = relativePath.trim()
+      .removePrefix("/sdcard")
+      .removePrefix("/storage/emulated/0")
+      .trimStart('/')
+    val candidate = if (cleaned.isEmpty()) root else File(root, cleaned).canonicalFile
+    if (candidate != root && !candidate.path.startsWith(root.path + File.separator)) {
+      throw SecurityException("Path escapes user storage root.")
+    }
+    return candidate
+  }
+
+  fun listStorageFiles(relativePath: String = "Download"): Pair<Boolean, List<File>> {
+    return try {
+      val dir = resolveScopedStorageFile(relativePath)
+      val list = dir.listFiles()?.sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+        ?: emptyList()
+      true to list.take(80)
+    } catch (_: Exception) {
+      false to emptyList()
+    }
+  }
+
+  fun readStorageFile(relativePath: String): Pair<Boolean, String> {
+    return try {
+      val f = resolveScopedStorageFile(relativePath)
+      if (!f.exists() || !f.isFile) return false to "File not found: $relativePath"
+      val bytes = f.inputStream().use { it.readNBytes(48 * 1024) }
+      true to String(bytes, Charsets.UTF_8)
+    } catch (e: Exception) {
+      false to (e.message ?: "Read failed (grant All Files Access in Device Control if needed).")
+    }
+  }
+
+  fun writeStorageFile(relativePath: String, content: String): Pair<Boolean, String> {
+    return try {
+      val f = resolveScopedStorageFile(relativePath)
+      f.parentFile?.mkdirs()
+      f.writeText(content, Charsets.UTF_8)
+      true to "Saved ${content.length} chars to ${f.name}."
+    } catch (e: Exception) {
+      false to (e.message ?: "Write failed (grant All Files Access in Device Control if needed).")
+    }
+  }
+
+  fun deleteStorageFile(relativePath: String): Pair<Boolean, String> {
+    return try {
+      val f = resolveScopedStorageFile(relativePath)
+      val root = Environment.getExternalStorageDirectory().canonicalFile
+      if (f == root) return false to "Refused to delete storage root."
+      val ok = f.deleteRecursively()
+      ok to if (ok) "Deleted ${f.name}." else "Could not delete ${f.name}."
+    } catch (e: Exception) {
+      false to (e.message ?: "Delete failed")
+    }
+  }
+
+  /**
+   * Unified tool execution entrypoint used by BOTH local LLM tool calls AND reverse Windows WebSocket RPCs.
+   */
+  fun executeLocalTool(name: String, args: JSONObject): JSONObject {
+    return when (name) {
+      "android_datetime" -> getDateTimeInfo()
+      "android_contacts_search" -> searchContacts(args.optString("query", ""))
+      "android_calendar_read" -> readCalendarEvents(args.optString("daysAhead", "7").toIntOrNull() ?: 7)
+      "android_location" -> getCurrentLocation()
+      "android_sms_read" -> readRecentSms(args.optString("query", ""), args.optString("limit", "10").toIntOrNull() ?: 10)
+      "android_weather" -> fetchWeatherOpenMeteo(args.optString("location", ""), imperial = args.optString("units", "F") != "C")
+      "android_fetch_url" -> fetchReadableWebpage(args.optString("url", ""))
+      "android_web_search" -> searchWebStandalone(args.optString("query", ""))
+      "android_device_info" -> {
+        val h = getDeviceHealth()
+        JSONObject()
+          .put("ok", true)
+          .put("model", h.model)
+          .put("android", h.androidVersion)
+          .put("batteryPercent", h.batteryPercent)
+          .put("charging", h.isCharging)
+          .put("freeStorageGb", String.format(Locale.US, "%.1f", h.freeStorageGb))
+          .put("totalStorageGb", String.format(Locale.US, "%.1f", h.totalStorageGb))
+          .put("availRamGb", String.format(Locale.US, "%.1f", h.availRamGb))
+          .put("brightness", h.brightness)
+          .put("mediaVolume", "${h.mediaVolume}/${h.mediaMaxVolume}")
+      }
+      "android_play_media" -> {
+        val (ok, msg) = playMedia(args.optString("query", ""), args.optString("app", ""))
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_media_control" -> {
+        val (ok, msg) = controlMediaPlayback(args.optString("action", "play_pause"))
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_alarms" -> {
+        val action = args.optString("action", "next").lowercase()
+        val (ok, msg) = when (action) {
+          "show", "list", "open" -> showDefaultAlarms()
+          "set_alarm" -> setAlarm(
+            args.optString("hour", "7").toIntOrNull() ?: 7,
+            args.optString("minute", "0").toIntOrNull() ?: 0,
+            args.optString("label", "")
+          )
+          "set_timer" -> setCountdownTimer(
+            args.optString("seconds", "60").toIntOrNull() ?: 60,
+            args.optString("label", "")
+          )
+          else -> getNextAlarmSummary()
+        }
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_navigate" -> {
+        val (ok, msg) = navigateMaps(args.optString("destination", ""), args.optString("mode", "drive"))
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_communicate" -> {
+        val act = args.optString("action", "sms").lowercase()
+        val (ok, msg) = when (act) {
+          "dial", "call" -> dialNumber(args.optString("to", ""))
+          "email" -> composeEmail(args.optString("to", ""), args.optString("subject", ""), args.optString("body", ""))
+          "reply_notification" -> {
+            val svc = HandyNotificationService.instance
+            val key = args.optString("key", "")
+            val body = args.optString("body", "")
+            if (svc == null) false to "Enable Notification Access in Device Control first."
+            else svc.replyToNotification(key, body)
+          }
+          else -> composeSms(args.optString("to", ""), args.optString("body", ""))
+        }
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_calendar" -> {
+        val (ok, msg) = createCalendarEvent(
+          title = args.optString("title", "Mr. Handy Event"),
+          startMs = args.optString("startMillis", "0").toLongOrNull() ?: 0L,
+          durationMin = args.optString("durationMin", "60").toIntOrNull() ?: 60,
+          location = args.optString("location", ""),
+          notes = args.optString("notes", "")
+        )
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_hardware" -> {
+        val act = args.optString("action", "").lowercase()
+        val value = args.optString("value", "")
+        val (ok, msg) = when (act) {
+          "flashlight_on" -> setFlashlight("on")
+          "flashlight_off" -> setFlashlight("off")
+          "flashlight_toggle", "flashlight" -> setFlashlight("toggle")
+          "ringer" -> setRingerMode(value.ifBlank { "normal" })
+          "open_url" -> openUrl(value)
+          "open_camera" -> openCamera()
+          "clipboard_get" -> getClipboardText()
+          "clipboard_set" -> setClipboardText(value)
+          else -> false to "Unknown hardware action: $act"
+        }
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_ui_tree" -> {
+        val svc = HandyAccessibilityService.instance
+          ?: return JSONObject().put("ok", false).put("error", "Enable Mr. Handy Accessibility Service in Device Control tab first.")
+        svc.dumpCompactUiTree(args.optString("filter", "")).put("ok", true)
+      }
+      "android_tap" -> {
+        val svc = HandyAccessibilityService.instance
+          ?: return JSONObject().put("ok", false).put("error", "Enable Mr. Handy Accessibility Service first.")
+        val text = args.optString("text", "")
+        if (text.isNotBlank()) {
+          val (ok, msg) = svc.tapByText(text)
+          JSONObject().put("ok", ok).put("message", msg)
+        } else {
+          val ok = svc.tapCoords(args.optDouble("x").toFloat(), args.optDouble("y").toFloat())
+          JSONObject().put("ok", ok).put("message", if (ok) "Tapped." else "Tap failed.")
+        }
+      }
+      "android_swipe" -> {
+        val svc = HandyAccessibilityService.instance
+          ?: return JSONObject().put("ok", false).put("error", "Enable Mr. Handy Accessibility Service first.")
+        val dir = args.optString("direction", "up")
+        val ok = svc.swipeDirection(dir)
+        JSONObject().put("ok", ok).put("message", "Swiped $dir")
+      }
+      "android_type" -> {
+        val svc = HandyAccessibilityService.instance
+          ?: return JSONObject().put("ok", false).put("error", "Enable Mr. Handy Accessibility Service first.")
+        val ok = svc.typeIntoFocused(args.optString("text", ""))
+        JSONObject().put("ok", ok).put("message", if (ok) "Typed text." else "No focused text field.")
+      }
+      "android_nav" -> {
+        val svc = HandyAccessibilityService.instance
+          ?: return JSONObject().put("ok", false).put("error", "Enable Mr. Handy Accessibility Service first.")
+        val act = args.optString("action", "home")
+        val ok = svc.performSystemNav(act)
+        JSONObject().put("ok", ok).put("message", "Navigation: $act")
+      }
+      "android_list_apps" -> {
+        val apps = listLaunchableApps(args.optString("filter", "")).take(60)
+        val arr = JSONArray()
+        apps.forEach { arr.put(JSONObject().put("label", it.label).put("package", it.packageName)) }
+        JSONObject().put("ok", true).put("count", apps.size).put("apps", arr)
+      }
+      "android_launch_app" -> {
+        val (ok, msg) = launchApp(args.optString("app", ""))
+        if (ok) {
+          try { Thread.sleep(750) } catch (_: InterruptedException) {}
+        }
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_list_files" -> {
+        val (ok, files) = listStorageFiles(args.optString("path", "Download"))
+        val arr = JSONArray()
+        files.forEach { arr.put(JSONObject().put("name", it.name).put("isDir", it.isDirectory).put("bytes", it.length())) }
+        JSONObject().put("ok", ok).put("count", files.size).put("files", arr)
+      }
+      "android_read_file" -> {
+        val (ok, text) = readStorageFile(args.optString("path", ""))
+        JSONObject().put("ok", ok).put("content", text)
+      }
+      "android_write_file" -> {
+        val (ok, msg) = writeStorageFile(args.optString("path", ""), args.optString("content", ""))
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_delete_file" -> {
+        val (ok, msg) = deleteStorageFile(args.optString("path", ""))
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_settings" -> {
+        val setting = args.optString("setting", "").lowercase()
+        val value = args.optString("value", "")
+        val (ok, msg) = when (setting) {
+          "brightness" -> setBrightness(value.toIntOrNull() ?: 160)
+          "volume", "volume_media" -> setMediaVolume(value.toIntOrNull() ?: 8)
+          else -> openSystemPanel(setting.ifBlank { "wifi" })
+        }
+        JSONObject().put("ok", ok).put("message", msg)
+      }
+      "android_notifications" -> {
+        val list = HandyNotificationService.notifications.value
+        val arr = JSONArray()
+        list.forEach {
+          arr.put(
+            JSONObject()
+              .put("key", it.key)
+              .put("app", it.appName)
+              .put("title", it.title)
+              .put("text", it.text)
+              .put("canReply", it.canReply)
+          )
+        }
+        JSONObject().put("ok", true).put("count", list.size).put("notifications", arr)
+      }
+      else -> JSONObject().put("ok", false).put("error", "Unknown Android tool: $name")
+    }
+  }
+}

@@ -2,7 +2,7 @@
 /**
  * Local LM Studio MCP Helper Server (zero external dependencies)
  * Bridges Antigravity App <-> LM Studio's OpenAI-compatible local API (default http://localhost:1234/v1)
- * Supports text & vision requests to qwen/qwen4-35b-a3b (or any model loaded in LM Studio).
+ * Supports text & vision requests with model caching, bounded file reads, optional dir allowlist, and clean shutdown.
  */
 
 import fs from 'node:fs';
@@ -12,8 +12,18 @@ import readline from 'node:readline';
 const BASE_URL = (process.env.LMSTUDIO_BASE_URL || 'http://127.0.0.1:1234/v1').replace(/\/+$/, '');
 const DEFAULT_MODEL = process.env.LMSTUDIO_MODEL || 'qwen/qwen4-35b-a3b';
 const API_KEY = process.env.LMSTUDIO_API_KEY || 'lm-studio';
+const ALLOWED_DIRS = (process.env.LMSTUDIO_ALLOWED_DIRS || '')
+  .split(path.delimiter)
+  .map((d) => d.trim())
+  .filter(Boolean)
+  .map((d) => path.resolve(d));
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const MAX_TEXT_BYTES = 180_000;
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+let cachedModels = { at: 0, list: [] };
 
 const TOOLS = [
   {
@@ -43,7 +53,7 @@ const TOOLS = [
         },
         model: {
           type: 'string',
-          description: `Optional model ID override (defaults to ${DEFAULT_MODEL} or the first loaded model).`,
+          description: `Optional model ID override (defaults to ${DEFAULT_MODEL} or the first loaded chat model).`,
         },
         temperature: {
           type: 'number',
@@ -89,7 +99,11 @@ const TOOLS = [
 ];
 
 function sendMessage(msg) {
-  process.stdout.write(JSON.stringify(msg) + '\n');
+  try {
+    process.stdout.write(JSON.stringify(msg) + '\n');
+  } catch {
+    // ignore broken pipe on shutdown
+  }
 }
 
 function sendResult(id, result) {
@@ -100,7 +114,15 @@ function sendError(id, code, message) {
   sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
-async function fetchModels() {
+process.stdout.on('error', (err) => {
+  if (err && err.code === 'EPIPE') process.exit(0);
+});
+
+async function fetchModels(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedModels.list.length && now - cachedModels.at < 30_000) {
+    return cachedModels.list;
+  }
   const res = await fetch(`${BASE_URL}/models`, {
     headers: { Authorization: `Bearer ${API_KEY}` },
     signal: AbortSignal.timeout(8000),
@@ -109,19 +131,23 @@ async function fetchModels() {
     throw new Error(`LM Studio returned HTTP ${res.status}: ${await res.text()}`);
   }
   const data = await res.json();
-  return Array.isArray(data?.data) ? data.data : [];
+  const list = Array.isArray(data?.data) ? data.data : [];
+  cachedModels = { at: now, list };
+  return list;
 }
 
 async function resolveModel(requestedModel) {
   if (requestedModel) return requestedModel;
   try {
     const models = await fetchModels();
-    if (models.length === 0) return DEFAULT_MODEL;
-    const exact = models.find((m) => m.id === DEFAULT_MODEL);
+    const chatModels = models.filter((m) => !/embed|rerank|bge-|e5-/i.test(String(m?.id || '')));
+    const pool = chatModels.length ? chatModels : models;
+    if (pool.length === 0) return DEFAULT_MODEL;
+    const exact = pool.find((m) => m.id === DEFAULT_MODEL);
     if (exact) return exact.id;
-    const qwenMatch = models.find((m) => String(m.id).toLowerCase().includes('qwen4'));
+    const qwenMatch = pool.find((m) => /qwen[-_]?4/i.test(String(m.id)));
     if (qwenMatch) return qwenMatch.id;
-    return models[0].id;
+    return pool[0].id;
   } catch {
     return DEFAULT_MODEL;
   }
@@ -129,6 +155,9 @@ async function resolveModel(requestedModel) {
 
 async function callChatCompletion({ messages, model, temperature = 0.3, max_tokens = 2048 }) {
   const resolvedModel = await resolveModel(model);
+  const safeTemp = Number.isFinite(temperature) ? Math.max(0, Math.min(2, temperature)) : 0.3;
+  const safeMax = Number.isFinite(max_tokens) ? Math.max(16, Math.min(16384, Math.round(max_tokens))) : 2048;
+
   const res = await fetch(`${BASE_URL}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -138,8 +167,8 @@ async function callChatCompletion({ messages, model, temperature = 0.3, max_toke
     body: JSON.stringify({
       model: resolvedModel,
       messages,
-      temperature,
-      max_tokens,
+      temperature: safeTemp,
+      max_tokens: safeMax,
       stream: false,
     }),
     signal: AbortSignal.timeout(180000),
@@ -151,7 +180,9 @@ async function callChatCompletion({ messages, model, temperature = 0.3, max_toke
   }
 
   const data = await res.json();
-  const choice = data?.choices?.[0]?.message?.content || '';
+  const msgObj = data?.choices?.[0]?.message || {};
+  const raw = msgObj.content || msgObj.reasoning_content || msgObj.reasoning || '';
+  const choice = String(raw).replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || String(raw).trim();
   const usage = data?.usage || {};
   return {
     model: data?.model || resolvedModel,
@@ -160,10 +191,27 @@ async function callChatCompletion({ messages, model, temperature = 0.3, max_toke
   };
 }
 
+function readBoundedUtf8(filePath, maxBytes) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const toRead = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(toRead);
+    const bytesRead = fs.readSync(fd, buf, 0, toRead, 0);
+    return {
+      text: buf.subarray(0, bytesRead).toString('utf8'),
+      truncated: stat.size > maxBytes,
+      totalBytes: stat.size,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 async function handleToolCall(name, args = {}) {
   try {
     if (name === 'lmstudio_list_models') {
-      const models = await fetchModels();
+      const models = await fetchModels(true);
       if (models.length === 0) {
         return {
           content: [
@@ -186,11 +234,15 @@ async function handleToolCall(name, args = {}) {
     }
 
     if (name === 'ask_local_qwen') {
+      const promptText = String(args.prompt || '').trim();
+      if (!promptText) {
+        return { isError: true, content: [{ type: 'text', text: 'Prompt cannot be empty.' }] };
+      }
       const messages = [];
       if (args.system_prompt) {
         messages.push({ role: 'system', content: String(args.system_prompt) });
       }
-      messages.push({ role: 'user', content: String(args.prompt || '') });
+      messages.push({ role: 'user', content: promptText });
 
       const result = await callChatCompletion({
         messages,
@@ -209,18 +261,42 @@ async function handleToolCall(name, args = {}) {
     }
 
     if (name === 'qwen_analyze_file') {
-      const filePath = path.resolve(String(args.file_path || ''));
+      const rawPath = String(args.file_path || '').trim();
+      if (!rawPath || rawPath.startsWith('\\\\.\\') || WINDOWS_RESERVED_RE.test(path.basename(rawPath))) {
+        return { isError: true, content: [{ type: 'text', text: 'Invalid or disallowed file path.' }] };
+      }
+      const filePath = path.resolve(rawPath);
+      if (ALLOWED_DIRS.length > 0) {
+        const inside = ALLOWED_DIRS.some((root) => {
+          const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+          return filePath.toLowerCase().startsWith(prefix.toLowerCase());
+        });
+        if (!inside) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Access denied: file is outside LMSTUDIO_ALLOWED_DIRS.` }],
+          };
+        }
+      }
       if (!fs.existsSync(filePath)) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `File not found: ${filePath}` }],
-        };
+        return { isError: true, content: [{ type: 'text', text: `File not found: ${filePath}` }] };
+      }
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
+        return { isError: true, content: [{ type: 'text', text: `Path is not a regular file: ${filePath}` }] };
       }
 
       const ext = path.extname(filePath).toLowerCase();
+      const instruction = String(args.instruction || 'Describe and analyze this file.').trim();
       let messages;
 
       if (IMAGE_EXTENSIONS.has(ext)) {
+        if (stat.size > MAX_IMAGE_BYTES) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Image exceeds ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)}MB limit.` }],
+          };
+        }
         const bytes = fs.readFileSync(filePath);
         const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : `image/${ext.slice(1)}`;
         const dataUrl = `data:${mime};base64,${bytes.toString('base64')}`;
@@ -228,18 +304,16 @@ async function handleToolCall(name, args = {}) {
           {
             role: 'user',
             content: [
-              { type: 'text', text: String(args.instruction || 'Describe and analyze this image.') },
+              { type: 'text', text: instruction },
               { type: 'image_url', image_url: { url: dataUrl } },
             ],
           },
         ];
       } else {
-        const stat = fs.statSync(filePath);
-        const maxChars = 400_000; // Safe large slice for local Qwen4 context
-        const raw = fs.readFileSync(filePath, 'utf8');
-        const content = raw.length > maxChars
-          ? `${raw.slice(0, maxChars)}\n\n[Truncated: showing first ${maxChars} of ${raw.length} characters (${stat.size} bytes)]`
-          : raw;
+        const readRes = readBoundedUtf8(filePath, MAX_TEXT_BYTES);
+        const content = readRes.truncated
+          ? `${readRes.text}\n\n[Truncated: showing first ${MAX_TEXT_BYTES} of ${readRes.totalBytes} bytes]`
+          : readRes.text;
         messages = [
           {
             role: 'system',
@@ -247,7 +321,7 @@ async function handleToolCall(name, args = {}) {
           },
           {
             role: 'user',
-            content: `File: ${filePath}\n\nInstruction: ${args.instruction}\n\n--- FILE CONTENT ---\n${content}`,
+            content: `File: ${filePath}\n\nInstruction: ${instruction}\n\n--- FILE CONTENT ---\n${content}`,
           },
         ];
       }
@@ -286,6 +360,7 @@ async function handleToolCall(name, args = {}) {
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
 
 rl.on('line', async (line) => {
   const trimmed = line.trim();
@@ -295,12 +370,12 @@ rl.on('line', async (line) => {
   try {
     msg = JSON.parse(trimmed);
   } catch {
+    sendError(null, -32700, 'Parse error');
     return;
   }
 
   const { id, method, params } = msg;
 
-  // Notifications have no id and require no response
   if (id === undefined || id === null) {
     return;
   }
@@ -312,7 +387,7 @@ rl.on('line', async (line) => {
         capabilities: { tools: {} },
         serverInfo: {
           name: 'lmstudio-qwen-helper',
-          version: '1.0.0',
+          version: '1.1.0',
         },
       });
     } else if (method === 'ping') {

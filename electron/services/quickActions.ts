@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { fetchInstantWeather } from './mediaAndSearch';
 import { VoiceRoutine } from './settingsStore';
 import { formatDurationHuman, TimerManager } from './timerManager';
+import { uiaWorker } from './uiaEngine';
 
 const execFileAsync = promisify(execFile);
 
@@ -14,6 +15,8 @@ export type QuickActionKind =
   | 'volume_up'
   | 'volume_down'
   | 'volume_mute'
+  | 'set_volume'
+  | 'set_brightness'
   | 'media_play_pause'
   | 'media_next'
   | 'media_prev'
@@ -31,65 +34,22 @@ export type QuickActionKind =
   | 'play_music'
   | 'system_vitals'
   | 'open_url'
-  | 'open_settings';
+  | 'open_settings'
+  | 'toggle_dark_mode';
 
 /**
- * Fires a Windows virtual media/system key via lightweight PowerShell Win32 keybd_event (~120ms).
+ * Fires a Windows virtual media/system key via our pre-warmed persistent UIA/Win32 worker (<15ms, zero cold PowerShell!).
  */
-async function sendVirtualKey(vkHex: string, repeat = 1): Promise<void> {
+async function sendVirtualKey(vkCode: number, repeat = 1): Promise<void> {
   const count = Math.max(1, Math.min(10, repeat));
-  const script = `
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class QuickVK {
-    [DllImport("user32.dll")]
-    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    public static void Tap(byte vk, int times) {
-        for (int i = 0; i < times; i++) {
-            keybd_event(vk, 0, 0, UIntPtr.Zero);
-            keybd_event(vk, 0, 2, UIntPtr.Zero);
-            if (times > 1) System.Threading.Thread.Sleep(25);
-        }
-    }
-}
-"@
-[QuickVK]::Tap(${vkHex}, ${count})
-`.trim();
-
-  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    windowsHide: true,
-    timeout: 5000,
-  });
+  await uiaWorker.tapVirtualKey(vkCode, count);
 }
 
 /**
- * Sends a Win+Key combo (e.g. Win+D for Show Desktop, Win+Left/Right for window snapping).
+ * Sends a Win+Key combo via the pre-warmed Win32 worker (<15ms).
  */
-async function sendWinCombo(vkHex: string): Promise<void> {
-  const script = `
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class QuickWinKey {
-    [DllImport("user32.dll")]
-    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    public static void Combo(byte vk) {
-        keybd_event(0x5B, 0, 0, UIntPtr.Zero);
-        keybd_event(vk, 0, 0, UIntPtr.Zero);
-        System.Threading.Thread.Sleep(30);
-        keybd_event(vk, 0, 2, UIntPtr.Zero);
-        keybd_event(0x5B, 0, 2, UIntPtr.Zero);
-    }
-}
-"@
-[QuickWinKey]::Combo(${vkHex})
-`.trim();
-
-  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    windowsHide: true,
-    timeout: 5000,
-  });
+async function sendWinCombo(vkCode: number): Promise<void> {
+  await uiaWorker.sendModifierCombo(0x5b, vkCode);
 }
 
 export interface SystemVitalsReport {
@@ -202,29 +162,8 @@ const APP_LAUNCH_MAP: Record<string, string> = {
   screenshot: 'ms-screenclip:',
 };
 
-async function sendAltCombo(vkHex: string): Promise<void> {
-  const script = `
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class QuickAltKey {
-    [DllImport("user32.dll")]
-    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    public static void Combo(byte vk) {
-        keybd_event(0x12, 0, 0, UIntPtr.Zero);
-        keybd_event(vk, 0, 0, UIntPtr.Zero);
-        System.Threading.Thread.Sleep(30);
-        keybd_event(vk, 0, 2, UIntPtr.Zero);
-        keybd_event(0x12, 0, 2, UIntPtr.Zero);
-    }
-}
-"@
-[QuickAltKey]::Combo(${vkHex})
-`.trim();
-  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    windowsHide: true,
-    timeout: 5000,
-  });
+async function sendAltCombo(vkCode: number): Promise<void> {
+  await uiaWorker.sendModifierCombo(0x12, vkCode);
 }
 
 /**
@@ -546,46 +485,76 @@ export async function runQuickSystemAction(
   switch (action) {
     case 'volume_up': {
       const steps = Math.max(1, Math.min(8, Number(value) || 3));
-      await sendVirtualKey('0xAF', steps); // VK_VOLUME_UP
+      await sendVirtualKey(0xaf, steps); // VK_VOLUME_UP
       return { ok: true, message: `Turned volume up (${steps * 2}%).` };
     }
     case 'volume_down': {
       const steps = Math.max(1, Math.min(8, Number(value) || 3));
-      await sendVirtualKey('0xAE', steps); // VK_VOLUME_DOWN
+      await sendVirtualKey(0xae, steps); // VK_VOLUME_DOWN
       return { ok: true, message: `Turned volume down (${steps * 2}%).` };
     }
     case 'volume_mute':
-      await sendVirtualKey('0xAD', 1); // VK_VOLUME_MUTE
+      await sendVirtualKey(0xad, 1); // VK_VOLUME_MUTE
       return { ok: true, message: 'Toggled system audio mute.' };
+    case 'set_volume': {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(value) || 50)));
+      const res = await uiaWorker.setMasterVolumePercent(pct);
+      return res.ok
+        ? { ok: true, message: `Set master volume to ${res.pct ?? pct}%.` }
+        : { ok: false, message: res.error || 'Could not set volume percentage.' };
+    }
+    case 'set_brightness': {
+      const pct = Math.max(5, Math.min(100, Math.round(Number(value) || 70)));
+      const res = await uiaWorker.setBrightnessPercent(pct);
+      return res.ok
+        ? { ok: true, message: `Set display brightness to ${res.pct ?? pct}%.` }
+        : { ok: false, message: res.error || 'Display brightness WMI is not supported on this monitor.' };
+    }
+    case 'toggle_dark_mode': {
+      const ps = `
+$path = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
+$cur = (Get-ItemProperty -Path $path -Name AppsUseLightTheme -ErrorAction SilentlyContinue).AppsUseLightTheme
+$next = if ($cur -eq 0) { 1 } else { 0 }
+Set-ItemProperty -Path $path -Name AppsUseLightTheme -Value $next
+Set-ItemProperty -Path $path -Name SystemUsesLightTheme -Value $next
+if ($next -eq 0) { 'dark' } else { 'light' }
+`.trim();
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        windowsHide: true,
+        timeout: 4000,
+      });
+      const mode = stdout.trim() === 'light' ? 'Light' : 'Dark';
+      return { ok: true, message: `Switched Windows theme to ${mode} mode.` };
+    }
     case 'media_play_pause':
-      await sendVirtualKey('0xB3', 1); // VK_MEDIA_PLAY_PAUSE
+      await sendVirtualKey(0xb3, 1); // VK_MEDIA_PLAY_PAUSE
       return { ok: true, message: 'Toggled media play/pause.' };
     case 'media_next':
-      await sendVirtualKey('0xB0', 1); // VK_MEDIA_NEXT_TRACK
+      await sendVirtualKey(0xb0, 1); // VK_MEDIA_NEXT_TRACK
       return { ok: true, message: 'Skipped to next media track.' };
     case 'media_prev':
-      await sendVirtualKey('0xB1', 1); // VK_MEDIA_PREV_TRACK
+      await sendVirtualKey(0xb1, 1); // VK_MEDIA_PREV_TRACK
       return { ok: true, message: 'Returned to previous media track.' };
     case 'show_desktop':
-      await sendWinCombo('0x44'); // Win+D
+      await sendWinCombo(0x44); // Win+D
       return { ok: true, message: 'Toggled Show Desktop.' };
     case 'snap_left':
-      await sendWinCombo('0x25'); // Win+Left
+      await sendWinCombo(0x25); // Win+Left
       return { ok: true, message: 'Snapped active window to the left half.' };
     case 'snap_right':
-      await sendWinCombo('0x27'); // Win+Right
+      await sendWinCombo(0x27); // Win+Right
       return { ok: true, message: 'Snapped active window to the right half.' };
     case 'maximize_window':
-      await sendWinCombo('0x26'); // Win+Up
+      await sendWinCombo(0x26); // Win+Up
       return { ok: true, message: 'Maximized the active window.' };
     case 'minimize_window':
-      await sendWinCombo('0x28'); // Win+Down
+      await sendWinCombo(0x28); // Win+Down
       return { ok: true, message: 'Minimized/restored the active window.' };
     case 'close_window':
-      await sendAltCombo('0x73'); // Alt+F4
+      await sendAltCombo(0x73); // Alt+F4
       return { ok: true, message: 'Sent Alt+F4 to close the active window.' };
     case 'switch_window':
-      await sendAltCombo('0x09'); // Alt+Tab
+      await sendAltCombo(0x09); // Alt+Tab
       return { ok: true, message: 'Switched to the previous window.' };
     case 'lock_pc':
       await execFileAsync('rundll32.exe', ['user32.dll,LockWorkStation'], {
@@ -687,6 +656,7 @@ let pendingWeatherAsk = 0;
 export interface FastPathContext {
   timerManager?: TimerManager;
   routines?: VoiceRoutine[];
+  runAiStep?: (prompt: string) => Promise<string>;
 }
 
 function parseTimerDurationSeconds(text: string): { seconds: number; label: string } | null {
@@ -743,6 +713,26 @@ export async function tryInstantFastPath(
       for (const step of matched.steps.slice(0, 8)) {
         const st = String(step || '').trim();
         if (!st) continue;
+        const waitMatch = st.match(/^wait\s+(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds|ms)?$/i);
+        if (waitMatch) {
+          const val = Number(waitMatch[1]) || 1;
+          const isMs = /^ms$/i.test(waitMatch[2] || '');
+          const ms = Math.max(100, Math.min(10_000, Math.round(isMs ? val : val * 1000)));
+          await new Promise((r) => setTimeout(r, ms));
+          continue;
+        }
+        if (/^ask:\s*/i.test(st) && ctx.runAiStep) {
+          const aiQ = st.replace(/^ask:\s*/i, '').trim();
+          if (aiQ) {
+            try {
+              const ans = await ctx.runAiStep(aiQ);
+              if (ans) results.push(ans.slice(0, 180));
+            } catch {
+              // continue remaining routine steps
+            }
+          }
+          continue;
+        }
         if (/^open\s+https?:\/\//i.test(st)) {
           const url = st.replace(/^open\s+/i, '').trim();
           const r = await runQuickSystemAction('open_url', url);
@@ -843,7 +833,7 @@ export async function tryInstantFastPath(
     if (guessLoc.length >= 2) {
       pendingWeatherAsk = 0;
       updateProfile({ location: guessLoc });
-      const w = await fetchInstantWeather(guessLoc);
+      const w = await fetchInstantWeather(guessLoc, profile.units);
       if (w) {
         return {
           handled: true,
@@ -932,7 +922,7 @@ export async function tryInstantFastPath(
         source: 'Instant Weather ($0)',
       };
     }
-    const w = await fetchInstantWeather(loc);
+    const w = await fetchInstantWeather(loc, profile.units);
     if (w) {
       return {
         handled: true,
@@ -952,7 +942,23 @@ export async function tryInstantFastPath(
     };
   }
 
-  // 6. Instant Volume & Media Transport
+  // 6. Instant Volume, Brightness, Theme & Media Transport (<15ms via warm worker!)
+  const volSetMatch = lower.match(/^(?:(?:set|turn|change)\s+)?(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$/i);
+  if (volSetMatch) {
+    const pct = Math.max(0, Math.min(100, Number(volSetMatch[1])));
+    const res = await runQuickSystemAction('set_volume', String(pct));
+    return { handled: true, text: `Done, sir — ${res.message}`, source: 'Instant Control ($0)' };
+  }
+  const brightSetMatch = lower.match(/^(?:(?:set|turn|change)\s+)?(?:the\s+)?(?:screen\s+|display\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?$/i);
+  if (brightSetMatch) {
+    const pct = Math.max(5, Math.min(100, Number(brightSetMatch[1])));
+    const res = await runQuickSystemAction('set_brightness', String(pct));
+    return { handled: true, text: res.ok ? `Done, sir — ${res.message}` : res.message, source: 'Instant Control ($0)' };
+  }
+  if (/^(?:toggle\s+(?:windows\s+)?(?:dark|light)\s+mode|switch\s+to\s+(?:dark|light)\s+mode)$/i.test(lower)) {
+    const res = await runQuickSystemAction('toggle_dark_mode');
+    return { handled: true, text: `Right away, sir — ${res.message}`, source: 'Instant Control ($0)' };
+  }
   if (/^(?:(?:turn\s+)?(?:the\s+)?volume\s+up|turn\s+it\s+up|louder)$/i.test(lower)) {
     const res = await runQuickSystemAction('volume_up', '4');
     return { handled: true, text: `Done, sir — ${res.message}`, source: 'Instant Control ($0)' };

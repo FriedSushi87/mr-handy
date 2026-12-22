@@ -2,10 +2,32 @@ import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 
+function killTree(proc: ChildProcessWithoutNullStreams | null): void {
+  if (!proc) return;
+  const pid = proc.pid;
+  try {
+    proc.kill();
+  } catch {
+    // ignore
+  }
+  if (process.platform === 'win32' && pid) {
+    try {
+      spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      }).unref();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * 100% Local ($0 API cost) Windows Wake-Word Listener ("Hey Handy").
- * Uses a constrained tiny .NET System.Speech grammar so CPU usage stays <1%,
- * works completely offline, and stays OFF by default until enabled in Settings.
+ * - Uses asynchronous `RecognizeAsync(Multiple)` (no 4-second synchronous boundary clipping!)
+ * - Actually releases the Windows microphone (`RecognizeAsyncCancel` + `SetInputToNull`) when paused,
+ *   fixing Bluetooth headset HFP call-mode degradation and eliminating mic contention during PTT/Live!
+ * - Respects custom wake phrases exclusively when changed from default.
  */
 export class LocalWakeWordEngine extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -16,37 +38,33 @@ export class LocalWakeWordEngine extends EventEmitter {
 
   start(customPhrase?: string, minConfidence = 0.84): boolean {
     this.stop();
-    const clean = String(customPhrase || 'Hey Handy')
+    const rawClean = String(customPhrase || 'Hey Handy')
       .replace(/[^a-zA-Z0-9\s'-]/g, '')
       .trim()
       .slice(0, 32);
-    this.phrase = clean || 'Hey Handy';
-    const clampedConf = Math.max(0.55, Math.min(0.96, Number(minConfidence) || 0.80));
-    // Because DictationGrammar ('noise') already absorbs non-wake TV speech, calibrate the
-    // 'wake' threshold slightly lower (-0.12) so "Hey Handy" fires reliably on the 1st try!
+    // Reject punctuation-only phrases (e.g. "---" or "'''") which crash SAPI Choices.Add()
+    const clean = /[a-zA-Z0-9]/.test(rawClean) ? rawClean : 'Hey Handy';
+    this.phrase = clean;
+
+    const clampedConf = Math.max(0.55, Math.min(0.96, Number(minConfidence) || 0.84));
     const confThreshold = Math.max(0.48, clampedConf - 0.12).toFixed(2);
     const dictConfThreshold = Math.max(0.40, clampedConf - 0.25).toFixed(2);
-    // Keep noise-absorber weight gentle (0.10..0.38) so it catches TV chatter without starving "Hey Handy"
     const noiseWeight = Math.max(0.10, Math.min(0.38, 0.10 + ((clampedConf - 0.6) / 0.35) * 0.28)).toFixed(2);
 
-    const variants = Array.from(
-      new Set([
-        this.phrase,
-        'Hey Handy',
-        'Hey Mister Handy',
-        'Okay Handy',
-        'OK Handy',
-      ])
-    );
+    const isDefaultHandy = /^(hey|ok|okay)\s+(mr\.?\s+|mister\s+)?handy$/i.test(this.phrase);
+    const variants = isDefaultHandy
+      ? Array.from(new Set([this.phrase, 'Hey Handy', 'Hey Mister Handy', 'Okay Handy', 'OK Handy']))
+      : [this.phrase];
+
     const psChoices = variants.map((v) => `'${v.replace(/'/g, "''")}'`).join(',');
     const escapedCustomRegex = this.phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-    const wakeRegex = `(?i)\\b((hey|okay|ok)\\s+(mister\\s+|mr\\.?\\s+)?handy|${escapedCustomRegex})\\b`;
+    const wakeRegex = isDefaultHandy
+      ? `(?i)\\b((hey|okay|ok)\\s+(mister\\s+|mr\\.?\\s+)?handy|${escapedCustomRegex})\\b`
+      : `(?i)\\b(${escapedCustomRegex})\\b`;
 
-    // Give 'wake' higher Priority + Weight than the background DictationGrammar ('noise') so
-    // "Hey Handy" triggers reliably, while TV / room chatter is absorbed by 'noise' and ignored.
-    // Also rescue exact wake-phrase hits decoded inside 'noise' (e.g. "Hey Handy what's the weather").
     const script = `
 Add-Type -AssemblyName System.Speech
+$rec = $null
 try {
   $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine
   $choices = New-Object System.Speech.Recognition.Choices
@@ -64,67 +82,135 @@ try {
   $noiseGrammar.Weight = ${noiseWeight}
   $rec.LoadGrammar($noiseGrammar)
 
-  $rec.SetInputToDefaultAudioDevice()
   $rec.BabbleTimeout = [TimeSpan]::FromSeconds(0)
   $rec.InitialSilenceTimeout = [TimeSpan]::FromSeconds(0)
-  $rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(350)
-  $rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(450)
+  $rec.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(320)
+  $rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(420)
+
+  $script:isPaused = $false
+  $confT = [double]${confThreshold}
+  $dictT = [double]${dictConfThreshold}
+  $wRe = '${wakeRegex.replace(/'/g, "''")}'
+
+  $null = Register-ObjectEvent -InputObject $rec -EventName SpeechRecognized -Action {
+    if ($script:isPaused) { return }
+    $res = $EventArgs.Result
+    if ($null -eq $res -or $null -eq $res.Grammar) { return }
+    if ($res.Grammar.Name -eq 'wake' -and $res.Confidence -ge $confT) {
+      $payload = @{ text = [string]$res.Text; conf = [math]::Round($res.Confidence, 2) } | ConvertTo-Json -Compress
+      [Console]::Out.WriteLine("WAKE_HIT:" + $payload)
+      [Console]::Out.Flush()
+    } elseif ($res.Grammar.Name -eq 'noise' -and $res.Confidence -ge $dictT -and $res.Text -match $wRe) {
+      $payload = @{ text = [string]$res.Text; conf = [math]::Round($res.Confidence, 2) } | ConvertTo-Json -Compress
+      [Console]::Out.WriteLine("WAKE_HIT:" + $payload)
+      [Console]::Out.Flush()
+    }
+  }
+
+  $rec.SetInputToDefaultAudioDevice()
+  $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
 
   [Console]::Out.WriteLine("WAKE_READY")
   [Console]::Out.Flush()
 
   while ($true) {
-    $res = $rec.Recognize([TimeSpan]::FromSeconds(4))
-    if ($res -ne $null -and $res.Grammar -ne $null) {
-      if ($res.Grammar.Name -eq 'wake' -and $res.Confidence -ge ${confThreshold}) {
-        [Console]::Out.WriteLine("WAKE_HIT:" + $res.Text + "|" + [math]::Round($res.Confidence, 2))
-        [Console]::Out.Flush()
-      } elseif ($res.Grammar.Name -eq 'noise' -and $res.Confidence -ge ${dictConfThreshold} -and $res.Text -match '${wakeRegex.replace(/'/g, "''")}') {
-        [Console]::Out.WriteLine("WAKE_HIT:" + $res.Text + "|" + [math]::Round($res.Confidence, 2))
+    $cmd = [Console]::In.ReadLine()
+    if ($null -eq $cmd) { break }
+    $cmd = $cmd.Trim().ToUpperInvariant()
+    if ($cmd -eq "PAUSE" -and -not $script:isPaused) {
+      $script:isPaused = $true
+      try { $rec.RecognizeAsyncCancel() } catch {}
+      try { $rec.SetInputToNull() } catch {}
+    } elseif ($cmd -eq "RESUME" -and $script:isPaused) {
+      $script:isPaused = $false
+      try {
+        $rec.SetInputToDefaultAudioDevice()
+        $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+      } catch {
+        [Console]::Out.WriteLine("WAKE_ERR:" + $_.Exception.Message)
         [Console]::Out.Flush()
       }
+    } elseif ($cmd -eq "QUIT") {
+      break
     }
   }
 } catch {
   [Console]::Out.WriteLine("WAKE_ERR:" + $_.Exception.Message)
   [Console]::Out.Flush()
+} finally {
+  if ($rec) {
+    try { $rec.RecognizeAsyncCancel() } catch {}
+    try { $rec.SetInputToNull() } catch {}
+    try { $rec.Dispose() } catch {}
+  }
 }
 `.trim();
 
-    this.proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    const spawned = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    this.proc = spawned;
+    spawned.stderr.resume();
 
-    const rl = readline.createInterface({ input: this.proc.stdout, crlfDelay: Infinity });
+    spawned.on('error', (err) => {
+      if (this.proc !== spawned) return;
+      this.active = false;
+      this.proc = null;
+      this.emit('error', err.message);
+    });
+
+    const rl = readline.createInterface({ input: spawned.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
+      if (this.proc !== spawned) return;
       const msg = line.trim();
       if (msg === 'WAKE_READY') {
         this.active = true;
+        if (this.paused) {
+          this.sendControl('PAUSE');
+        }
         this.emit('ready');
       } else if (msg.startsWith('WAKE_HIT:')) {
         if (this.paused) return;
         const now = Date.now();
         if (now - this.lastTriggerMs < 2600) return;
         this.lastTriggerMs = now;
-        const payload = msg.slice('WAKE_HIT:'.length);
-        const [heard, conf] = payload.split('|');
-        this.emit('wake', { phrase: heard || this.phrase, confidence: Number(conf) || 0.8 });
+        const raw = msg.slice('WAKE_HIT:'.length);
+        try {
+          const parsed = JSON.parse(raw) as { text?: string; conf?: number };
+          this.emit('wake', { phrase: parsed.text || this.phrase, confidence: Number(parsed.conf) || 0.8 });
+        } catch {
+          this.emit('wake', { phrase: this.phrase, confidence: 0.8 });
+        }
       } else if (msg.startsWith('WAKE_ERR:')) {
         this.active = false;
         this.emit('error', msg.slice('WAKE_ERR:'.length));
       }
     });
 
-    this.proc.on('exit', () => {
+    spawned.on('exit', () => {
+      if (this.proc !== spawned) return;
       this.active = false;
+      this.proc = null;
     });
 
     return true;
   }
 
+  private sendControl(cmd: 'PAUSE' | 'RESUME' | 'QUIT'): void {
+    if (!this.proc || this.proc.killed || !this.proc.stdin.writable) return;
+    try {
+      this.proc.stdin.write(cmd + '\n');
+    } catch {
+      // ignore
+    }
+  }
+
   setPaused(paused: boolean): void {
-    this.paused = Boolean(paused);
+    const next = Boolean(paused);
+    if (next === this.paused) return;
+    this.paused = next;
+    this.sendControl(next ? 'PAUSE' : 'RESUME');
   }
 
   isActive(): boolean {
@@ -133,13 +219,15 @@ try {
 
   stop(): void {
     this.active = false;
-    if (this.proc && !this.proc.killed) {
+    const p = this.proc;
+    this.proc = null;
+    if (p && !p.killed) {
       try {
-        this.proc.kill();
+        if (p.stdin.writable) p.stdin.write('QUIT\n');
       } catch {
         // ignore
       }
+      killTree(p);
     }
-    this.proc = null;
   }
 }

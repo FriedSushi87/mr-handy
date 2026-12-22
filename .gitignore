@@ -7,3 +7,14 @@ release/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Android Companion build artifacts & local SDK config
+android-companion/.gradle/
+android-companion/.idea/
+android-companion/build/
+android-companion/app/build/
+android-companion/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks

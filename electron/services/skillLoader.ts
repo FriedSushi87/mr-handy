@@ -1,29 +1,32 @@
 /**
- * On-Demand Micro-Skill Loader (#14):
- * Keeps the base desktop agent prompt ultra-lean and dynamically loads targeted
- * app/workflow playbooks ONLY when the user's task matches that domain.
+ * Weighted On-Demand Micro-Skill Loader:
+ * Scores domain skills by exact app name (+5) vs contextual keywords (+1) so generic words
+ * like "search" or "channel" never crowd out the real target app's playbook.
  */
 
 interface MicroSkill {
   id: string;
-  pattern: RegExp;
+  primaryPattern: RegExp;
+  contextPattern: RegExp;
   instructions: string;
 }
 
 const MICRO_SKILLS: MicroSkill[] = [
   {
     id: 'discord',
-    pattern: /\b(discord|server|servers|channel|mentions|@everyone|@here)\b/i,
+    primaryPattern: /\bdiscord\b|(?<!\w)@(everyone|here)\b/i,
+    contextPattern: /\b(server|servers|voice channel|mentions|nitro|dm)\b/i,
     instructions: [
       '[Skill: Discord Desktop]',
       '- Discord is an Electron app; UIA_Scan often sees limited inner DOM, so use App(mode="switch", name="Discord") then one Screenshot(display=[i]) if needed.',
       '- Server icons sit in the far-left vertical rail. Right-click a server icon -> Notification Settings -> select "Only @mentions" and toggle "Suppress @everyone and @here" ON -> press Escape to close.',
-      '- Always use BatchActions with capture_after=true to chain right-click/click/Escape in ONE turn per server!',
+      '- Pass allow_focus_change=true on right-click/menu steps inside BatchActions so context menus do not trigger the Focus-Shift guardrail!',
     ].join('\n'),
   },
   {
     id: 'gmail',
-    pattern: /\b(gmail|email|inbox|mail\.google|compose|unread)\b/i,
+    primaryPattern: /\b(gmail|mail\.google)\b/i,
+    contextPattern: /\b(email|inbox|compose|unread|drafts)\b/i,
     instructions: [
       '[Skill: Gmail / Email]',
       '- Instant account routing via PowerShell Start-Process: /mail/u/0/#inbox (primary), /mail/u/1/#inbox (second account), /mail/u/2/#inbox (third).',
@@ -33,7 +36,8 @@ const MICRO_SKILLS: MicroSkill[] = [
   },
   {
     id: 'steam',
-    pattern: /\b(steam|wishlist|store|game deal|library)\b/i,
+    primaryPattern: /\bsteam\b/i,
+    contextPattern: /\b(wishlist|game deal|steam store|steam library|big picture)\b/i,
     instructions: [
       '[Skill: Steam]',
       '- Jump directly with PowerShell: Start-Process "steam://openurl/https://store.steampowered.com/search/?term=..." or "steam://openurl/https://store.steampowered.com/specials/".',
@@ -43,7 +47,8 @@ const MICRO_SKILLS: MicroSkill[] = [
   },
   {
     id: 'settings',
-    pattern: /\b(windows settings|privacy|bluetooth|sound|audio|display|wifi|wi-fi|update|notifications)\b/i,
+    primaryPattern: /\b(windows settings|ms-settings|control panel)\b/i,
+    contextPattern: /\b(privacy settings|bluetooth|sound settings|display settings|wi-fi|windows update)\b/i,
     instructions: [
       '[Skill: Windows Settings]',
       '- Launch the exact settings pane directly via PowerShell Start-Process: ms-settings:privacy, ms-settings:sound, ms-settings:display, ms-settings:bluetooth, ms-settings:notifications, ms-settings:windowsupdate.',
@@ -52,7 +57,8 @@ const MICRO_SKILLS: MicroSkill[] = [
   },
   {
     id: 'browser',
-    pattern: /\b(chrome|edge|firefox|browser|reddit|youtube|amazon|slickdeals|facebook|website|tab|search)\b/i,
+    primaryPattern: /\b(chrome|edge|firefox|brave|browser|reddit|youtube|amazon|slickdeals)\b/i,
+    contextPattern: /\b(website|url|bookmark|address bar|new tab)\b/i,
     instructions: [
       '[Skill: Browser / Web]',
       '- Prefer opening the direct URL or search query via PowerShell Start-Process "https://..." (1 step, ~1s).',
@@ -61,7 +67,8 @@ const MICRO_SKILLS: MicroSkill[] = [
   },
   {
     id: 'canvas',
-    pattern: /\b(paint|photocraft|photoshop|canvas|draw|sketch|figma|blender)\b/i,
+    primaryPattern: /\b(paint|photocraft|photoshop|figma|blender|illustrator|krita|gimp)\b/i,
+    contextPattern: /\b(canvas|draw|sketch|brush|layer)\b/i,
     instructions: [
       '[Skill: Drawing / Canvas Apps]',
       '- Canvas interiors are not exposed to UIA; use Screenshot(display=[i]) to locate tools and canvas bounds, then use mouse drag/click steps carefully.',
@@ -70,7 +77,16 @@ const MICRO_SKILLS: MicroSkill[] = [
 ];
 
 export function loadRelevantMicroSkills(task: string): string {
-  const matched = MICRO_SKILLS.filter((s) => s.pattern.test(task)).slice(0, 2);
-  if (!matched.length) return '';
-  return '\n\n' + matched.map((m) => m.instructions).join('\n\n');
+  const scored = MICRO_SKILLS.map((skill) => {
+    let score = 0;
+    if (skill.primaryPattern.test(task)) score += 5;
+    if (skill.contextPattern.test(task)) score += 2;
+    return { skill, score };
+  })
+    .filter((x) => x.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2);
+
+  if (!scored.length) return '';
+  return '\n\n' + scored.map((m) => m.skill.instructions).join('\n\n');
 }
