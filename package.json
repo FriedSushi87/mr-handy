@@ -1,12 +1,13 @@
 {
   "name": "mr-handy-assistant",
-  "version": "0.9.0-alpha.4",
+  "version": "0.9.0-alpha.5",
   "description": "Mr. Handy — Open-source Skydive-style floating 3-armed AI desktop butler for Windows with glowing screen highlights, live voice steering, persistent background agents, Gemini 4 Live + Carbon/Neon, Windows-MCP, and $0 offline LM Studio Qwen4.",
   "main": "dist/electron/main.js",
   "author": "Corey",
   "license": "MIT",
   "scripts": {
     "build": "tsc -p tsconfig.main.json",
+    "test": "node tests/verifyCoreFixes.test.mjs",
     "start": "npm run build && electron .",
     "dev": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win",

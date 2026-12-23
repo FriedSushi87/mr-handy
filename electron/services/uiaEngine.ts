@@ -117,6 +117,58 @@ interface IMMDeviceEnumerator {
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
 class MMDeviceEnumeratorComObject { }
 
+[Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionManager2 {
+    int GetAudioSessionControl(IntPtr AudioSessionGuid, uint StreamFlags, out IntPtr SessionControl);
+    int GetSimpleAudioVolume(IntPtr AudioSessionGuid, uint StreamFlags, out IntPtr AudioVolume);
+    int GetSessionEnumerator(out IAudioSessionEnumerator SessionEnum);
+}
+
+[Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionEnumerator {
+    int GetCount(out int SessionCount);
+    int GetSession(int SessionCount, out IAudioSessionControl Session);
+}
+
+[Guid("F4B1A599-7266-4319-A8CA-E70ACB11E8CD"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionControl {
+    int GetState(out int pRetVal);
+    int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string Value, ref Guid EventContext);
+    int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string Value, ref Guid EventContext);
+    int GetGroupingParam(out Guid pRetVal);
+    int SetGroupingParam(ref Guid Override, ref Guid EventContext);
+    int RegisterAudioSessionNotification(IntPtr NewNotifications);
+    int UnregisterAudioSessionNotification(IntPtr NewNotifications);
+}
+
+[Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionControl2 {
+    int GetState(out int pRetVal);
+    int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string Value, ref Guid EventContext);
+    int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string Value, ref Guid EventContext);
+    int GetGroupingParam(out Guid pRetVal);
+    int SetGroupingParam(ref Guid Override, ref Guid EventContext);
+    int RegisterAudioSessionNotification(IntPtr NewNotifications);
+    int UnregisterAudioSessionNotification(IntPtr NewNotifications);
+    int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int GetProcessId(out uint pRetVal);
+    int IsSystemSoundsSession();
+    int SetDuckingPreference(bool optOut);
+}
+
+[Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface ISimpleAudioVolume {
+    int SetMasterVolume(float fLevel, ref Guid EventContext);
+    int GetMasterVolume(out float pfLevel);
+    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, ref Guid EventContext);
+    int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
+}
+
 public static class HandyWin32 {
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -138,6 +190,126 @@ public static class HandyWin32 {
 
     [DllImport("user32.dll")]
     public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
+
+    [DllImport("user32.dll")]
+    public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    public static bool ApplyRoundedRegion(IntPtr hWnd, int inset, int width, int height, int radius) {
+        if (hWnd == IntPtr.Zero) return false;
+        try {
+            if (radius <= 0) {
+                SetWindowRgn(hWnd, IntPtr.Zero, true);
+                return true;
+            }
+            int x1 = Math.Max(0, inset);
+            int y1 = Math.Max(0, inset);
+            int x2 = Math.Max(x1 + 2, width - inset + 1);
+            int y2 = Math.Max(y1 + 2, height - inset + 1);
+            IntPtr rgn = CreateRoundRectRgn(x1, y1, x2, y2, radius * 2, radius * 2);
+            if (rgn != IntPtr.Zero) {
+                SetWindowRgn(hWnd, rgn, true);
+                return true;
+            }
+        } catch {}
+        return false;
+    }
+
+    public static bool SetMasterMuteState(bool mute) {
+        IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+        IMMDevice dev;
+        enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+        Guid iid = typeof(IAudioEndpointVolume).GUID;
+        object obj;
+        dev.Activate(ref iid, 23, IntPtr.Zero, out obj);
+        IAudioEndpointVolume vol = (IAudioEndpointVolume)obj;
+        vol.SetMute(mute, Guid.Empty);
+        bool actual = mute;
+        vol.GetMute(out actual);
+        Marshal.ReleaseComObject(vol);
+        Marshal.ReleaseComObject(dev);
+        Marshal.ReleaseComObject(enumerator);
+        return actual;
+    }
+
+    public static string ControlAppAudio(string query, int muteState, int volPct) {
+        string q = (query ?? "").Trim().ToLowerInvariant();
+        if (q.EndsWith(".exe")) q = q.Substring(0, q.Length - 4);
+        var matched = new System.Collections.Generic.List<string>();
+        var seen = new System.Collections.Generic.List<string>();
+        IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+        IMMDevice dev = null;
+        IAudioSessionManager2 mgr = null;
+        IAudioSessionEnumerator sessEnum = null;
+        try {
+            enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+            Guid iid = typeof(IAudioSessionManager2).GUID;
+            object obj;
+            dev.Activate(ref iid, 23, IntPtr.Zero, out obj);
+            mgr = (IAudioSessionManager2)obj;
+            mgr.GetSessionEnumerator(out sessEnum);
+            int count = 0;
+            sessEnum.GetCount(out count);
+            for (int i = 0; i < count; i++) {
+                IAudioSessionControl ctl = null;
+                try {
+                    sessEnum.GetSession(i, out ctl);
+                    IAudioSessionControl2 ctl2 = ctl as IAudioSessionControl2;
+                    ISimpleAudioVolume sv = ctl as ISimpleAudioVolume;
+                    if (ctl2 == null || sv == null) continue;
+                    uint pid = 0;
+                    ctl2.GetProcessId(out pid);
+                    string procName = "";
+                    if (pid > 0) {
+                        try { procName = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch {}
+                    }
+                    string disp = "";
+                    try { ctl2.GetDisplayName(out disp); } catch {}
+                    string label = !string.IsNullOrEmpty(procName) ? procName : disp;
+                    float curVol = 1f;
+                    bool curMute = false;
+                    try { sv.GetMasterVolume(out curVol); sv.GetMute(out curMute); } catch {}
+                    if (!string.IsNullOrEmpty(label)) {
+                        seen.Add(label + ":" + Math.Round(curVol * 100) + "%:" + (curMute ? "muted" : "on"));
+                    }
+                    bool isMatch = !string.IsNullOrEmpty(q) && (
+                        (!string.IsNullOrEmpty(procName) && procName.ToLowerInvariant().Contains(q)) ||
+                        (!string.IsNullOrEmpty(disp) && disp.ToLowerInvariant().Contains(q))
+                    );
+                    if (isMatch) {
+                        Guid ctx = Guid.Empty;
+                        if (muteState == 1) sv.SetMute(true, ref ctx);
+                        else if (muteState == 0) sv.SetMute(false, ref ctx);
+                        if (volPct >= 0) {
+                            float scalar = Math.Max(0f, Math.Min(1f, volPct / 100f));
+                            sv.SetMasterVolume(scalar, ref ctx);
+                            if (volPct > 0 && muteState == -1) sv.SetMute(false, ref ctx);
+                        }
+                        if (!matched.Contains(label)) matched.Add(label);
+                    }
+                } catch {} finally {
+                    if (ctl != null) try { Marshal.ReleaseComObject(ctl); } catch {}
+                }
+            }
+        } finally {
+            if (sessEnum != null) try { Marshal.ReleaseComObject(sessEnum); } catch {}
+            if (mgr != null) try { Marshal.ReleaseComObject(mgr); } catch {}
+            if (dev != null) try { Marshal.ReleaseComObject(dev); } catch {}
+            if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch {}
+        }
+        return string.Join(",", matched) + "|" + string.Join(";", seen);
+    }
 
     public const uint MOUSEEVENTF_LEFTDOWN  = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP    = 0x0004;
@@ -291,6 +463,87 @@ while ($true) {
         elseif ($cmd -eq "set_volume_pct") {
             $actual = [HandyWin32]::SetMasterVolumePct([int]$req.pct)
             $out = @{ reqId = $reqId; ok = $true; pct = $actual } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "set_master_mute") {
+            $actual = [HandyWin32]::SetMasterMuteState([bool]$req.mute)
+            $out = @{ reqId = $reqId; ok = $true; muted = $actual } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "app_audio") {
+            $appQ = [string]$req.app
+            $muteState = if ($null -ne $req.muteState) { [int]$req.muteState } else { -1 }
+            $volPct = if ($null -ne $req.volPct) { [int]$req.volPct } else { -1 }
+            $raw = [HandyWin32]::ControlAppAudio($appQ, $muteState, $volPct)
+            $parts = $raw.Split("|", 2)
+            $matched = if ($parts[0]) { $parts[0].Split(",") } else { @() }
+            $sessions = if ($parts.Length -gt 1 -and $parts[1]) { $parts[1].Split(";") } else { @() }
+            $out = @{ reqId = $reqId; ok = $true; matched = $matched; sessions = $sessions } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "round_window") {
+            $hwnd = [IntPtr]([long]$req.hwnd)
+            $inset = if ($null -ne $req.inset) { [int]$req.inset } else { 0 }
+            $ok = [HandyWin32]::ApplyRoundedRegion($hwnd, $inset, [int]$req.w, [int]$req.h, [int]$req.r)
+            $out = @{ reqId = $reqId; ok = $ok } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "list_windows") {
+            $wins = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -First 25 | ForEach-Object {
+                @{ name = $_.ProcessName; title = $_.MainWindowTitle; pid = $_.Id }
+            }
+            $out = @{ reqId = $reqId; ok = $true; windows = @($wins) } | ConvertTo-Json -Depth 3 -Compress
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "focus_window") {
+            $q = ([string]$req.query).Trim().ToLower()
+            $p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName.ToLower().Contains($q) -or $_.MainWindowTitle.ToLower().Contains($q)) } | Select-Object -First 1
+            if ($p) {
+                [void][HandyWin32]::ShowWindow($p.MainWindowHandle, 9)
+                [void][HandyWin32]::SetForegroundWindow($p.MainWindowHandle)
+                $out = @{ reqId = $reqId; ok = $true; title = $p.MainWindowTitle; name = $p.ProcessName } | ConvertTo-Json -Compress
+            } else {
+                $out = @{ reqId = $reqId; ok = $false; error = "No open window matched '$($req.query)'" } | ConvertTo-Json -Compress
+            }
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "close_app") {
+            $q = ([string]$req.app).Trim().ToLower().Replace(".exe", "")
+            $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName.ToLower() -eq $q -or $_.ProcessName.ToLower().Contains($q) -or ($_.MainWindowTitle -and $_.MainWindowTitle.ToLower().Contains($q)) })
+            $closed = 0
+            $names = @()
+            foreach ($p in $procs) {
+                try {
+                    if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() }
+                    $closed++
+                    if ($names -notcontains $p.ProcessName) { $names += $p.ProcessName }
+                } catch {}
+            }
+            if ($closed -gt 0 -and [bool]$req.force) {
+                Start-Sleep -Milliseconds 350
+                foreach ($p in $procs) {
+                    if (-not $p.HasExited) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
+                }
+            }
+            $out = @{ reqId = $reqId; ok = ($closed -gt 0); closed = $closed; names = $names } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($out)
+            [Console]::Out.Flush()
+        }
+        elseif ($cmd -eq "vitals") {
+            $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+            $procs = @(Get-Process | Group-Object ProcessName | ForEach-Object {
+                [pscustomobject]@{
+                    name = $_.Name
+                    mb = [math]::Round(($_.Group | Measure-Object WorkingSet64 -Sum).Sum / 1MB)
+                }
+            } | Sort-Object mb -Descending | Select-Object -First 6)
+            $out = @{ reqId = $reqId; ok = $true; cpu = [int]$cpu; top = $procs } | ConvertTo-Json -Depth 3 -Compress
             [Console]::Out.WriteLine($out)
             [Console]::Out.Flush()
         }
@@ -766,6 +1019,81 @@ while ($true) {
   async sendKeys(sendKeysExpr: string): Promise<boolean> {
     const res = await this.send({ cmd: 'keys', keys: sendKeysExpr });
     return Boolean(res.ok);
+  }
+
+  async setMasterMute(mute: boolean): Promise<{ ok: boolean; muted?: boolean; error?: string }> {
+    const res = await this.send({ cmd: 'set_master_mute', mute: Boolean(mute) }, 3000);
+    return { ok: Boolean(res.ok), muted: Boolean(res.muted), error: res.error ? String(res.error) : undefined };
+  }
+
+  async controlAppAudio(
+    appName: string,
+    opts: { mute?: boolean; volumePct?: number }
+  ): Promise<{ ok: boolean; matched: string[]; sessions: string[]; error?: string }> {
+    const muteState = opts.mute === true ? 1 : opts.mute === false ? 0 : -1;
+    const volPct = typeof opts.volumePct === 'number' ? Math.max(0, Math.min(100, Math.round(opts.volumePct))) : -1;
+    const res = await this.send({ cmd: 'app_audio', app: appName, muteState, volPct }, 3500);
+    return {
+      ok: Boolean(res.ok),
+      matched: Array.isArray(res.matched) ? res.matched.map(String).filter(Boolean) : [],
+      sessions: Array.isArray(res.sessions) ? res.sessions.map(String).filter(Boolean) : [],
+      error: res.error ? String(res.error) : undefined,
+    };
+  }
+
+  async applyRoundedWindowRegion(
+    hwnd: number,
+    width: number,
+    height: number,
+    radiusPx: number,
+    insetPx = 0
+  ): Promise<boolean> {
+    if (!hwnd) return false;
+    const res = await this.send(
+      { cmd: 'round_window', hwnd, inset: Math.round(insetPx), w: Math.round(width), h: Math.round(height), r: Math.round(radiusPx) },
+      2500
+    );
+    return Boolean(res.ok);
+  }
+
+  async listVisibleWindows(): Promise<Array<{ name: string; title: string; pid: number }>> {
+    const res = await this.send({ cmd: 'list_windows' }, 3500);
+    if (!res.ok || !Array.isArray(res.windows)) return [];
+    return (res.windows as Array<Record<string, unknown>>).map((w) => ({
+      name: String(w.name || ''),
+      title: String(w.title || ''),
+      pid: Number(w.pid || 0),
+    }));
+  }
+
+  async focusWindow(query: string): Promise<{ ok: boolean; title?: string; name?: string; error?: string }> {
+    const res = await this.send({ cmd: 'focus_window', query }, 3500);
+    return {
+      ok: Boolean(res.ok),
+      title: res.title ? String(res.title) : undefined,
+      name: res.name ? String(res.name) : undefined,
+      error: res.error ? String(res.error) : undefined,
+    };
+  }
+
+  async closeApp(appName: string, force = false): Promise<{ ok: boolean; closed: number; names: string[] }> {
+    const res = await this.send({ cmd: 'close_app', app: appName, force }, 4000);
+    return {
+      ok: Boolean(res.ok),
+      closed: Number(res.closed || 0),
+      names: Array.isArray(res.names) ? res.names.map(String) : [],
+    };
+  }
+
+  async getSystemVitalsFast(): Promise<{ ok: boolean; cpu: number; top: Array<{ name: string; mb: number }> }> {
+    const res = await this.send({ cmd: 'vitals' }, 4500);
+    if (!res.ok) return { ok: false, cpu: 0, top: [] };
+    const top = Array.isArray(res.top)
+      ? (res.top as Array<Record<string, unknown>>)
+          .filter((p) => p?.name)
+          .map((p) => ({ name: String(p.name), mb: Number(p.mb || 0) }))
+      : [];
+    return { ok: true, cpu: Number(res.cpu || 0), top };
   }
 
   stop(): void {

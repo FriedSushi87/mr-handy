@@ -91,8 +91,10 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.mrhandy.companion.MainActivity
 import com.mrhandy.companion.MrHandyApp
+import com.mrhandy.companion.automation.HandyAccessibilityService
 import com.mrhandy.companion.data.ButlerState
 import com.mrhandy.companion.data.ExecutionTarget
+import com.mrhandy.companion.ui.MarkdownText
 import kotlin.math.abs
 
 /**
@@ -131,6 +133,8 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
   private var orbParams: WindowManager.LayoutParams? = null
   private var tuckZoneView: ComposeView? = null
   private var chatCardView: View? = null
+  private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+  private val showVoiceCaptionPill = mutableStateOf(false)
 
   private val draggingState = mutableStateOf(false)
   private val hoveringTuckZone = mutableStateOf(false)
@@ -147,6 +151,13 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
 
     wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
     handyApp = application as MrHandyApp
+    HandyAccessibilityService.onOverlayVisibilityForScreenshot = { visible ->
+      mainHandler.post {
+        val v = if (visible) View.VISIBLE else View.INVISIBLE
+        orbView?.visibility = v
+        chatCardView?.visibility = v
+      }
+    }
     ensureNotificationChannel()
     val notif = buildNotification(tucked = false)
     if (Build.VERSION.SDK_INT >= 34) {
@@ -220,6 +231,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onDestroy() {
+    HandyAccessibilityService.onOverlayVisibilityForScreenshot = null
     removeAllOverlayViews()
     handyApp.setOverlayRunning(false)
     lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -324,8 +336,8 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
     val defaultX = dm.widthPixels - orbPx - (24 * density).toInt()
     val defaultY = (dm.heightPixels * 0.28f).toInt()
     val params = WindowManager.LayoutParams(
-      orbPx + (16 * density).toInt(),
-      orbPx + (22 * density).toInt(),
+      orbPx + (26 * density).toInt(),
+      orbPx + (38 * density).toInt(),
       overlayType(),
       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
       PixelFormat.TRANSLUCENT
@@ -343,46 +355,91 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
         val audio by handyApp.audioLevel.collectAsState()
         val cfg by handyApp.config.collectAsState()
         val pending by handyApp.pendingApproval.collectAsState()
+        val transcript by handyApp.liveTranscript.collectAsState()
         val isDragging by draggingState
+        val captionActive by showVoiceCaptionPill
 
-        Box(
+        Column(
           modifier = Modifier.fillMaxSize(),
-          contentAlignment = Alignment.Center
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.Center
         ) {
-          MrHandyAvatar(
-            state = state,
-            audioLevel = audio,
-            theme = cfg.theme,
-            modifier = Modifier.size(sizeDp.dp)
-          )
-          if (pending != null && !isDragging) {
-            Box(
-              modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(4.dp)
-                .size(12.dp)
-                .clip(CircleShape)
-                .background(Color(0xFFF59E0B))
+          Box(contentAlignment = Alignment.Center) {
+            MrHandyAvatar(
+              state = state,
+              audioLevel = audio,
+              theme = cfg.theme,
+              modifier = Modifier.size(sizeDp.dp)
             )
+            if (pending != null && !isDragging) {
+              Box(
+                modifier = Modifier
+                  .align(Alignment.TopEnd)
+                  .padding(4.dp)
+                  .size(12.dp)
+                  .clip(CircleShape)
+                  .background(Color(0xFFF59E0B))
+              )
+            }
+          }
+          if (!isDragging && (state == ButlerState.LISTENING || state == ButlerState.THINKING || state == ButlerState.SPEAKING || captionActive)) {
+            val badgeText = when (state) {
+              ButlerState.LISTENING -> if (transcript.isNotBlank()) "🎤 $transcript" else "🎤 Listening…"
+              ButlerState.THINKING -> "Thinking…"
+              ButlerState.SPEAKING -> "Speaking…"
+              else -> ""
+            }
+            if (badgeText.isNotBlank()) {
+              Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (state == ButlerState.LISTENING) Color(0xEE0F3A2E) else Color(0xEE0B101D),
+                modifier = Modifier.padding(top = 2.dp)
+              ) {
+                Text(
+                  text = badgeText,
+                  color = if (state == ButlerState.LISTENING) Color(0xFF6EE7B7) else Color(0xFF93C5FD),
+                  fontSize = 9.5.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+              }
+            }
           }
         }
       }
     }
 
-    // Native touch handler for smooth 60fps drag, edge-snap, swipe-up tuck, tap-to-chat, and long-press voice
+    // Native touch handler: drag + edge-snap, swipe-up tuck, single-tap to chat,
+    // AND zero-expand voice via double-tap OR quick hold (320ms) so underlying screen stays visible!
     var startRawX = 0f
     var startRawY = 0f
     var startWinX = 0
     var startWinY = 0
     var downTime = 0L
+    var lastTapUpTime = 0L
     var moved = false
     var longPressFired = false
     val touchSlop = (10 * density)
     val tuckThresholdY = (115 * density)
 
+    val singleTapRunnable = Runnable {
+      if (!moved && !longPressFired) {
+        val st = handyApp.butlerState.value
+        if (st == ButlerState.LISTENING || st == ButlerState.SPEAKING) {
+          handyApp.stopVoiceNow()
+          showVoiceCaptionPill.value = false
+        } else {
+          showExpandedChatOverlay()
+        }
+      }
+    }
+
     val longPressRunnable = Runnable {
       if (!moved) {
         longPressFired = true
+        showVoiceCaptionPill.value = true
         handyApp.startVoiceCapture()
       }
     }
@@ -397,7 +454,8 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
           downTime = System.currentTimeMillis()
           moved = false
           longPressFired = false
-          v.postDelayed(longPressRunnable, 480L)
+          v.removeCallbacks(singleTapRunnable)
+          v.postDelayed(longPressRunnable, 320L)
           true
         }
         MotionEvent.ACTION_MOVE -> {
@@ -406,6 +464,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
           if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
             moved = true
             v.removeCallbacks(longPressRunnable)
+            v.removeCallbacks(singleTapRunnable)
             draggingState.value = true
             showTuckZone()
           }
@@ -427,14 +486,22 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
           if (shouldTuck) {
             tuckIntoNotificationBar()
           } else if (moved) {
-            // Smoothly snap to nearest left or right screen edge and remember position
             val mid = params.x + params.width / 2
             params.x = if (mid < dm.widthPixels / 2) (8 * density).toInt() else dm.widthPixels - params.width - (8 * density).toInt()
             handyApp.prefs.saveOrbPosition(params.x, params.y)
             try { wm.updateViewLayout(v, params) } catch (_: Exception) {}
-          } else if (!longPressFired && System.currentTimeMillis() - downTime < 460L) {
-            // Single tap -> expand floating Chat Card!
-            showExpandedChatOverlay()
+          } else if (!longPressFired && System.currentTimeMillis() - downTime < 310L) {
+            val now = System.currentTimeMillis()
+            if (now - lastTapUpTime < 280L) {
+              // Double-tap -> immediate zero-expand voice capture!
+              lastTapUpTime = 0L
+              v.removeCallbacks(singleTapRunnable)
+              showVoiceCaptionPill.value = true
+              handyApp.startVoiceCapture()
+            } else {
+              lastTapUpTime = now
+              v.postDelayed(singleTapRunnable, 260L)
+            }
           }
           true
         }
@@ -762,7 +829,7 @@ private fun FloatingChatCard(
               if (msg.source.isNotBlank()) {
                 Text(msg.source, color = Color(0xFF93C5FD), fontSize = 10.sp, fontWeight = FontWeight.Bold)
               }
-              Text(msg.text, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp)
+              MarkdownText(msg.text, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp)
             }
           }
         }
@@ -832,7 +899,7 @@ private fun FloatingChatCard(
         IconButton(
           onClick = {
             if (draft.isNotBlank()) {
-              app.sendUserPrompt(draft)
+              app.sendUserPrompt(draft, speakReply = cfg.autoSpeakTypedReplies)
               draft = ""
             }
           },

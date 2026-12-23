@@ -101,6 +101,7 @@ class SecurePrefs(context: Context) {
       bridgeDeviceId = prefs.getString("bridge_device_id", "") ?: "",
       voiceMode = VoiceOutputMode.fromId(prefs.getString("voice_mode", "native")),
       preferredTtsVoice = prefs.getString("preferred_tts_voice", "") ?: "",
+      autoSpeakTypedReplies = prefs.getBoolean("auto_speak_typed", true),
       theme = ThemePalette.fromId(prefs.getString("theme", "slate")),
       persona = prefs.getString("persona", CompanionConfig().persona) ?: CompanionConfig().persona,
       confirmDestructive = prefs.getBoolean("confirm_destructive", true),
@@ -125,6 +126,7 @@ class SecurePrefs(context: Context) {
       .putString("bridge_device_id", cfg.bridgeDeviceId.trim())
       .putString("voice_mode", cfg.voiceMode.id)
       .putString("preferred_tts_voice", cfg.preferredTtsVoice.trim())
+      .putBoolean("auto_speak_typed", cfg.autoSpeakTypedReplies)
       .putString("theme", cfg.theme.id)
       .putString("persona", cfg.persona.trim().ifBlank { CompanionConfig().persona })
       .putBoolean("confirm_destructive", cfg.confirmDestructive)

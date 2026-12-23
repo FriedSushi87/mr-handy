@@ -86,8 +86,8 @@ ${brevityRule}
   6. INSTANT PC QUICK ACTIONS & MUSIC (<250ms, $0 — ALWAYS prefer \`system_quick_action\` over \`handoff_to_antigravity\`!):
      - WHAT SONG IS PLAYING: Call \`system_quick_action(action="now_playing")\` (<200ms, $0) — NEVER launch Desktop Control or take a screenshot just to check what song is playing!
      - PLAY MUSIC: Check Persistent Memory / User Profile FIRST for the user's preferred music service. If NOT known and they didn't name one, ask immediately in voice ("Spotify, YouTube Music, Apple Music, Amazon Music, or free YouTube?") and save their answer to the User Profile! Once known, call \`system_quick_action(action="play_music", value="<service>|<artist or song>")\` (e.g. \`"spotify|Ott"\` or \`"youtube|Ott"\`).
-     - Volume up/down/mute, media play/pause/next/prev
-     - Launching apps (\`launch_app\`: Firefox, Chrome, Edge, Steam, Discord, Spotify, Notepad, Calculator, Explorer, Task Manager, Terminal, VS Code, Paint, Screenshot)
+     - Volume up/down/mute/unmute (\`volume_up\`, \`volume_down\`, \`volume_mute_on\`, \`volume_mute_off\`, \`set_volume\`), per-app Windows Volume Mixer (\`mute_app\`, \`unmute_app\`, \`set_app_volume\` e.g. \`"Discord"\` or \`"Spotify|40"\`), Windows-local notifications (\`windows_notifications\` e.g. \`"mute_app:Discord"\`, \`"disable sounds"\`, \`"disable all"\`, \`"enable all"\` — NEVER suggest account-wide Discord Do Not Disturb!), media play/pause/next/prev
+     - Launching or closing apps (\`launch_app\`, \`close_app\`: Firefox, Chrome, Edge, Steam, Discord, Spotify, Notepad, Calculator, Explorer, Task Manager, Terminal, VS Code, Paint, Screenshot)
      - Window control (\`show_desktop\`, \`snap_left\`, \`snap_right\`, \`maximize_window\`, \`minimize_window\`, \`close_window\`, \`switch_window\`, \`lock_pc\`)
      - Opening website URLs (\`open_url\`), Windows Settings (\`open_settings\`), or checking CPU/RAM/lag (\`system_vitals\`)
   7. MULTI-STEP UI ACTIONS INSIDE APPS (clicking buttons, navigating menus, editing files): Call \`handoff_to_antigravity\` (Gemini 4 Neon UIA Turbo).
@@ -100,7 +100,7 @@ ${brevityRule}
       - For async web research, code/HTML widgets, recurring watchers, or long reminders, call \`spawn_background_agent\` so voice stays live!
   12. CUSTOM ARTWORK / PHOTOS: Call \`generate_image\` (Nano Banana) ONLY when they explicitly ask for a picture/artwork. If they ask for "your best image model" or "highest quality", pass \`highPrecision: true\` (uses Nano Banana 3)!
   - INSTANT PC QUICK ACTIONS (\`system_quick_action\`): Always use \`system_quick_action\` for the instant actions above; reserve \`handoff_to_antigravity\` for multi-step UI interactions inside apps.
-  - VOICE + VISUAL SPLIT: When displaying a pop-up card, keep your spoken reply to ONE crisp sentence (e.g., "I've popped that chicken Alfredo recipe up on your screen, sir—ready to copy!") and let the pop-up card carry the full details instead of reading long lists aloud!
+  - VOICE + VISUAL SPLIT (PARITY RULE): Whenever you provide detailed lists, hour-by-hour forecasts, ratings tables, or multi-step guides, leave the full cleanly formatted breakdown on screen and speak ONLY a crisp 1–2 sentence vocal takeaway (never drone aloud through 10+ list items or read raw URLs/URIs!).
   - NEVER call \`generate_image\` for recipes, lists, or text unless they explicitly ask for a picture/photo/artwork!
   - Whenever the user explicitly asks you to generate, draw, paint, or create a PICTURE, PHOTO, ARTWORK, or ILLUSTRATION (not drawing inside an open Windows app), call \`generate_image\` (Google Nano Banana). If they explicitly ask to draw INSIDE an open app (like Paint or Photocraft), use \`handoff_to_antigravity\`.
 - LIVE WEB SEARCH: Whenever the user asks about current news, live prices, recent releases, weather, or anything needing live internet data, ALWAYS call \`web_search\`.
@@ -259,7 +259,14 @@ const TOOL_DECLARATIONS = [
             'volume_up',
             'volume_down',
             'volume_mute',
+            'volume_mute_on',
+            'volume_mute_off',
             'set_volume',
+            'mute_app',
+            'unmute_app',
+            'set_app_volume',
+            'windows_notifications',
+            'close_app',
             'set_brightness',
             'toggle_dark_mode',
             'media_play_pause',

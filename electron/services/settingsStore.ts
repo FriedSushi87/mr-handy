@@ -74,6 +74,7 @@ export interface AuraSettings {
   mouseGrabAbort: boolean;
   offlineVoiceName: string;
   offlineTtsEngine: OfflineTtsEngine;
+  autoSpeakTypedReplies: boolean;
   focusSafePopups: boolean;
   vadSensitivity: number;
   voiceRoutines: VoiceRoutine[];
@@ -161,6 +162,7 @@ const DEFAULT_SETTINGS: AuraSettings = {
   mouseGrabAbort: true,
   offlineVoiceName: '',
   offlineTtsEngine: 'auto',
+  autoSpeakTypedReplies: true,
   focusSafePopups: true,
   vadSensitivity: 0.018,
   voiceRoutines: [

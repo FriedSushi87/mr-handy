@@ -117,12 +117,14 @@ class GithubUpdateManager(private val context: Context) {
 
         if (sha256Url.isNotBlank()) {
           val expectedHex = fetchExpectedSha256(sha256Url)
-          if (expectedHex.isNotBlank()) {
-            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actualHex.equals(expectedHex, ignoreCase = true)) {
-              apkFile.delete()
-              return@withContext false to "SHA-256 verification failed! Download discarded."
-            }
+          if (expectedHex.isBlank()) {
+            apkFile.delete()
+            return@withContext false to "Could not verify SHA-256 checksum file. Update aborted for safety."
+          }
+          val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+          if (!actualHex.equals(expectedHex, ignoreCase = true)) {
+            apkFile.delete()
+            return@withContext false to "SHA-256 verification failed! Download discarded."
           }
         }
       }

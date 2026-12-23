@@ -89,11 +89,13 @@ class AiProviderRouter(
     }
 
     val systemPrompt = "${cfg.persona}${buildMemoryBlock()}\n" +
-      "You are running on the user's Android phone and have full access to on-device tools (web search, webpage reader, weather, date/time, contacts, calendar, SMS, GPS location, screen vision, music, alarms, maps, flashlight, UI automation, files, memory) plus linked Home PC actions/agents.\n" +
+      "You are running on the user's Android phone and have full access to on-device tools (web search, webpage reader, weather, date/time, contacts, calendar, SMS, GPS location, screen vision, music, alarms/dismiss/delete, maps, flashlight, UI automation, files, memory) plus linked Home PC actions/agents.\n" +
       "CRITICAL RULES:\n" +
       "1. NEVER reply with a placeholder promise like 'Let me fetch that', 'One moment', or 'I'll check' without invoking a tool in the exact same turn.\n" +
-      "2. For any factual, ratings, news, price, or up-to-date question, call `android_web_search` immediately and answer directly from the results (do NOT just open a browser unless the user asks to open a site).\n" +
-      "3. Never claim you tapped, opened, played, or changed a setting unless the tool returned ok=true."
+      "2. For any factual, deals, ratings, news, price, or up-to-date question, call `android_web_search` ONCE or AT MOST TWICE, then immediately synthesize a clear, helpful answer from the results — NEVER loop searches repeatedly.\n" +
+      "3. For alarms: use `android_alarms` with `action=set_alarm` (silent), `action=dismiss_alarm` (instant turn-off), or `action=delete_alarm` (local fast-delete macro) instead of manually tapping the Clock UI step-by-step.\n" +
+      "4. For silencing PC apps/notifications (like Discord on PC): use `windows_pc_action` (`mute_app`, `windows_notifications`) — NEVER tell the user to set account-wide Discord Do Not Disturb.\n" +
+      "5. Never claim you tapped, opened, played, or changed a setting unless the tool returned ok=true."
 
     val gemKey = prefs.getGeminiApiKey()
     val orKey = prefs.getOpenRouterApiKey()
@@ -204,10 +206,33 @@ class AiProviderRouter(
       return AiTurnResult("It is ${dt.optString("localDateTime")} (${dt.optString("timezone")}).", "Instant Phone • 0.0s ($0)")
     }
 
-    // Weather fast-path (<300ms, $0 via Open-Meteo)
-    if (Regex("\\b(weather|temperature|forecast)\\b").containsMatchIn(lower) && clean.length < 60) {
-      val cityFromPrompt = Regex("\\b(?:in|for|at)\\s+([a-zA-Z ,.-]{2,36})$").find(clean)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-      val loc = cityFromPrompt.ifBlank { prefs.loadProfile().location }
+    // Volume up / down ("turn up the volume", "turn the volume down")
+    if (Regex("^(?:(?:turn\\s+)?(?:the\\s+)?volume\\s+up|turn\\s+up\\s+(?:the\\s+)?volume|louder)$").matches(lower)) {
+      val h = executor.getDeviceHealth()
+      val nextVol = (h.mediaVolume + 2).coerceAtMost(h.mediaMaxVolume)
+      val (ok, msg) = executor.setMediaVolume(nextVol)
+      onToolActivity("Volume Up", "Phone", if (ok) "ok" else "error", msg)
+      return AiTurnResult(msg, "Instant Phone • 0.0s ($0)")
+    }
+    if (Regex("^(?:(?:turn\\s+)?(?:the\\s+)?volume\\s+down|turn\\s+down\\s+(?:the\\s+)?volume|quieter|softer)$").matches(lower)) {
+      val h = executor.getDeviceHealth()
+      val nextVol = (h.mediaVolume - 2).coerceAtLeast(0)
+      val (ok, msg) = executor.setMediaVolume(nextVol)
+      onToolActivity("Volume Down", "Phone", if (ok) "ok" else "error", msg)
+      return AiTurnResult(msg, "Instant Phone • 0.0s ($0)")
+    }
+
+    // Weather fast-path (<300ms, $0 via Open-Meteo) — only for concise current/daily weather (hourly goes to LLM/weather tool)
+    if (Regex("\\b(weather|temperature|forecast)\\b").containsMatchIn(lower) &&
+      !Regex("\\bhourly|hour by hour|next \\d+ hours\\b").containsMatchIn(lower) &&
+      clean.length < 64
+    ) {
+      val rawCity = Regex("\\b(?:in|for|at)\\s+([a-zA-Z ,.-]{2,40}?)(?:\\s+(?:right now|today|tonight|tomorrow|this week|now))?[?.!]*$", RegexOption.IGNORE_CASE)
+        .find(clean)?.groupValues?.getOrNull(1)
+        ?.replace(Regex("\\b(?:tomorrow|today|tonight|this week|right now|now)\\b", RegexOption.IGNORE_CASE), "")
+        ?.replace(Regex("\\s+"), " ")
+        ?.trim().orEmpty()
+      val loc = rawCity.ifBlank { prefs.loadProfile().location }
       if (loc.isNotBlank()) {
         val imperial = !prefs.loadProfile().units.contains("°C")
         val w = executor.fetchWeatherOpenMeteo(loc, imperial)
@@ -230,7 +255,17 @@ class AiProviderRouter(
       return AiTurnResult(msg, "Instant Phone • 0.0s ($0)")
     }
 
-    // Media transport fast-path ("pause music", "next song", "previous track", "resume music")
+    // Media transport fast-path BEFORE "play <query>" so "play the next song" skips cleanly!
+    if (Regex("^(?:please\\s+)?(?:(?:play\\s+)?(?:the\\s+)?next\\s+(?:song|track)|skip(?:\\s+this)?(?:\\s+song|\\s+track)?)$").matches(lower)) {
+      val (ok, msg) = executor.controlMediaPlayback("next")
+      onToolActivity("Media next", "Phone", if (ok) "ok" else "error", msg)
+      return AiTurnResult("Skipped ahead, sir.", "Instant Phone • 0.0s ($0)")
+    }
+    if (Regex("^(?:please\\s+)?(?:(?:play\\s+)?(?:the\\s+)?(?:previous|last)\\s+(?:song|track)|play\\s+(?:it|this(?:\\s+song)?)\\s+again|replay)$").matches(lower)) {
+      val (ok, msg) = executor.controlMediaPlayback("previous")
+      onToolActivity("Media previous", "Phone", if (ok) "ok" else "error", msg)
+      return AiTurnResult("Back to the previous track, sir.", "Instant Phone • 0.0s ($0)")
+    }
     if (Regex("^(?:please\\s+)?(pause|resume|play|stop|skip|next|previous|prev)\\s*(?:the\\s+)?(music|song|track|spotify|media|playback)?$").matches(lower)) {
       val act = when {
         lower.contains("next") || lower.contains("skip") -> "next"
@@ -248,11 +283,35 @@ class AiProviderRouter(
     Regex("^(?:please\\s+)?play\\s+(.{2,60}?)(?:\\s+on\\s+(spotify|youtube music|youtube|apple music|amazon music))?$").find(lower)?.let { m ->
       val query = m.groupValues[1].trim()
       val prefApp = m.groupValues[2].trim().ifBlank { prefs.loadProfile().musicService }
-      if (query !in setOf("music", "song", "track", "my music", "something")) {
+      if (query !in setOf("music", "song", "track", "my music", "something", "the next song", "next song", "the previous song", "it again")) {
         val (ok, msg) = executor.playMedia(query, prefApp)
         onToolActivity("Play \"$query\"", "Phone", if (ok) "ok" else "error", msg)
         return AiTurnResult(if (ok) "Right away, sir — $msg" else msg, "Instant Phone • 0.1s ($0)")
       }
+    }
+
+    // Dismiss / turn off alarm fast-path ("turn off my alarm", "dismiss my 7am alarm", "cancel alarm")
+    if (Regex("^(?:please\\s+)?(?:dismiss|turn off|disable|cancel)\\s+(?:my\\s+|the\\s+)?(?:all\\s+)?(?:(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s+)?alarms?$").containsMatchIn(lower)) {
+      val tm = Regex("\\b(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\b").find(lower)
+      var hr = tm?.groupValues?.getOrNull(1)?.toIntOrNull()
+      val min = tm?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+      val ampm = tm?.groupValues?.getOrNull(3).orEmpty()
+      if (hr != null) {
+        if (ampm == "pm" && hr < 12) hr += 12
+        if (ampm == "am" && hr == 12) hr = 0
+      }
+      val mode = if (lower.contains("all")) "all" else ""
+      val (ok, msg) = executor.dismissAlarm(hour = hr, minute = min, mode = mode)
+      onToolActivity("Dismiss Alarm", "Phone", if (ok) "ok" else "error", msg)
+      return AiTurnResult(if (ok) "Right away, sir — $msg" else msg, "Instant Phone • 0.1s ($0)")
+    }
+
+    // Delete alarm local fast macro ("delete my 7:00 alarm", "remove alarm")
+    if (Regex("^(?:please\\s+)?(?:delete|remove)\\s+(?:my\\s+|the\\s+)?(?:(.{1,20})\\s+)?alarm$").containsMatchIn(lower)) {
+      val hint = Regex("\\b(\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?)\\b").find(lower)?.groupValues?.getOrNull(1).orEmpty()
+      val (ok, msg) = executor.deleteAlarmFast(hint)
+      onToolActivity("Delete Alarm", "Phone", if (ok) "ok" else "error", msg)
+      return AiTurnResult(msg, "Instant Phone Macro ($0)")
     }
 
     // Next alarm fast-path ("what alarms are set", "next alarm", "alarm for tomorrow")
@@ -270,18 +329,36 @@ class AiProviderRouter(
       return AiTurnResult(if (ok) "Right away, sir — $msg" else msg, "Instant Phone • 0.1s ($0)")
     }
 
-    // Countdown timer fast-path ("set a timer for 10 minutes", "timer 5 min")
-    Regex("\\btimer\\s+(?:for\\s+)?(\\d{1,3})\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\\b").find(lower)?.let { m ->
-      val n = m.groupValues[1].toIntOrNull() ?: 1
-      val u = m.groupValues[2]
-      val secs = when {
-        u.startsWith("h") -> n * 3600
-        u.startsWith("m") -> n * 60
-        else -> n
+    // Countdown timer fast-path (supports "set a 12-minute pizza timer", "remind me in 10 minutes", "timer 5 min")
+    if (Regex("\\b(timer|countdown|remind me in)\\b").containsMatchIn(lower) && Regex("\\d").containsMatchIn(lower)) {
+      val durRe = Regex("(\\d+(?:\\.\\d+)?)[\\s-]*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\\b", RegexOption.IGNORE_CASE)
+      var totalSec = 0.0
+      var hits = 0
+      durRe.findAll(clean).forEach { m ->
+        val n = m.groupValues[1].toDoubleOrNull() ?: 0.0
+        val u = m.groupValues[2].lowercase()
+        totalSec += when {
+          u.startsWith("h") -> n * 3600.0
+          u.startsWith("m") -> n * 60.0
+          else -> n
+        }
+        hits++
       }
-      val (ok, msg) = executor.setCountdownTimer(secs, "Mr. Handy Timer")
-      onToolActivity("Set Timer (${secs}s)", "Phone", if (ok) "ok" else "error", msg)
-      return AiTurnResult(if (ok) "Right away, sir — $msg" else msg, "Instant Phone • 0.1s ($0)")
+      val secs = totalSec.toInt()
+      if (hits > 0 && secs >= 5) {
+        val lbl = clean
+          .replace(Regex("\\bremind\\s+me\\s+in\\b", RegexOption.IGNORE_CASE), " ")
+          .replace(durRe, " ")
+          .replace(Regex("\\b(?:set|start|create|add|please|for|a|an|my|the|in|timer|countdown|called|named|to)\\b", RegexOption.IGNORE_CASE), " ")
+          .replace(Regex("[.!?,:-]+"), " ")
+          .replace(Regex("\\s+"), " ")
+          .trim()
+          .ifBlank { "Mr. Handy Timer" }
+          .take(40)
+        val (ok, msg) = executor.setCountdownTimer(secs, lbl)
+        onToolActivity("Set Timer (${secs}s)", "Phone", if (ok) "ok" else "error", msg)
+        return AiTurnResult(if (ok) "Right away, sir — $msg" else msg, "Instant Phone • 0.1s ($0)")
+      }
     }
 
     // Simple accessibility nav: "go home", "go back", "scroll down/up", "tap <label>"
@@ -316,11 +393,64 @@ class AiProviderRouter(
     return if (complex) smart.ifBlank { fast } else fast.ifBlank { smart }
   }
 
-  private suspend fun executeGuardedTool(name: String, args: JSONObject): JSONObject {
+  /**
+   * Direct Gemini Google Search Grounding on Android (works 100% standalone even when Home PC is offline!).
+   */
+  private fun searchWebViaGeminiGrounding(query: String, gemKey: String): JSONObject? {
+    if (gemKey.isBlank() || query.isBlank()) return null
+    for (m in listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")) {
+      try {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent?key=$gemKey"
+        val body = JSONObject()
+          .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", "Search the live web and provide concise, current, factual results with key details for: $query")))))
+          .put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+        val req = Request.Builder().url(url).post(body.toString().toRequestBody(jsonMedia)).build()
+        http.newCall(req).execute().use { res ->
+          if (!res.isSuccessful) return@use
+          val j = JSONObject(res.body?.string().orEmpty().ifBlank { "{}" })
+          val cand = j.optJSONArray("candidates")?.optJSONObject(0) ?: return@use
+          val parts = cand.optJSONObject("content")?.optJSONArray("parts") ?: return@use
+          val sb = StringBuilder()
+          for (i in 0 until parts.length()) {
+            val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+            if (t.isNotBlank()) sb.append(t).append("\n")
+          }
+          val ans = sb.toString().trim()
+          if (ans.isNotBlank()) {
+            val sources = JSONArray()
+            val chunks = cand.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+            if (chunks != null) {
+              for (i in 0 until minOf(chunks.length(), 6)) {
+                val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
+                val uri = web.optString("uri")
+                val title = web.optString("title")
+                if (uri.isNotBlank()) sources.put(JSONObject().put("title", title.ifBlank { uri }).put("url", uri))
+              }
+            }
+            return JSONObject()
+              .put("ok", true)
+              .put("source", "Google Search Grounding ($m)")
+              .put("results", ans.take(4500))
+              .put("sources", sources)
+          }
+        }
+      } catch (_: Exception) {}
+    }
+    return null
+  }
+
+  suspend fun executeGuardedTool(name: String, args: JSONObject, isRemoteOrigin: Boolean = false): JSONObject {
     val cfg = prefs.loadConfig()
-    val targetLabel = if (name == "windows_pc_action") "Home PC" else "Phone"
-    if (cfg.confirmDestructive && name in destructiveTools) {
-      val approved = requestApproval(name, "Allow $name(${args.toString().take(120)})?", targetLabel)
+    val targetLabel = if (name.startsWith("windows_")) "Home PC" else "Phone"
+    val mustConfirm = if (isRemoteOrigin) {
+      // Security: remote-originated sensitive phone tools ALWAYS require explicit user approval!
+      name in setOf("android_delete_file", "android_write_file", "android_sms_read", "android_location", "android_contacts_search", "android_tap", "android_type", "android_communicate")
+    } else {
+      cfg.confirmDestructive && name in destructiveTools
+    }
+    if (mustConfirm) {
+      val prefix = if (isRemoteOrigin) "Remote PC requested" else "Allow"
+      val approved = requestApproval(name, "$prefix $name(${args.toString().take(120)})?", targetLabel)
       if (!approved) {
         onToolActivity(name, targetLabel, "denied", "Declined by user")
         return JSONObject().put("ok", false).put("cancelledByUser", true)
@@ -348,17 +478,25 @@ class AiProviderRouter(
       }
       "android_web_search" -> {
         val q = args.optString("query", "").trim()
-        val cfgNow = prefs.loadConfig()
-        val hasBr = (cfgNow.bridgeUrl.isNotBlank() || cfgNow.bridgeLanUrl.isNotBlank()) && prefs.getBridgeToken().isNotBlank()
-        if (hasBr) {
-          val (okPc, pcAns) = bridge.searchWebViaWindows(q)
-          if (okPc && pcAns.isNotBlank()) {
-            JSONObject().put("ok", true).put("source", "Home PC Google Search").put("results", pcAns.take(4500))
+        val gemKey = prefs.getGeminiApiKey()
+        // 1. Direct Gemini Google Search Grounding (works 100% standalone even when Home PC is offline!)
+        val directGoogle = searchWebViaGeminiGrounding(q, gemKey)
+        if (directGoogle != null) {
+          directGoogle
+        } else {
+          // 2. Fallback to Home PC search bridge if linked, then standalone DuckDuckGo/Wiki
+          val cfgNow = prefs.loadConfig()
+          val hasBr = (cfgNow.bridgeUrl.isNotBlank() || cfgNow.bridgeLanUrl.isNotBlank()) && prefs.getBridgeToken().isNotBlank()
+          if (hasBr) {
+            val (okPc, pcAns) = bridge.searchWebViaWindows(q)
+            if (okPc && pcAns.isNotBlank()) {
+              JSONObject().put("ok", true).put("source", "Home PC Google Search").put("results", pcAns.take(4500))
+            } else {
+              executor.searchWebStandalone(q)
+            }
           } else {
             executor.searchWebStandalone(q)
           }
-        } else {
-          executor.searchWebStandalone(q)
         }
       }
       "android_weather" -> {
@@ -438,10 +576,10 @@ class AiProviderRouter(
       Triple("android_device_info", "Get phone battery, storage, RAM, brightness, and volume.", obj()),
       Triple("android_play_media", "Search and immediately play an artist, song, album, or playlist in Spotify, YouTube Music, or default player.", obj("query" to "Artist, song, or playlist name", "app" to "Optional: spotify|youtube_music|youtube", required = listOf("query"))),
       Triple("android_media_control", "Control active media playback (play_pause, play, pause, next, previous, stop).", obj("action" to "play_pause|play|pause|next|previous|stop", required = listOf("action"))),
-      Triple("android_alarms", "Check next scheduled alarm (action=next), open user's default Clock alarms (action=show), set an alarm (action=set_alarm, hour 0-23, minute 0-59, label), or start a countdown timer (action=set_timer, seconds, label).", obj("action" to "next|show|set_alarm|set_timer", "hour" to "0-23 for set_alarm", "minute" to "0-59 for set_alarm", "seconds" to "Duration in seconds for set_timer", "label" to "Optional label", required = listOf("action"))),
+      Triple("android_alarms", "Manage Android alarms & timers: action=next (check next alarm), show (open default Clock), set_alarm (silent, hour 0-23, minute 0-59, label), dismiss_alarm (instant API turn-off by hour/minute, label, or mode=all), delete_alarm (local fast-delete macro, pass timeHint like '7:00'), set_timer (silent, seconds, label), or dismiss_timer.", obj("action" to "next|show|set_alarm|dismiss_alarm|delete_alarm|set_timer|dismiss_timer", "hour" to "0-23", "minute" to "0-59", "seconds" to "Duration in seconds for set_timer", "label" to "Optional label", "timeHint" to "Time like '7:00' for delete_alarm", "mode" to "Optional 'all' for dismiss_alarm", required = listOf("action"))),
       Triple("android_navigate", "Start turn-by-turn navigation or search a place in Google Maps.", obj("destination" to "Address or place name", "mode" to "drive|walk|bike|transit|search", required = listOf("destination"))),
       Triple("android_communicate", "Dial a phone number (action=dial), draft an SMS (action=sms), compose an email (action=email), or inline-reply to a notification (action=reply_notification with key & body).", obj("action" to "dial|sms|email|reply_notification", "to" to "Phone number or email address", "subject" to "Email subject", "body" to "Message text", "key" to "Notification key for reply_notification", required = listOf("action"))),
-      Triple("android_calendar", "Create a new event in the user's default calendar app.", obj("title" to "Event title", "startMillis" to "Optional epoch ms start time", "durationMin" to "Duration in minutes (default 60)", "location" to "Optional location", "notes" to "Optional description", required = listOf("title"))),
+      Triple("android_calendar", "Create (action=create, silent if Calendar write permission is granted) or delete (action=delete) an event in Android Calendar.", obj("action" to "create|delete", "title" to "Event title", "startMillis" to "Optional epoch ms start time", "durationMin" to "Duration in minutes (default 60)", "location" to "Optional location", "notes" to "Optional description", required = listOf("title"))),
       Triple("android_hardware", "Control phone hardware & quick utilities: flashlight_on, flashlight_off, flashlight_toggle, ringer (value=normal|vibrate|silent), open_url (value=url), open_camera, clipboard_get, clipboard_set (value=text).", obj("action" to "flashlight_on|flashlight_off|flashlight_toggle|ringer|open_url|open_camera|clipboard_get|clipboard_set", "value" to "Optional value", required = listOf("action"))),
       Triple("android_ui_tree", "Inspect clickable UI elements (with labels) AND visibleText on the current Android screen.", obj("filter" to "Optional label filter")),
       Triple("android_tap", "Tap a UI element on screen by visible text or coordinates.", obj("text" to "Visible button/element text", "x" to "X pixel", "y" to "Y pixel")),
@@ -456,7 +594,7 @@ class AiProviderRouter(
       Triple("android_delete_file", "Delete a file under Android /sdcard (requires confirmation).", obj("path" to "File path under /sdcard", required = listOf("path"))),
       Triple("android_settings", "Adjust brightness (10-255), volume_media (0-15), or open wifi/bluetooth/display/battery panels.", obj("setting" to "brightness|volume_media|wifi|bluetooth|display|battery", "value" to "Optional numeric value", required = listOf("setting"))),
       Triple("android_notifications", "Read active notifications on the phone.", obj()),
-      Triple("windows_pc_action", "Run a quick action or routine on the user's paired Home Windows PC.", obj("kind" to "quick_action|routine|pin_workshop", "action" to "Action or routine name", "value" to "Optional value", required = listOf("action"))),
+      Triple("windows_pc_action", "Run a quick action or routine on the user's paired Home Windows PC (actions include mute_app, unmute_app, set_app_volume e.g. 'Spotify|40', windows_notifications e.g. 'mute_app:Discord' or 'disable sounds', close_app, volume_mute_on, volume_mute_off, play_music, launch_app, system_vitals, lock_pc).", obj("kind" to "quick_action|routine|pin_workshop", "action" to "Action or routine name", "value" to "Optional value", required = listOf("action"))),
       Triple("windows_spawn_agent", "Spawn a background Researcher, Builder, Watcher, or Reminder agent on the user's paired Home Windows PC.", obj("kind" to "research|builder|watcher|reminder", "title" to "Short task title", "prompt" to "Detailed instructions", "delayMinutes" to "Optional delay for reminder", "intervalMinutes" to "Optional repeat interval for watcher", required = listOf("kind", "title", "prompt")))
     )
   }
@@ -589,12 +727,16 @@ class AiProviderRouter(
       val url = "https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent?key=$apiKey"
       val workingContents = JSONArray(contents.toString())
       var modelFailed = false
+      var searchCallCount = 0
 
-      repeat(8) {
+      for (step in 0 until 6) {
+        val allowTools = step < 5 && searchCallCount < 3
         val bodyObj = JSONObject()
           .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
           .put("contents", workingContents)
-          .put("tools", toolsArr)
+        if (allowTools) {
+          bodyObj.put("tools", toolsArr)
+        }
 
         val req = Request.Builder().url(url).post(bodyObj.toString().toRequestBody(jsonMedia)).build()
         val resJson = try {
@@ -614,7 +756,7 @@ class AiProviderRouter(
           null
         }
 
-        if (modelFailed || resJson == null) return@repeat
+        if (modelFailed || resJson == null) break
 
         val cand = resJson.optJSONArray("candidates")?.optJSONObject(0)
         val contentObj = cand?.optJSONObject("content")
@@ -632,7 +774,7 @@ class AiProviderRouter(
           }
         }
 
-        if (toolCalls.isEmpty()) {
+        if (toolCalls.isEmpty() || !allowTools) {
           val finalTxt = textParts.joinToString("\n").trim().ifBlank { "(No response from Gemini)" }
           val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
           val tierLabel = if (activeModel.contains("flash")) "Flash" else tier
@@ -644,6 +786,7 @@ class AiProviderRouter(
         workingContents.put(contentObj)
         val responseParts = JSONArray()
         for ((fnName, fnArgs) in toolCalls) {
+          if (fnName == "android_web_search") searchCallCount++
           val out = executeGuardedTool(fnName, fnArgs)
           responseParts.put(
             JSONObject().put(
@@ -655,9 +798,35 @@ class AiProviderRouter(
         workingContents.put(JSONObject().put("role", "user").put("parts", responseParts))
       }
 
+      // Guaranteed final tool-free synthesis turn so we NEVER return a bare "Completed tool steps." dead-end!
       if (!modelFailed) {
+        try {
+          val synthBody = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$systemPrompt\nProvide your final helpful summary to the user now based strictly on the tool results above. Do not call any more tools."))))
+            .put("contents", workingContents)
+          val req = Request.Builder().url(url).post(synthBody.toString().toRequestBody(jsonMedia)).build()
+          http.newCall(req).execute().use { res ->
+            if (res.isSuccessful) {
+              val j = JSONObject(res.body?.string().orEmpty().ifBlank { "{}" })
+              val parts = j.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+              val sb = StringBuilder()
+              if (parts != null) {
+                for (i in 0 until parts.length()) {
+                  val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+                  if (t.isNotBlank()) sb.append(t).append("\n")
+                }
+              }
+              val synthTxt = sb.toString().trim()
+              if (synthTxt.isNotBlank()) {
+                val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+                val tierLabel = if (activeModel.contains("flash")) "Flash" else tier
+                return@withContext AiTurnResult(synthTxt, "Gemini $tierLabel ($activeModel) • Tools • $sec")
+              }
+            }
+          }
+        } catch (_: Exception) {}
         val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-        return@withContext AiTurnResult("Completed tool steps.", "Gemini $tier ($activeModel) • $sec")
+        return@withContext AiTurnResult("I finished checking those tools, sir, though no detailed answer came back—please try rephrasing or checking the Activity tab.", "Gemini $tier ($activeModel) • $sec")
       }
     }
 
@@ -715,46 +884,50 @@ class AiProviderRouter(
       }
     }
 
-    val first = try {
-      post(!skipTools)
-    } catch (e: Exception) {
-      if (!skipTools) {
-        try { post(false) } catch (e2: Exception) {
-          return@withContext AiTurnResult("OpenRouter error: ${e2.message}", "OpenRouter Error")
+    var usedTools = false
+    for (step in 0 until 4) {
+      val allowTools = !skipTools && step < 3
+      val resp = try {
+        post(allowTools)
+      } catch (e: Exception) {
+        if (allowTools) {
+          try { post(false) } catch (e2: Exception) {
+            return@withContext AiTurnResult("OpenRouter error: ${e2.message}", "OpenRouter Error")
+          }
+        } else {
+          return@withContext AiTurnResult("OpenRouter error: ${e.message}", "OpenRouter Error")
         }
-      } else {
-        return@withContext AiTurnResult("OpenRouter error: ${e.message}", "OpenRouter Error")
-      }
-    } ?: return@withContext AiTurnResult("Empty response from OpenRouter.", "OpenRouter Error")
+      } ?: return@withContext AiTurnResult("Empty response from OpenRouter.", "OpenRouter Error")
 
-    val msg = first.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
-    val tcArr = msg?.optJSONArray("tool_calls")
-    if (tcArr != null && tcArr.length() > 0) {
-      messages.put(msg)
-      for (i in 0 until tcArr.length()) {
-        val tc = tcArr.optJSONObject(i) ?: continue
-        val tcId = tc.optString("id", "tc_$i")
-        val fn = tc.optJSONObject("function")
-        val fnName = fn?.optString("name").orEmpty()
-        val fnArgs = try { JSONObject(fn?.optString("arguments", "{}").orEmpty()) } catch (_: Exception) { JSONObject() }
-        val out = executeGuardedTool(fnName, fnArgs)
-        messages.put(
-          JSONObject()
-            .put("role", "tool")
-            .put("tool_call_id", tcId)
-            .put("content", out.toString())
-        )
+      val msg = resp.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+      val tcArr = msg?.optJSONArray("tool_calls")
+      if (tcArr != null && tcArr.length() > 0 && allowTools) {
+        usedTools = true
+        messages.put(msg)
+        for (i in 0 until tcArr.length()) {
+          val tc = tcArr.optJSONObject(i) ?: continue
+          val tcId = tc.optString("id", "tc_$i")
+          val fn = tc.optJSONObject("function")
+          val fnName = fn?.optString("name").orEmpty()
+          val fnArgs = try { JSONObject(fn?.optString("arguments", "{}").orEmpty()) } catch (_: Exception) { JSONObject() }
+          val out = executeGuardedTool(fnName, fnArgs)
+          messages.put(
+            JSONObject()
+              .put("role", "tool")
+              .put("tool_call_id", tcId)
+              .put("content", out.toString())
+          )
+        }
+        continue
       }
-      val second = try { post(false) } catch (e: Exception) {
-        return@withContext AiTurnResult("OpenRouter follow-up error: ${e.message}", "OpenRouter Error")
-      }
-      val content = second?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty().trim()
+
+      val text = msg?.optString("content").orEmpty().trim().ifBlank { "(No response)" }
       val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-      return@withContext AiTurnResult(content.ifBlank { "Done, sir." }, "OpenRouter ($model) • Tools • $sec")
+      val suffix = if (usedTools) " • Tools" else ""
+      return@withContext AiTurnResult(text, "OpenRouter ($model)$suffix • $sec")
     }
 
-    val text = msg?.optString("content").orEmpty().trim().ifBlank { "(No response)" }
     val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-    AiTurnResult(text, "OpenRouter ($model) • $sec")
+    AiTurnResult("I completed those steps, sir — check the Activity tab for details.", "OpenRouter ($model) • Tools • $sec")
   }
 }

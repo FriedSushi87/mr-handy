@@ -70,7 +70,9 @@ export interface SharedFileTransferItem {
 
 export interface CompanionSyncPayload {
   profile: SharedUserProfile;
+  profileTimestamps?: Partial<Record<keyof SharedUserProfile, number>>;
   memories: SharedMemoryEntry[];
+  deletedIds?: Record<string, number>;
   routines: SharedVoiceRoutine[];
   config: SharedEcosystemConfig;
   timers: Array<{ id: string; label: string; durationSec: number; endsAt: number; remainingSec: number }>;

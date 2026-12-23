@@ -10,8 +10,8 @@ android {
     applicationId = "com.mrhandy.companion"
     minSdk = 26
     targetSdk = 35
-    versionCode = 4
-    versionName = "0.9.0-alpha.4"
+    versionCode = 5
+    versionName = "0.9.0-alpha.5"
   }
 
   buildTypes {

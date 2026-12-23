@@ -458,7 +458,7 @@ private fun ConversationTab(
               }
             }
             Spacer(Modifier.height(3.dp))
-            Text(msg.text, color = Color.White, fontSize = 13.5.sp, lineHeight = 19.sp)
+            MarkdownText(msg.text, color = Color.White, fontSize = 13.5.sp, lineHeight = 19.sp)
           }
         }
       }
@@ -543,7 +543,7 @@ private fun ConversationTab(
       IconButton(
         onClick = {
           if (input.isNotBlank()) {
-            app.sendUserPrompt(input)
+            app.sendUserPrompt(input, speakReply = app.config.value.autoSpeakTypedReplies)
             input = ""
           }
         },
@@ -711,8 +711,8 @@ private fun DeviceControlTab(
       PermissionRow("Contacts (Call & Text by Name)", perms.contactsGranted) {
         onRequestRuntimePermissions(arrayOf(Manifest.permission.READ_CONTACTS))
       }
-      PermissionRow("Calendar (Read Upcoming Agenda)", perms.calendarGranted) {
-        onRequestRuntimePermissions(arrayOf(Manifest.permission.READ_CALENDAR))
+      PermissionRow("Calendar (Read & Silent Create/Delete)", perms.calendarGranted) {
+        onRequestRuntimePermissions(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR))
       }
       PermissionRow("Location (Weather & Nearby Places)", perms.locationGranted) {
         onRequestRuntimePermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
@@ -917,6 +917,7 @@ private fun ConfigurationTab(
   var orKeyInput by remember { mutableStateOf("") }
   var voiceMode by remember(cfg) { mutableStateOf(cfg.voiceMode) }
   var preferredVoice by remember(cfg) { mutableStateOf(cfg.preferredTtsVoice) }
+  var autoSpeakTyped by remember(cfg) { mutableStateOf(cfg.autoSpeakTypedReplies) }
   var theme by remember(cfg) { mutableStateOf(cfg.theme) }
   var confirmDestructive by remember(cfg) { mutableStateOf(cfg.confirmDestructive) }
   var floatingSize by remember(cfg) { mutableStateOf(cfg.floatingSizeDp.toFloat()) }
@@ -1143,6 +1144,15 @@ private fun ConfigurationTab(
         Spacer(Modifier.width(6.dp))
         Text("Test Butler Voice", fontSize = 12.sp)
       }
+      Spacer(Modifier.height(6.dp))
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text("Auto-speak typed replies (voice always speaks)", fontSize = 12.sp)
+        Switch(checked = autoSpeakTyped, onCheckedChange = { autoSpeakTyped = it })
+      }
       Spacer(Modifier.height(8.dp))
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         ThemePalette.entries.forEach { t ->
@@ -1230,6 +1240,7 @@ private fun ConfigurationTab(
             bridgeLanUrl = bridgeLanInput.trim().trimEnd('/'),
             voiceMode = voiceMode,
             preferredTtsVoice = preferredVoice,
+            autoSpeakTypedReplies = autoSpeakTyped,
             theme = theme,
             confirmDestructive = confirmDestructive,
             floatingSizeDp = floatingSize.toInt(),

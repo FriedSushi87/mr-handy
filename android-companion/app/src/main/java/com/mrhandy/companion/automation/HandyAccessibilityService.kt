@@ -35,6 +35,9 @@ class HandyAccessibilityService : AccessibilityService() {
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected
+
+    @Volatile
+    var onOverlayVisibilityForScreenshot: ((Boolean) -> Unit)? = null
   }
 
   override fun onServiceConnected() {
@@ -224,8 +227,94 @@ class HandyAccessibilityService : AccessibilityService() {
   }
 
   /**
+   * Local Tier-2 Kotlin UI Macro: taps Spotify's main Play button without any cloud LLM round-trip.
+   */
+  fun tapSpotifyPlayIfVisible(): Boolean {
+    val root = rootInActiveWindow ?: return false
+    val pkg = root.packageName?.toString().orEmpty()
+    if (!pkg.contains("spotify", ignoreCase = true) && !pkg.contains("youtube", ignoreCase = true)) return false
+    val tree = dumpCompactUiTree(filter = "play", maxNodes = 25)
+    val els = tree.optJSONArray("elements") ?: return false
+    val dm = resources.displayMetrics
+    for (i in 0 until els.length()) {
+      val el = els.optJSONObject(i) ?: continue
+      val label = el.optString("label", el.optString("desc", "")).trim()
+      val cy = el.optDouble("cy", 0.0)
+      val clickable = el.optBoolean("clickable", false)
+      if (clickable &&
+        Regex("^play(\\b|\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(label) &&
+        !Regex("queue|playlist|player|next|previous|device", RegexOption.IGNORE_CASE).containsMatchIn(label) &&
+        cy > dm.heightPixels * 0.14 && cy < dm.heightPixels * 0.84
+      ) {
+        return tapCoords(el.optDouble("cx").toFloat(), cy.toFloat())
+      }
+    }
+    return false
+  }
+
+  /**
+   * Local Tier-2 Kotlin UI Macro (~1.2s, $0): locates and deletes a matching alarm inside the Clock app
+   * without burning 3-4 sequential cloud LLM round-trips!
+   */
+  fun deleteAlarmLocallyInClockUi(timeHint: String = ""): Pair<Boolean, String> {
+    val hint = timeHint.trim().lowercase()
+    try { Thread.sleep(650) } catch (_: InterruptedException) {}
+
+    fun findAndTapDelete(): Boolean {
+      val del = tapByText("Delete")
+      if (del.first) return true
+      val rem = tapByText("Remove")
+      return rem.first
+    }
+
+    val tree = dumpCompactUiTree(maxNodes = 60)
+    val els = tree.optJSONArray("elements") ?: JSONArray()
+    var targetEl: JSONObject? = null
+    if (hint.isNotEmpty()) {
+      val cleanHint = hint.replace(Regex("\\s*(am|pm)$"), "").trim()
+      for (i in 0 until els.length()) {
+        val el = els.optJSONObject(i) ?: continue
+        val textBlob = "${el.optString("label")} ${el.optString("text")} ${el.optString("desc")}".lowercase()
+        if (textBlob.contains(cleanHint) && el.optBoolean("clickable", false)) {
+          targetEl = el
+          break
+        }
+      }
+    }
+    if (targetEl == null && els.length() > 0) {
+      for (i in 0 until els.length()) {
+        val el = els.optJSONObject(i) ?: continue
+        val textBlob = "${el.optString("label")} ${el.optString("text")} ${el.optString("desc")}"
+        if (Regex("\\b\\d{1,2}:\\d{2}\\b").containsMatchIn(textBlob) && el.optBoolean("clickable", false)) {
+          targetEl = el
+          break
+        }
+      }
+    }
+
+    if (targetEl != null) {
+      tapCoords(targetEl.optDouble("cx").toFloat(), targetEl.optDouble("cy").toFloat())
+      try { Thread.sleep(500) } catch (_: InterruptedException) {}
+      if (findAndTapDelete()) {
+        return true to "Deleted your ${if (hint.isNotEmpty()) "$timeHint " else ""}alarm."
+      }
+      val expand = tapByText("Expand")
+      if (expand.first) {
+        try { Thread.sleep(450) } catch (_: InterruptedException) {}
+        if (findAndTapDelete()) {
+          return true to "Deleted your ${if (hint.isNotEmpty()) "$timeHint " else ""}alarm."
+        }
+      }
+    } else if (findAndTapDelete()) {
+      return true to "Deleted alarm."
+    }
+
+    return false to "Opened your Clock app, but couldn't find the Delete button automatically."
+  }
+
+  /**
    * Non-root Android 11+ Screen Vision snapshot (zero MediaProjection dialog!).
-   * Returns a compressed Base64 JPEG ready for Gemini or OpenRouter multimodal vision analysis.
+   * Briefly hides Mr. Handy's floating overlay so the underlying screen is 100% unobstructed.
    */
   fun captureScreenBase64Jpeg(maxWidth: Int = 860): Pair<String?, String?> {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -236,6 +325,8 @@ class HandyAccessibilityService : AccessibilityService() {
     val errRef = AtomicReference<String?>(null)
 
     try {
+      onOverlayVisibilityForScreenshot?.invoke(false)
+      try { Thread.sleep(190) } catch (_: InterruptedException) {}
       takeScreenshot(
         Display.DEFAULT_DISPLAY,
         mainExecutor,
@@ -283,6 +374,8 @@ class HandyAccessibilityService : AccessibilityService() {
       return b64Ref.get() to errRef.get()
     } catch (e: Exception) {
       return null to (e.message ?: "Screen capture failed")
+    } finally {
+      onOverlayVisibilityForScreenshot?.invoke(true)
     }
   }
 }

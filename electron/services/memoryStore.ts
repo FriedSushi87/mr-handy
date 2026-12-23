@@ -42,8 +42,11 @@ export class MemoryStore extends EventEmitter {
   private dirPath: string;
   private jsonPath: string;
   private profilePath: string;
+  private tombstonePath: string;
   private mdPath: string;
   private items: MemoryEntry[] = [];
+  private deletedIds: Record<string, number> = {};
+  private profileTimestamps: Partial<Record<keyof UserProfileDefaults, number>> = {};
   private profile: UserProfileDefaults = {
     location: '',
     browser: '',
@@ -57,6 +60,7 @@ export class MemoryStore extends EventEmitter {
     this.dirPath = customDir || path.join(app.getPath('userData'), 'memory');
     this.jsonPath = path.join(this.dirPath, 'memories.json');
     this.profilePath = path.join(this.dirPath, 'profile.json');
+    this.tombstonePath = path.join(this.dirPath, 'memories-tombstones.json');
     this.mdPath = path.join(this.dirPath, 'memory.md');
     this.load();
   }
@@ -111,10 +115,29 @@ export class MemoryStore extends EventEmitter {
             units: String(p.units || '°F / mph').trim().slice(0, 24),
             editor: String(p.editor || '').trim().slice(0, 40),
           };
+          if (p._timestamps && typeof p._timestamps === 'object') {
+            this.profileTimestamps = { ...p._timestamps };
+          }
         }
       }
     } catch {
       // Keep default profile
+    }
+
+    // Isolated load #3: deletion tombstones (prevents deleted memories resurrecting on sync!)
+    try {
+      if (fs.existsSync(this.tombstonePath)) {
+        const rawT = JSON.parse(fs.readFileSync(this.tombstonePath, 'utf8'));
+        if (rawT && typeof rawT === 'object') {
+          const cutoff = Date.now() - 90 * 86_400_000;
+          for (const [k, v] of Object.entries(rawT as Record<string, unknown>)) {
+            const ts = Number(v);
+            if (k && Number.isFinite(ts) && ts > cutoff) this.deletedIds[k] = ts;
+          }
+        }
+      }
+    } catch {
+      this.deletedIds = {};
     }
 
     if (this.hydrateProfileFromItems()) {
@@ -159,13 +182,36 @@ export class MemoryStore extends EventEmitter {
     return { ...this.profile };
   }
 
+  getProfileTimestamps(): Partial<Record<keyof UserProfileDefaults, number>> {
+    return { ...this.profileTimestamps };
+  }
+
+  getDeletedIds(): Record<string, number> {
+    return { ...this.deletedIds };
+  }
+
   updateProfile(patch: Partial<UserProfileDefaults>): UserProfileDefaults {
-    if (patch.location !== undefined) this.profile.location = String(patch.location).trim().slice(0, 80);
-    if (patch.browser !== undefined) this.profile.browser = String(patch.browser).trim().slice(0, 40);
-    if (patch.musicService !== undefined)
+    const now = Date.now();
+    if (patch.location !== undefined) {
+      this.profile.location = String(patch.location).trim().slice(0, 80);
+      this.profileTimestamps.location = now;
+    }
+    if (patch.browser !== undefined) {
+      this.profile.browser = String(patch.browser).trim().slice(0, 40);
+      this.profileTimestamps.browser = now;
+    }
+    if (patch.musicService !== undefined) {
       this.profile.musicService = String(patch.musicService).trim().slice(0, 40);
-    if (patch.units !== undefined) this.profile.units = String(patch.units).trim().slice(0, 24);
-    if (patch.editor !== undefined) this.profile.editor = String(patch.editor).trim().slice(0, 40);
+      this.profileTimestamps.musicService = now;
+    }
+    if (patch.units !== undefined) {
+      this.profile.units = String(patch.units).trim().slice(0, 24);
+      this.profileTimestamps.units = now;
+    }
+    if (patch.editor !== undefined) {
+      this.profile.editor = String(patch.editor).trim().slice(0, 40);
+      this.profileTimestamps.editor = now;
+    }
     this.save();
     this.emit('updated');
     return this.getProfile();
@@ -190,7 +236,11 @@ export class MemoryStore extends EventEmitter {
   private save(): void {
     this.trimItemsWithPriority();
     void atomicWriteFileAsync(this.jsonPath, JSON.stringify(this.items, null, 2));
-    void atomicWriteFileAsync(this.profilePath, JSON.stringify(this.profile, null, 2));
+    void atomicWriteFileAsync(
+      this.profilePath,
+      JSON.stringify({ ...this.profile, _timestamps: this.profileTimestamps }, null, 2)
+    );
+    void atomicWriteFileAsync(this.tombstonePath, JSON.stringify(this.deletedIds, null, 2));
 
     const grouped: Record<MemoryCategory, MemoryEntry[]> = {
       preference: [],
@@ -331,6 +381,7 @@ export class MemoryStore extends EventEmitter {
       status: nextStatus,
       updatedAt: Date.now(),
     };
+    delete this.deletedIds[cleanTitle.toLowerCase()];
     this.items.unshift(created);
     this.save();
     this.emit('updated');
@@ -340,17 +391,25 @@ export class MemoryStore extends EventEmitter {
   remove(idOrTitle: string): boolean {
     const q = String(idOrTitle || '').trim().toLowerCase();
     if (!q) return false;
-    const before = this.items.length;
-    this.items = this.items.filter(
-      (m) => m.id.toLowerCase() !== q && m.title.toLowerCase() !== q
+    const now = Date.now();
+    const removedItems = this.items.filter(
+      (m) => m.id.toLowerCase() === q || m.title.toLowerCase() === q
     );
-    if (this.items.length !== before) {
+    if (removedItems.length) {
+      const removedIds = new Set(removedItems.map((m) => m.id));
+      for (const rm of removedItems) {
+        this.deletedIds[rm.id] = now;
+        this.deletedIds[rm.title.toLowerCase()] = now;
+      }
+      this.items = this.items.filter((m) => !removedIds.has(m.id));
       this.save();
       this.emit('updated');
       return true;
     }
     const matches = this.items.filter((m) => m.title.toLowerCase().includes(q));
     if (matches.length === 1) {
+      this.deletedIds[matches[0].id] = now;
+      this.deletedIds[matches[0].title.toLowerCase()] = now;
       this.items = this.items.filter((m) => m.id !== matches[0].id);
       this.save();
       this.emit('updated');
@@ -376,21 +435,48 @@ export class MemoryStore extends EventEmitter {
    */
   mergeFromRemote(input: {
     profile?: Partial<UserProfileDefaults>;
+    profileTimestamps?: Partial<Record<keyof UserProfileDefaults, number>>;
     memories?: Array<Partial<MemoryEntry>>;
+    deletedIds?: Record<string, number>;
   }): { mergedCount: number; profileUpdated: boolean } {
     let profileUpdated = false;
+    let mergedCount = 0;
+
+    // 1. Merge incoming deletion tombstones first
+    if (input.deletedIds && typeof input.deletedIds === 'object') {
+      for (const [k, rawTs] of Object.entries(input.deletedIds)) {
+        const delTs = Number(rawTs);
+        if (!k || !Number.isFinite(delTs)) continue;
+        if ((this.deletedIds[k] || 0) < delTs) {
+          this.deletedIds[k] = delTs;
+        }
+        const before = this.items.length;
+        this.items = this.items.filter(
+          (m) => !((m.id === k || m.title.toLowerCase() === k.toLowerCase()) && m.updatedAt < delTs)
+        );
+        if (this.items.length !== before) mergedCount += 1;
+      }
+    }
+
+    // 2. Merge Profile fields with per-field timestamps (never let stale remote profile overwrite newer local!)
     if (input.profile && typeof input.profile === 'object') {
       const fields: Array<keyof UserProfileDefaults> = ['location', 'browser', 'musicService', 'units', 'editor'];
       for (const k of fields) {
         const val = input.profile[k];
-        if (typeof val === 'string' && val.trim() && val.trim() !== this.profile[k]) {
+        if (typeof val !== 'string' || !val.trim() || val.trim() === this.profile[k]) continue;
+        const localTs = Number(this.profileTimestamps[k] || 0);
+        const remoteTs = Number(input.profileTimestamps?.[k] || 0);
+        // Only overwrite non-empty local profile if remote explicitly has a newer timestamp (or local is blank)
+        const localIsBlank = !this.profile[k];
+        if (localIsBlank || (remoteTs > 0 && remoteTs > localTs)) {
           this.profile[k] = val.trim().slice(0, k === 'location' ? 80 : 40);
+          this.profileTimestamps[k] = remoteTs || Date.now();
           profileUpdated = true;
         }
       }
     }
 
-    let mergedCount = 0;
+    // 3. Merge memories respecting deletion tombstones
     if (Array.isArray(input.memories)) {
       for (const raw of input.memories.slice(0, 60)) {
         if (!raw || typeof raw.title !== 'string' || !raw.title.trim()) continue;
@@ -400,6 +486,14 @@ export class MemoryStore extends EventEmitter {
           raw.category === 'preference' || raw.category === 'project' ? raw.category : 'note';
         const status: MemoryStatus = raw.status === 'suggested' ? 'suggested' : 'confirmed';
         const updatedAt = Number(raw.updatedAt) || Date.now();
+        const delTs = Math.max(
+          raw.id ? Number(this.deletedIds[raw.id] || 0) : 0,
+          Number(this.deletedIds[cleanTitle.toLowerCase()] || 0)
+        );
+        if (delTs > 0 && updatedAt <= delTs) {
+          continue; // Deleted more recently — do not resurrect!
+        }
+
         const existing =
           (raw.id ? this.items.find((m) => m.id === raw.id) : undefined) ||
           this.items.find((m) => m.title.toLowerCase() === cleanTitle.toLowerCase());

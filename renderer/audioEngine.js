@@ -65,14 +65,52 @@
     return new Int16Array(bytes.buffer);
   }
 
-  function cleanTextForSpeech(text) {
-    return String(text || '')
+  function cleanTextForSpeech(text, maxChars = 420) {
+    const raw = String(text || '')
       .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
-      .replace(/https?:\/\/\S+/g, ' ')
-      .replace(/[*_`#>|]/g, '')
-      .replace(/\s+/g, ' ')
+      .replace(/\((?:spotify|https?|file|mailto):[^)\s]+\)/gi, '')
+      .replace(/\b(?:spotify|https?|file|mailto):\S+/gi, '')
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+      .replace(/\r\n/g, '\n')
       .trim();
+    if (!raw) return '';
+
+    const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+    const isListOrTable = (l) => /^([-*•]|\d+[.)])\s+/.test(l) || /^\|.+\|$/.test(l);
+    const listCount = lines.filter(isListOrTable).length;
+
+    let candidate;
+    if (listCount >= 3) {
+      const prose = lines
+        .filter((l) => !isListOrTable(l) && !/^#{1,6}\s+/.test(l) && !/^---+$/.test(l))
+        .map((l) => l.replace(/[*_`#>|]/g, '').replace(/:$/, '.').trim())
+        .filter((l) => l.length > 2);
+      const intro = prose[0] || '';
+      const outro = prose.length > 1 ? prose[prose.length - 1] : '';
+      const combined = [intro, outro]
+        .filter(Boolean)
+        .filter((v, i, arr) => arr.indexOf(v) === i)
+        .join(' ');
+      const base = combined || 'I have gathered the full breakdown for you, sir.';
+      candidate = /\bon your screen\b/i.test(base)
+        ? base
+        : `${base.replace(/[.!?]*$/, '.')} Full details are on your screen, sir.`;
+    } else {
+      candidate = raw
+        .replace(/^#{1,6}\s+/gm, '')
+        .replace(/^---+$/gm, ' ')
+        .replace(/[*_`#>|]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    candidate = candidate.replace(/\s+/g, ' ').trim();
+    if (candidate.length <= maxChars) return candidate;
+    const cut = candidate.slice(0, maxChars);
+    const lastStop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+    if (lastStop > maxChars * 0.45) return cut.slice(0, lastStop + 1).trim();
+    const lastSpace = cut.lastIndexOf(' ');
+    return `${(lastSpace > maxChars * 0.55 ? cut.slice(0, lastSpace) : cut).trim()}.`;
   }
 
   /**

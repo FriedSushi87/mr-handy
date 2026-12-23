@@ -44,6 +44,7 @@ import {
 } from './services/neuralTts';
 import { ScreenOverlayManager } from './services/overlayManager';
 import { QuickActionKind, runQuickSystemAction, tryInstantFastPath } from './services/quickActions';
+import { uiaWorker } from './services/uiaEngine';
 import {
   aiRecommendExternalModels,
   capturePrimaryScreen,
@@ -171,6 +172,29 @@ function clampWindowToWorkArea(x: number, y: number, width: number, height: numb
   return { x: Math.round(clampedX), y: Math.round(clampedY) };
 }
 
+function syncPanelRoundedClip(mode: WindowViewMode, widthDip: number, heightDip: number) {
+  if (!mainWindow || mainWindow.isDestroyed() || process.platform !== 'win32') return;
+  const hwnd = getNativeHwndNumber();
+  if (!hwnd) return;
+  if (mode === 'orb') {
+    void uiaWorker.applyRoundedWindowRegion(hwnd, 0, 0, 0, 0).catch(() => {});
+    return;
+  }
+  const b = mainWindow.getBounds();
+  const sf = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).scaleFactor || 1;
+  // .glass-card has margin: 5px and border-radius: 18px -> clip the Win32 region tightly to the dark rounded card
+  // so Windows 11 Build 26300 WM_NCACTIVATE(FALSE) can never paint white corner wedges on blur!
+  void uiaWorker
+    .applyRoundedWindowRegion(
+      hwnd,
+      Math.round(widthDip * sf),
+      Math.round(heightDip * sf),
+      Math.round(18 * sf),
+      Math.round(5 * sf)
+    )
+    .catch(() => {});
+}
+
 function setWindowViewMode(mode: WindowViewMode) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   currentViewMode = mode;
@@ -198,6 +222,7 @@ function setWindowViewMode(mode: WindowViewMode) {
   const needsKeyboardFocus = mode === 'panel' || mode === 'wizard' || (mode === 'media' && settingsStore.getRaw().focusSafePopups === false);
   mainWindow.setFocusable(needsKeyboardFocus);
   mainWindow.setBounds({ x: nextX, y: nextY, width: target.width, height: target.height }, false);
+  syncPanelRoundedClip(mode, target.width, target.height);
   if (needsKeyboardFocus) {
     mainWindow.show();
     mainWindow.focus();
@@ -276,6 +301,10 @@ function createWindow() {
 
   mainWindow.once('ready-to-show', () => {
     startGlobalPttWatcher();
+    if (currentViewMode !== 'orb') {
+      const b = mainWindow!.getBounds();
+      syncPanelRoundedClip(currentViewMode, b.width, b.height);
+    }
   });
 
   const rendererPath = path.join(app.getAppPath(), 'renderer', 'index.html');
@@ -506,6 +535,7 @@ function registerIpc() {
     const nextW = Math.max(minW, Math.min(1400, Math.round(b.width + dw)));
     const nextH = Math.max(minH, Math.min(1100, Math.round(b.height + dh)));
     mainWindow.setBounds({ x: b.x, y: b.y, width: nextW, height: nextH }, false);
+    syncPanelRoundedClip(currentViewMode, nextW, nextH);
   });
 
   ipcMain.on('window:commit-size', () => {

@@ -176,6 +176,28 @@ export class TimerManager extends EventEmitter {
     return { removed: 0 };
   }
 
+  extend(idOrLabel: string | undefined, deltaSec: number): ActiveTimer | null {
+    const addSec = Math.round(Number(deltaSec) || 0);
+    if (!this.timers.length || addSec === 0) return null;
+    const q = String(idOrLabel || '').trim().toLowerCase();
+    const target =
+      !q || q === 'next' || q === 'current' || q === 'my'
+        ? this.timers[0]
+        : this.timers.find((t) => t.id.toLowerCase() === q) ||
+          this.timers.find((t) => t.label.toLowerCase() === q) ||
+          this.timers.find((t) => t.label.toLowerCase().includes(q));
+    if (!target) return null;
+    const now = Date.now();
+    const nextEnds = Math.max(now + 5000, target.endsAt + addSec * 1000);
+    target.endsAt = nextEnds;
+    target.durationSec = Math.max(5, Math.min(24 * 3600, target.durationSec + addSec));
+    this.timers.sort((a, b) => a.endsAt - b.endsAt);
+    this.save();
+    this.armNextTimeout();
+    this.emit('updated', this.list());
+    return { ...target, remainingSec: Math.max(0, Math.ceil((target.endsAt - now) / 1000)) };
+  }
+
   shutdown(): void {
     if (this.nextTimer) {
       clearTimeout(this.nextTimer);

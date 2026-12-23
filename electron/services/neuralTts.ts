@@ -50,21 +50,64 @@ function killTree(proc: ChildProcessWithoutNullStreams | null): void {
   }
 }
 
-export function sanitizeSpeechText(text: string, maxChars = 900): string {
-  const cleaned = String(text || '')
+/**
+ * Cross-platform Mr. Handy Speech Parity Filter (matched identically on Android):
+ * - Strips code blocks, raw URIs (spotify:..., http://..., file://...), and Markdown symbols
+ * - Detects long bullet/numbered/table breakdowns (>= 3 list rows): keeps full formatted detail on screen
+ *   while speaking ONLY the crisp conversational intro/outro takeaway + "Full details are on your screen, sir."
+ */
+export function prepareForSpeech(text: string, maxChars = 420): string {
+  const raw = String(text || '')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/[*_`#>]/g, '')
-    .replace(/\s+/g, ' ')
+    .replace(/\((?:spotify|https?|file|mailto):[^)\s]+\)/gi, '')
+    .replace(/\b(?:spotify|https?|file|mailto):\S+/gi, '')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/\r\n/g, '\n')
     .trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  // Slice cleanly at sentence or word boundary instead of mid-word
-  const cut = cleaned.slice(0, maxChars);
+  if (!raw) return '';
+
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+  const isListOrTableLine = (l: string) =>
+    /^([-*•]|\d+[.)])\s+/.test(l) || /^\|.+\|$/.test(l);
+
+  const listCount = lines.filter(isListOrTableLine).length;
+  let candidate: string;
+  if (listCount >= 3) {
+    // Keep concise prose lines outside the list/table (intro + closing takeaway), drop monotonous item-by-item reading!
+    const proseLines = lines
+      .filter((l) => !isListOrTableLine(l) && !/^#{1,6}\s+/.test(l) && !/^---+$/.test(l))
+      .map((l) => l.replace(/[*_`#>|]/g, '').replace(/:$/, '.').trim())
+      .filter((l) => l.length > 2);
+    const intro = proseLines[0] || '';
+    const outro = proseLines.length > 1 ? proseLines[proseLines.length - 1] : '';
+    const combined = [intro, outro]
+      .filter(Boolean)
+      .filter((v, idx, arr) => arr.indexOf(v) === idx)
+      .join(' ');
+    const base = combined || 'I have gathered the full breakdown for you, sir.';
+    candidate = /\bon your screen\b/i.test(base)
+      ? base
+      : `${base.replace(/[.!?]*$/, '.')} Full details are on your screen, sir.`;
+  } else {
+    candidate = raw
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^---+$/gm, ' ')
+      .replace(/[*_`#>|]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  candidate = candidate.replace(/\s+/g, ' ').trim();
+  if (candidate.length <= maxChars) return candidate;
+  const cut = candidate.slice(0, maxChars);
   const lastStop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
-  if (lastStop > maxChars * 0.55) return cut.slice(0, lastStop + 1).trim();
+  if (lastStop > maxChars * 0.45) return cut.slice(0, lastStop + 1).trim();
   const lastSpace = cut.lastIndexOf(' ');
-  return (lastSpace > maxChars * 0.6 ? cut.slice(0, lastSpace) : cut).trim();
+  return `${(lastSpace > maxChars * 0.55 ? cut.slice(0, lastSpace) : cut).trim()}.`;
+}
+
+export function sanitizeSpeechText(text: string, maxChars = 420): string {
+  return prepareForSpeech(text, maxChars);
 }
 
 function getPiperDir(): string {

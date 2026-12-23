@@ -15,7 +15,14 @@ export type QuickActionKind =
   | 'volume_up'
   | 'volume_down'
   | 'volume_mute'
+  | 'volume_mute_on'
+  | 'volume_mute_off'
   | 'set_volume'
+  | 'mute_app'
+  | 'unmute_app'
+  | 'set_app_volume'
+  | 'windows_notifications'
+  | 'close_app'
   | 'set_brightness'
   | 'media_play_pause'
   | 'media_next'
@@ -73,7 +80,17 @@ export async function getSystemVitals(): Promise<SystemVitalsReport> {
   let topMemoryApps: Array<{ name: string; mb: number }> = [];
 
   try {
-    const script = `
+    // Prefer pre-warmed persistent PowerShell worker (<50ms, zero cold startup!)
+    const fast = await uiaWorker.getSystemVitalsFast();
+    if (fast.ok && (fast.top.length > 0 || fast.cpu >= 0)) {
+      cpuLoadPct = fast.cpu;
+      topMemoryApps = fast.top;
+    } else {
+      throw new Error('warm worker fallback');
+    }
+  } catch {
+    try {
+      const script = `
 $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
 $procs = Get-Process | Group-Object ProcessName | ForEach-Object {
   [pscustomobject]@{
@@ -84,23 +101,24 @@ $procs = Get-Process | Group-Object ProcessName | ForEach-Object {
 @{ cpu = [int]$cpu; top = $procs } | ConvertTo-Json -Depth 3 -Compress
 `.trim();
 
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, timeout: 6000 }
-    );
-    const parsed = JSON.parse(stdout.trim() || '{}') as {
-      cpu?: number;
-      top?: Array<{ name?: string; mb?: number }>;
-    };
-    cpuLoadPct = Number(parsed.cpu || 0);
-    if (Array.isArray(parsed.top)) {
-      topMemoryApps = parsed.top
-        .filter((p) => p?.name)
-        .map((p) => ({ name: String(p.name), mb: Number(p.mb || 0) }));
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, timeout: 6000 }
+      );
+      const parsed = JSON.parse(stdout.trim() || '{}') as {
+        cpu?: number;
+        top?: Array<{ name?: string; mb?: number }>;
+      };
+      cpuLoadPct = Number(parsed.cpu || 0);
+      if (Array.isArray(parsed.top)) {
+        topMemoryApps = parsed.top
+          .filter((p) => p?.name)
+          .map((p) => ({ name: String(p.name), mb: Number(p.mb || 0) }));
+      }
+    } catch {
+      // fallback to basic OS mem stats
     }
-  } catch {
-    // fallback to basic OS mem stats
   }
 
   const topText = topMemoryApps.length
@@ -161,6 +179,123 @@ const APP_LAUNCH_MAP: Record<string, string> = {
   snip: 'ms-screenclip:',
   screenshot: 'ms-screenclip:',
 };
+
+const WEB_SITE_LAUNCH_MAP: Record<string, string> = {
+  youtube: 'https://www.youtube.com',
+  'youtube music': 'https://music.youtube.com',
+  gmail: 'https://mail.google.com',
+  github: 'https://github.com',
+  reddit: 'https://www.reddit.com',
+  netflix: 'https://www.netflix.com',
+  twitch: 'https://www.twitch.tv',
+  amazon: 'https://www.amazon.com',
+  'google calendar': 'https://calendar.google.com',
+  'google drive': 'https://drive.google.com',
+};
+
+/**
+ * Controls Windows-LOCAL notification toasts & notification sounds (strictly on this PC;
+ * never modifies cloud/account status such as Discord Do Not Disturb so Android stays unaffected).
+ */
+export async function controlWindowsNotifications(
+  rawSpec: string
+): Promise<{ ok: boolean; message: string }> {
+  const spec = String(rawSpec || '').trim().toLowerCase();
+  const isEnable = /\b(enable|unmute|turn on|allow|restore|resume|on)\b/.test(spec) && !/\b(disable|mute|off|silence|quiet)\b/.test(spec);
+  const soundsOnly = /\bsounds?\b/.test(spec) && !/\ball\b/.test(spec);
+  // Optional per-app target: "mute_app:discord" or "unmute_app:discord"
+  const appMatch = spec.match(/^(?:mute|unmute|disable|enable)_app:(.+)$/i);
+  const targetApp = appMatch ? appMatch[1].trim() : '';
+
+  try {
+    if (targetApp) {
+      const safeQ = targetApp.replace(/['"`$;&|<>]/g, '');
+      const val = isEnable ? 1 : 0;
+      const ps = `
+$root = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings'
+$matched = @()
+if (Test-Path $root) {
+  Get-ChildItem $root -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match [regex]::Escape('${safeQ}') } | ForEach-Object {
+    Set-ItemProperty -Path $_.PSPath -Name Enabled -Value ${val} -Type DWord -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $_.PSPath -Name SoundFile -Value $(if (${val} -eq 0) { '' } else { 'ms-winsoundevent:Notification.Default' }) -ErrorAction SilentlyContinue
+    $matched += $_.PSChildName
+  }
+}
+$matched -join '|'
+`.trim();
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        windowsHide: true,
+        timeout: 4500,
+      });
+      const found = stdout.trim().split('|').filter(Boolean);
+      // Also mute/unmute the app's WASAPI audio session so in-app chimes (like Discord's own sound engine!) go silent immediately
+      const audioRes = await uiaWorker.controlAppAudio(safeQ, { mute: !isEnable }).catch(() => ({ ok: false, matched: [] as string[], sessions: [] as string[] }));
+      const didAudio = audioRes.matched.length > 0;
+      const verb = isEnable ? 'Re-enabled' : 'Silenced';
+      if (didAudio && found.length) {
+        return {
+          ok: true,
+          message: `${verb} ${targetApp}'s audio and Windows notifications on this PC (your phone notifications remain unaffected).`,
+        };
+      }
+      if (didAudio) {
+        return {
+          ok: true,
+          message: `${verb} ${audioRes.matched.join(', ')} in the Windows Volume Mixer on this PC (your phone notifications remain unaffected).`,
+        };
+      }
+      if (found.length) {
+        return {
+          ok: true,
+          message: `${verb} Windows notifications for ${targetApp} on this PC (your phone notifications remain unaffected).`,
+        };
+      }
+      return {
+        ok: false,
+        message: `Could not find an active audio session or Windows notification entry for "${targetApp}" on this PC.`,
+      };
+    }
+
+    const val = isEnable ? 1 : 0;
+    const ps = soundsOnly
+      ? `
+$p = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings'
+if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
+Set-ItemProperty -Path $p -Name NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND -Value ${val} -Type DWord
+'ok'
+`.trim()
+      : `
+$p1 = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications'
+if (-not (Test-Path $p1)) { New-Item -Path $p1 -Force | Out-Null }
+Set-ItemProperty -Path $p1 -Name ToastEnabled -Value ${val} -Type DWord
+$p2 = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings'
+if (-not (Test-Path $p2)) { New-Item -Path $p2 -Force | Out-Null }
+Set-ItemProperty -Path $p2 -Name NOC_GLOBAL_SETTING_TOASTS_ENABLED -Value ${val} -Type DWord
+Set-ItemProperty -Path $p2 -Name NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND -Value ${val} -Type DWord
+'ok'
+`.trim();
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      windowsHide: true,
+      timeout: 4500,
+    });
+    if (soundsOnly) {
+      return {
+        ok: true,
+        message: isEnable
+          ? 'Re-enabled Windows notification sounds on this PC.'
+          : 'Disabled Windows notification sounds on this PC (your Android notifications remain untouched).',
+      };
+    }
+    return {
+      ok: true,
+      message: isEnable
+        ? 'Re-enabled Windows notifications and sounds on this PC.'
+        : 'Disabled Windows notifications and sounds on this PC (your Android notifications remain untouched).',
+    };
+  } catch (err) {
+    return { ok: false, message: `Could not update Windows notifications: ${String((err as Error)?.message || err)}` };
+  }
+}
 
 async function sendAltCombo(vkCode: number): Promise<void> {
   await uiaWorker.sendModifierCombo(0x12, vkCode);
@@ -292,8 +427,8 @@ async function resolveSpotifyUri(query: string): Promise<{ uri: string; resolved
 }
 
 /**
- * Uses lightweight Windows UIAutomation (~400ms, $0) to click the main green Play button inside
- * the Spotify desktop window once the artist/track page loads.
+ * Uses Windows UIAutomation + direct Win32 coordinate click (~1-8s cold-start resilient, $0)
+ * to restore/focus Spotify and click the green Play button reliably (Chromium's InvokePattern can no-op).
  */
 async function clickSpotifyPlayButton(): Promise<boolean> {
   try {
@@ -308,21 +443,25 @@ public class SpClick {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   public static void ClickAt(int x, int y) {
     PT prev; GetCursorPos(out prev);
     SetCursorPos(x, y);
-    System.Threading.Thread.Sleep(35);
+    System.Threading.Thread.Sleep(45);
     mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(25);
     mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
-    System.Threading.Thread.Sleep(35);
+    System.Threading.Thread.Sleep(45);
     SetCursorPos(prev.X, prev.Y);
   }
 }
 "@
-for ($try = 0; $try -lt 6; $try++) {
+for ($try = 0; $try -lt 12; $try++) {
   $sp = Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
   if ($sp) {
+    [void][SpClick]::ShowWindow($sp.MainWindowHandle, 9)
     [void][SpClick]::SetForegroundWindow($sp.MainWindowHandle)
+    Start-Sleep -Milliseconds 120
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($sp.MainWindowHandle)
     $winRect = $root.Current.BoundingRectangle
     $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
@@ -330,15 +469,21 @@ for ($try = 0; $try -lt 6; $try++) {
     $best = $null
     foreach ($b in $btns) {
       $name = $b.Current.Name
-      if ($name -and $name -match '^Play(\\s|$)' -and $name -notmatch 'Play Queue|Playing View|Play on') {
+      if ($name -and $name -match '^Play(\\s|$)' -and $name -notmatch 'Play Queue|Playing View|Play on|Player') {
         $rect = $b.Current.BoundingRectangle
-        if ($rect.Width -gt 20 -and $rect.Top -gt 80 -and $rect.Bottom -lt ($winRect.Bottom - 105)) {
+        if ($rect.Width -ge 28 -and $rect.Height -ge 28 -and $rect.Top -gt ($winRect.Top + 75) -and $rect.Bottom -lt ($winRect.Bottom - 95)) {
           $best = $b
           break
         }
       }
     }
     if ($best) {
+      $r = $best.Current.BoundingRectangle
+      if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Left)) {
+        [SpClick]::ClickAt([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height / 2))
+        Write-Output ("PLAY_CLICKED:" + $best.Current.Name)
+        exit 0
+      }
       $pat = $null
       if ($best.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
         try {
@@ -346,12 +491,6 @@ for ($try = 0; $try -lt 6; $try++) {
           Write-Output ("PLAY_CLICKED:" + $best.Current.Name)
           exit 0
         } catch {}
-      }
-      $r = $best.Current.BoundingRectangle
-      if ($r.Width -gt 0 -and $r.Height -gt 0) {
-        [SpClick]::ClickAt([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height / 2))
-        Write-Output ("PLAY_CLICKED:" + $best.Current.Name)
-        exit 0
       }
     }
   }
@@ -363,7 +502,7 @@ Write-Output "PLAY_NOT_FOUND"
     const { stdout } = await execFileAsync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { windowsHide: true, timeout: 8500 }
+      { windowsHide: true, timeout: 14000 }
     );
     return stdout.includes('PLAY_CLICKED:');
   } catch {
@@ -434,27 +573,28 @@ async function playMusicFast(rawValue: string): Promise<{ ok: boolean; message: 
   }
 
   if (service === 'spotify') {
+    const isLikedSongs = /^(?:my\s+)?liked\s+songs?$/i.test(query);
     const [{ uri: targetUri }, running] = await Promise.all([
-      resolveSpotifyUri(query),
+      isLikedSongs ? Promise.resolve({ uri: 'spotify:collection:tracks' }) : resolveSpotifyUri(query),
       isSpotifyRunning(),
     ]);
 
     const spotifyExe = path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe');
     if (!running && fs.existsSync(spotifyExe)) {
       spawn(spotifyExe, [], { detached: true, stdio: 'ignore' }).unref();
-      await new Promise((r) => setTimeout(r, 2400));
+      await new Promise((r) => setTimeout(r, 3200));
     }
 
     // Use Windows protocol handler (spotify:artist:... / spotify:track:...) which Spotify desktop reliably navigates to!
     await shell.openExternal(targetUri);
-    await new Promise((r) => setTimeout(r, 1400));
+    await new Promise((r) => setTimeout(r, 1600));
     const started = await clickSpotifyPlayButton();
 
     return {
       ok: true,
       message: started
         ? `Opened "${query}" in Spotify and started playing!`
-        : `Opened "${query}" in Spotify (${targetUri}).`,
+        : `Opened "${query}" in Spotify.`,
     };
   }
 
@@ -496,6 +636,64 @@ export async function runQuickSystemAction(
     case 'volume_mute':
       await sendVirtualKey(0xad, 1); // VK_VOLUME_MUTE
       return { ok: true, message: 'Toggled system audio mute.' };
+    case 'volume_mute_on': {
+      const res = await uiaWorker.setMasterMute(true);
+      return res.ok
+        ? { ok: true, message: 'Muted system audio.' }
+        : { ok: false, message: res.error || 'Could not mute system audio.' };
+    }
+    case 'volume_mute_off': {
+      const res = await uiaWorker.setMasterMute(false);
+      return res.ok
+        ? { ok: true, message: 'Unmuted system audio.' }
+        : { ok: false, message: res.error || 'Could not unmute system audio.' };
+    }
+    case 'mute_app': {
+      const targetApp = String(value || '').trim();
+      if (!targetApp) return { ok: false, message: 'Specify an app name to mute.' };
+      const res = await uiaWorker.controlAppAudio(targetApp, { mute: true });
+      if (res.matched.length) {
+        return { ok: true, message: `Muted ${res.matched.join(', ')} in the Windows Volume Mixer (other PC apps and your phone remain unaffected).` };
+      }
+      return {
+        ok: false,
+        message: `No active Windows audio session matched "${targetApp}".${res.sessions.length ? ` Active audio apps: ${res.sessions.slice(0, 6).join(', ')}` : ''}`,
+      };
+    }
+    case 'unmute_app': {
+      const targetApp = String(value || '').trim();
+      if (!targetApp) return { ok: false, message: 'Specify an app name to unmute.' };
+      const res = await uiaWorker.controlAppAudio(targetApp, { mute: false });
+      if (res.matched.length) {
+        return { ok: true, message: `Unmuted ${res.matched.join(', ')} in the Windows Volume Mixer.` };
+      }
+      return {
+        ok: false,
+        message: `No active Windows audio session matched "${targetApp}".`,
+      };
+    }
+    case 'set_app_volume': {
+      const raw = String(value || '').trim();
+      const [appPart, pctPart] = raw.includes('|') ? raw.split('|') : [raw, '50'];
+      const targetApp = (appPart || '').trim();
+      const pct = Math.max(0, Math.min(100, Math.round(Number(pctPart) || 50)));
+      if (!targetApp) return { ok: false, message: 'Specify app|percent (e.g., spotify|40).' };
+      const res = await uiaWorker.controlAppAudio(targetApp, { volumePct: pct });
+      if (res.matched.length) {
+        return { ok: true, message: `Set ${res.matched.join(', ')} volume to ${pct}% in Windows Volume Mixer.` };
+      }
+      return { ok: false, message: `No active Windows audio session matched "${targetApp}".` };
+    }
+    case 'windows_notifications':
+      return controlWindowsNotifications(String(value || 'disable'));
+    case 'close_app': {
+      const targetApp = String(value || '').trim();
+      if (!targetApp) return { ok: false, message: 'Specify an app name to close.' };
+      const res = await uiaWorker.closeApp(targetApp, false);
+      return res.ok
+        ? { ok: true, message: `Closed ${res.names.join(', ') || targetApp}.` }
+        : { ok: false, message: `No open window matched "${targetApp}".` };
+    }
     case 'set_volume': {
       const pct = Math.max(0, Math.min(100, Math.round(Number(value) || 50)));
       const res = await uiaWorker.setMasterVolumePercent(pct);
@@ -584,6 +782,14 @@ if ($next -eq 0) { 'dark' } else { 'light' }
       const rawName = String(value || '').trim();
       const key = rawName.toLowerCase();
       if (!key) return { ok: false, message: 'No app name provided to launch.' };
+      // Safety guard: never execute downloaded files from MrHandy-Inbox or arbitrary remote script paths
+      if (/[\\/]MrHandy-(?:Inbox|Outbox)[\\/]/i.test(rawName) || /\.(?:bat|cmd|ps1|vbs|js|jse|wsf|scr|hta|msi|pif)$/i.test(rawName)) {
+        return { ok: false, message: 'Refused to execute downloaded or script file via launch_app.' };
+      }
+      if (WEB_SITE_LAUNCH_MAP[key]) {
+        await shell.openExternal(WEB_SITE_LAUNCH_MAP[key]);
+        return { ok: true, message: `Opened ${rawName}.` };
+      }
       if (key === 'spotify') {
         const spotifyExe = path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe');
         if (fs.existsSync(spotifyExe)) {
@@ -659,21 +865,28 @@ export interface FastPathContext {
   runAiStep?: (prompt: string) => Promise<string>;
 }
 
-function parseTimerDurationSeconds(text: string): { seconds: number; label: string } | null {
-  const m = text.match(
-    /(?:(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b)?\s*(?:(?:and\s+)?(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b)?\s*(?:(?:and\s+)?(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)\b)?/i
-  );
-  if (!m) return null;
-  const hrs = m[1] ? Number(m[1]) : 0;
-  const mins = m[2] ? Number(m[2]) : 0;
-  const secs = m[3] ? Number(m[3]) : 0;
-  const total = Math.round(hrs * 3600 + mins * 60 + secs);
-  if (!total || total < 5) return null;
+export function parseTimerDurationSeconds(text: string): { seconds: number; label: string } | null {
+  const re = /(\d+(?:\.\d+)?)[\s-]*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi;
+  let totalSec = 0;
+  let matchCount = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const val = Number(match[1]);
+    if (!Number.isFinite(val) || val <= 0) continue;
+    const unit = match[2].toLowerCase();
+    if (unit.startsWith('h')) totalSec += val * 3600;
+    else if (unit.startsWith('m')) totalSec += val * 60;
+    else totalSec += val;
+    matchCount += 1;
+  }
+  const total = Math.round(totalSec);
+  if (!matchCount || !total || total < 5) return null;
   const stripped = text
-    .replace(/\b(?:set|start|create|add|remind me in|for|a|an|timer|alarm|countdown|called|named|to)\b/gi, ' ')
-    .replace(/\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi, ' ')
+    .replace(/\bremind\s+me\s+in\b/gi, ' ')
+    .replace(/\b\d+(?:\.\d+)?[\s-]*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi, ' ')
+    .replace(/\b(?:set|start|create|add|snooze|extend|please|can|could|you|for|a|an|my|the|in|timer|alarm|countdown|called|named|to|on)\b/gi, ' ')
     .replace(/\band\b/gi, ' ')
-    .replace(/[.!?,]+/g, ' ')
+    .replace(/[.!?,:-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return { seconds: total, label: stripped ? stripped.slice(0, 42) : 'Timer' };
@@ -710,6 +923,7 @@ export async function tryInstantFastPath(
     });
     if (matched && matched.steps.length) {
       const results: string[] = [];
+      const skipped: string[] = [];
       for (const step of matched.steps.slice(0, 8)) {
         const st = String(step || '').trim();
         if (!st) continue;
@@ -721,35 +935,42 @@ export async function tryInstantFastPath(
           await new Promise((r) => setTimeout(r, ms));
           continue;
         }
-        if (/^ask:\s*/i.test(st) && ctx.runAiStep) {
+        if (/^ask:\s*/i.test(st)) {
           const aiQ = st.replace(/^ask:\s*/i, '').trim();
-          if (aiQ) {
+          if (aiQ && ctx.runAiStep) {
             try {
               const ans = await ctx.runAiStep(aiQ);
               if (ans) results.push(ans.slice(0, 180));
             } catch {
-              // continue remaining routine steps
+              skipped.push(st);
             }
+          } else {
+            skipped.push(st);
           }
           continue;
         }
         if (/^open\s+https?:\/\//i.test(st)) {
           const url = st.replace(/^open\s+/i, '').trim();
           const r = await runQuickSystemAction('open_url', url);
-          results.push(r.message);
+          if (r.ok) results.push(r.message);
+          else skipped.push(st);
         } else {
           // Run sub-step with routines omitted to prevent infinite recursion
           const sub = await tryInstantFastPath(st, profile, updateProfile, {
             timerManager: ctx.timerManager,
           });
           if (sub.handled && sub.text) results.push(sub.text);
+          else skipped.push(st);
         }
       }
+      const skipNote = skipped.length ? ` [Skipped ${skipped.length}: ${skipped.slice(0, 2).join(', ')}]` : '';
       return {
         handled: true,
         text: results.length
-          ? `Engaged "${matched.name}", sir! (${results.slice(0, 4).join(' • ')})`
-          : `Engaged "${matched.name}", sir.`,
+          ? `Engaged "${matched.name}", sir! (${results.slice(0, 4).join(' • ')})${skipNote}`
+          : skipped.length
+            ? `Routine "${matched.name}" ran, but ${skipped.length} step(s) were skipped (${skipped.slice(0, 2).join(', ')}), sir.`
+            : `Engaged "${matched.name}", sir.`,
         source: `Routine • ${matched.name} ($0)`,
       };
     }
@@ -776,6 +997,18 @@ export async function tryInstantFastPath(
           : 'There were no matching active timers to cancel, sir.',
         source: 'Instant Timer ($0)',
       };
+    }
+    if (/\b(?:add|extend|snooze)\b/i.test(lower) && /\b(?:timer|alarm|countdown)\b/i.test(lower)) {
+      const parsed = parseTimerDurationSeconds(clean) || { seconds: 300, label: '' };
+      const targetLabel = parsed.label && parsed.label.toLowerCase() !== 'timer' ? parsed.label : undefined;
+      const extended = ctx.timerManager.extend(targetLabel, parsed.seconds);
+      if (extended) {
+        return {
+          handled: true,
+          text: `Extended your "${extended.label}" timer by ${formatDurationHuman(parsed.seconds)} — ${formatDurationHuman(extended.remainingSec)} remaining, sir.`,
+          source: 'Instant Timer ($0)',
+        };
+      }
     }
     if (/\b(timer|alarm|countdown|remind me in)\b/i.test(lower) && /\d/.test(lower)) {
       const parsed = parseTimerDurationSeconds(clean);
@@ -872,6 +1105,16 @@ export async function tryInstantFastPath(
     };
   }
 
+  // 2.5. Media Transport BEFORE Play Music so "play the next song" / "play it again" never searches Spotify!
+  if (/^(?:(?:please\s+)?(?:play\s+)?(?:the\s+)?next\s+(?:song|track)|skip(?:\s+this)?(?:\s+song|\s+track)?)$/i.test(lower)) {
+    const res = await runQuickSystemAction('media_next');
+    return { handled: true, text: `Skipped ahead, sir.`, source: 'Instant Media ($0)' };
+  }
+  if (/^(?:(?:please\s+)?(?:play\s+)?(?:the\s+)?(?:previous|last)\s+(?:song|track)|go\s+back\s+a\s+song|play\s+(?:it|this(?:\s+song)?)\s+again|replay(?:\s+this(?:\s+song)?)?)$/i.test(lower)) {
+    const res = await runQuickSystemAction('media_prev');
+    return { handled: true, text: `Back to the previous track, sir.`, source: 'Instant Media ($0)' };
+  }
+
   // 3. Play Music (<1.2s)
   const playMatch = clean.match(
     /^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?play\s+(?:me\s+)?(?:some\s+|a\s+song\s+by\s+|songs\s+by\s+|music\s+by\s+|the\s+song\s+)?(.+?)(?:\s+on\s+(spotify|youtube music|youtube|apple music|amazon music))?[.!?]*$/i
@@ -880,7 +1123,7 @@ export async function tryInstantFastPath(
     const target = playMatch[1].trim();
     const explicitSvc = playMatch[2] ? normalizeMusicService(playMatch[2]) : '';
     const isNonMusic =
-      /^(a game|games|chess|blackjack|trivia|tic tac toe|around|nice|dead|video|pause|resume)$/i.test(
+      /^(a game|games|chess|blackjack|trivia|tic tac toe|around|nice|dead|video|pause|resume|(?:the\s+)?next\s+(?:song|track)|(?:the\s+)?previous\s+(?:song|track)|it\s+again)$/i.test(
         target
       ) || target.length < 2;
     if (!isNonMusic) {
@@ -912,8 +1155,16 @@ export async function tryInstantFastPath(
     /\b(weather|temperature|forecast|how hot is it|how cold is it|is it raining)\b/i.test(lower) &&
     lower.length < 80
   ) {
-    const cityMatch = clean.match(/\b(?:in|for|at)\s+([a-zA-Z0-9\s,.-]{2,42}?)(?:\s+(?:right now|today|tonight|now))?[.!?]*$/i);
-    const loc = cityMatch ? cityMatch[1].trim() : (profile.location || '').trim();
+    const cityMatch = clean.match(
+      /\b(?:in|for|at)\s+([a-zA-Z0-9\s,.-]{2,42}?)(?:\s+(?:right now|today|tonight|tomorrow|this week|this weekend|hourly|now|over the next.*|for the next.*))?[.!?]*$/i
+    );
+    const rawCity = cityMatch
+      ? cityMatch[1]
+          .replace(/\b(?:tomorrow|today|tonight|this week|this weekend|hourly|right now|now)\b/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : '';
+    const loc = rawCity || (profile.location || '').trim();
     if (!loc) {
       pendingWeatherAsk = Date.now();
       return {
@@ -942,6 +1193,54 @@ export async function tryInstantFastPath(
     };
   }
 
+  // 5.5. Per-App Windows Audio Mixer & PC-Only Windows Notification Controls (<100ms, $0)
+  const appNotifMatch = lower.match(
+    /^(?:(?:please|can you|could you)\s+)?(mute|silence|disable|turn off|unmute|enable|turn on)\s+([a-z0-9 ._-]{2,28}?)(?:'s)?\s+(?:notification\s+)?(?:notifications?|sounds?|chimes?|alerts?)(?:\s+on\s+(?:my\s+|the\s+)?(?:pc|computer|windows))?$/i
+  );
+  if (appNotifMatch && !/^(?:windows|my|all|the|pc|system|computer)$/i.test(appNotifMatch[2].trim())) {
+    const verb = appNotifMatch[1].toLowerCase();
+    const targetApp = appNotifMatch[2].trim();
+    const enable = /^(?:unmute|enable|turn on)$/.test(verb);
+    const res = await runQuickSystemAction('windows_notifications', `${enable ? 'enable' : 'mute'}_app:${targetApp}`);
+    return { handled: true, text: res.message, source: 'Instant Windows Audio/Notif ($0)' };
+  }
+  const winNotifMatch = lower.match(
+    /^(?:(?:please|can you|could you)\s+)?(mute|silence|disable|turn off|unmute|enable|turn on)\s+(?:all\s+)?(?:windows\s+|pc\s+|computer\s+|desktop\s+)?(notification\s+sounds?|notifications?)(?:\s+on\s+(?:my\s+|the\s+)?(?:pc|computer|windows))?$/i
+  );
+  if (winNotifMatch) {
+    const verb = winNotifMatch[1].toLowerCase();
+    const kind = winNotifMatch[2].toLowerCase();
+    const enable = /^(?:unmute|enable|turn on)$/.test(verb);
+    const spec = `${enable ? 'enable' : 'disable'}${kind.includes('sound') ? ' sounds' : ' all'}`;
+    const res = await runQuickSystemAction('windows_notifications', spec);
+    return { handled: true, text: res.message, source: 'Instant Windows Notifications ($0)' };
+  }
+  const appMuteMatch = lower.match(
+    /^(?:(?:please|can you|could you)\s+)?(mute|silence|unmute)\s+([a-z0-9._-]{2,28})(?:\s+(?:audio|sound|app|on\s+(?:my\s+|the\s+)?(?:pc|computer|windows)))?$/i
+  );
+  if (appMuteMatch && !/^(?:the|my|audio|volume|sound|pc|computer|system|all|microphone|mic)$/i.test(appMuteMatch[2].trim())) {
+    const enable = appMuteMatch[1].toLowerCase() === 'unmute';
+    const targetApp = appMuteMatch[2].trim();
+    const res = await runQuickSystemAction(enable ? 'unmute_app' : 'mute_app', targetApp);
+    return { handled: true, text: res.message, source: 'Instant Volume Mixer ($0)' };
+  }
+  const appVolMatch = lower.match(
+    /^(?:(?:please|can you)\s+)?(?:set|turn|change)\s+([a-z0-9._-]{2,28}?)(?:'s)?\s+volume\s+(?:down\s+|up\s+)?to\s+(\d{1,3})\s*%?$/i
+  );
+  if (appVolMatch && !/^(?:the|my|master|system|pc|computer)$/i.test(appVolMatch[1].trim())) {
+    const targetApp = appVolMatch[1].trim();
+    const pct = Math.max(0, Math.min(100, Number(appVolMatch[2])));
+    const res = await runQuickSystemAction('set_app_volume', `${targetApp}|${pct}`);
+    return { handled: true, text: res.message, source: 'Instant Volume Mixer ($0)' };
+  }
+  const closeAppMatch = lower.match(
+    /^(?:(?:please|can you)\s+)?(?:close|quit|exit)\s+(discord|spotify|firefox|chrome|edge|steam|notepad|calculator|calc|vs code|vscode|terminal|paint)(?:\s+on\s+(?:my\s+|the\s+)?(?:pc|computer))?$/i
+  );
+  if (closeAppMatch) {
+    const res = await runQuickSystemAction('close_app', closeAppMatch[1].trim());
+    return { handled: true, text: res.message, source: 'Instant Control ($0)' };
+  }
+
   // 6. Instant Volume, Brightness, Theme & Media Transport (<15ms via warm worker!)
   const volSetMatch = lower.match(/^(?:(?:set|turn|change)\s+)?(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$/i);
   if (volSetMatch) {
@@ -959,34 +1258,30 @@ export async function tryInstantFastPath(
     const res = await runQuickSystemAction('toggle_dark_mode');
     return { handled: true, text: `Right away, sir — ${res.message}`, source: 'Instant Control ($0)' };
   }
-  if (/^(?:(?:turn\s+)?(?:the\s+)?volume\s+up|turn\s+it\s+up|louder)$/i.test(lower)) {
+  if (/^(?:(?:turn\s+)?(?:the\s+)?volume\s+up|turn\s+up\s+(?:the\s+)?volume|turn\s+it\s+up|louder)$/i.test(lower)) {
     const res = await runQuickSystemAction('volume_up', '4');
     return { handled: true, text: `Done, sir — ${res.message}`, source: 'Instant Control ($0)' };
   }
-  if (/^(?:(?:turn\s+)?(?:the\s+)?volume\s+down|turn\s+it\s+down|quieter|softer)$/i.test(lower)) {
+  if (/^(?:(?:turn\s+)?(?:the\s+)?volume\s+down|turn\s+down\s+(?:the\s+)?volume|turn\s+it\s+down|quieter|softer)$/i.test(lower)) {
     const res = await runQuickSystemAction('volume_down', '4');
     return { handled: true, text: `Done, sir — ${res.message}`, source: 'Instant Control ($0)' };
   }
-  if (/^(?:mute|unmute|mute\s+(?:the\s+)?(?:audio|volume|sound))$/i.test(lower)) {
-    const res = await runQuickSystemAction('volume_mute');
+  if (/^(?:mute|mute\s+(?:the\s+)?(?:audio|volume|sound|pc|computer))$/i.test(lower)) {
+    const res = await runQuickSystemAction('volume_mute_on');
+    return { handled: true, text: `${res.message}`, source: 'Instant Control ($0)' };
+  }
+  if (/^(?:unmute|unmute\s+(?:the\s+)?(?:audio|volume|sound|pc|computer))$/i.test(lower)) {
+    const res = await runQuickSystemAction('volume_mute_off');
     return { handled: true, text: `${res.message}`, source: 'Instant Control ($0)' };
   }
   if (/^(?:pause|pause\s+(?:the\s+)?(?:music|video|playback)|resume\s+(?:the\s+)?(?:music|video|playback)|unpause)$/i.test(lower)) {
     const res = await runQuickSystemAction('media_play_pause');
     return { handled: true, text: `Right away, sir — ${res.message}`, source: 'Instant Media ($0)' };
   }
-  if (/^(?:next\s+(?:song|track)|skip(?:\s+this)?(?:\s+song|\s+track)?)$/i.test(lower)) {
-    const res = await runQuickSystemAction('media_next');
-    return { handled: true, text: `Skipped ahead, sir.`, source: 'Instant Media ($0)' };
-  }
-  if (/^(?:previous\s+(?:song|track)|last\s+(?:song|track)|go\s+back\s+a\s+song)$/i.test(lower)) {
-    const res = await runQuickSystemAction('media_prev');
-    return { handled: true, text: `Back to the previous track, sir.`, source: 'Instant Media ($0)' };
-  }
 
-  // 7. Instant App Launcher
+  // 7. Instant App & Website Launcher
   const openMatch = clean.match(
-    /^(?:(?:can|could)\s+you\s+)?(?:please\s+)?(?:open|launch|start)\s+(spotify|firefox|chrome|edge|steam|discord|notepad|calculator|calc|explorer|file explorer|task manager|terminal|vs code|vscode|paint|screenshot)[.!?]*$/i
+    /^(?:(?:can|could)\s+you\s+)?(?:please\s+)?(?:open|launch|start)\s+(spotify|firefox|chrome|edge|steam|discord|notepad|calculator|calc|explorer|file explorer|task manager|terminal|vs code|vscode|paint|screenshot|youtube music|youtube|gmail|github|reddit|netflix|twitch|amazon|google calendar|google drive)[.!?]*$/i
   );
   if (openMatch) {
     const appName = openMatch[1].trim();

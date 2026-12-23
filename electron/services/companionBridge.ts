@@ -34,10 +34,16 @@ import {
   SharedFileTransferItem,
 } from './sharedProtocol';
 import { TimerManager } from './timerManager';
+import { uiaWorker } from './uiaEngine';
 import { WarRoomCardKind, WarRoomManager } from './warRoomManager';
 
 const MAX_BODY_BYTES = 26 * 1024 * 1024; // 26 MB (supports ~18 MB file transfers + voice/images)
 const PAIRING_TTL_MS = 10 * 60 * 1000;
+const MAX_PAIR_ATTEMPTS = 5;
+const BLOCKED_UPLOAD_EXTS = new Set([
+  '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
+  '.scr', '.msi', '.msp', '.lnk', '.com', '.pif', '.jar', '.hta', '.dll', '.reg',
+]);
 const ALLOWED_REMOTE_PC_ACTIONS = new Set<QuickActionKind>([
   'current_time',
   'now_playing',
@@ -45,7 +51,14 @@ const ALLOWED_REMOTE_PC_ACTIONS = new Set<QuickActionKind>([
   'volume_up',
   'volume_down',
   'volume_mute',
+  'volume_mute_on',
+  'volume_mute_off',
   'set_volume',
+  'mute_app',
+  'unmute_app',
+  'set_app_volume',
+  'windows_notifications',
+  'close_app',
   'set_brightness',
   'toggle_dark_mode',
   'media_play_pause',
@@ -191,6 +204,7 @@ export class CompanionBridgeServer extends EventEmitter {
 
   private activePairingCode = '';
   private pairingExpiresAt = 0;
+  private pairingFailedAttempts = 0;
   private activeQrPayload = '';
   private activeQrDataUrl = '';
 
@@ -198,6 +212,7 @@ export class CompanionBridgeServer extends EventEmitter {
   private tunnelUrl = '';
   private tunnelError = '';
   private transferItems: SharedFileTransferItem[] = [];
+  private transfersPath: string;
   private inboxDir: string;
   private outboxDir: string;
 
@@ -213,10 +228,12 @@ export class CompanionBridgeServer extends EventEmitter {
     const dir = app.getPath('userData');
     fs.mkdirSync(dir, { recursive: true });
     this.filePath = path.join(dir, 'companion-bridge.json');
+    this.transfersPath = path.join(dir, 'companion-transfers.json');
     const dlRoot = path.join(os.homedir(), 'Downloads');
     this.inboxDir = path.join(dlRoot, 'MrHandy-Inbox');
     this.outboxDir = path.join(dlRoot, 'MrHandy-Outbox');
     this.load();
+    this.loadTransfers();
 
     // Forward live Mr. Handy state changes to all connected companion devices over WebSocket
     this.memoryStore.on('updated', () => {
@@ -257,6 +274,23 @@ export class CompanionBridgeServer extends EventEmitter {
 
   private save(): void {
     void atomicWriteFileAsync(this.filePath, JSON.stringify(this.state, null, 2));
+  }
+
+  private loadTransfers(): void {
+    try {
+      if (!fs.existsSync(this.transfersPath)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.transfersPath, 'utf8'));
+      if (!Array.isArray(parsed)) return;
+      this.transferItems = parsed
+        .filter((f) => f && typeof f.id === 'string' && typeof f.filename === 'string' && (!f.localPath || fs.existsSync(String(f.localPath))))
+        .slice(0, 30);
+    } catch {
+      this.transferItems = [];
+    }
+  }
+
+  private saveTransfers(): void {
+    void atomicWriteFileAsync(this.transfersPath, JSON.stringify(this.transferItems.slice(0, 30), null, 2));
   }
 
   getStatus() {
@@ -358,6 +392,7 @@ export class CompanionBridgeServer extends EventEmitter {
       };
       this.transferItems.unshift(item);
       this.transferItems = this.transferItems.slice(0, 30);
+      this.saveTransfers();
       this.activityLog.record({
         level: 'info',
         category: 'action',
@@ -441,6 +476,7 @@ export class CompanionBridgeServer extends EventEmitter {
     const code = String(crypto.randomInt(100000, 1000000));
     this.activePairingCode = code;
     this.pairingExpiresAt = Date.now() + PAIRING_TTL_MS;
+    this.pairingFailedAttempts = 0;
     await this.refreshPairingQr();
     const st = this.getStatus();
     this.emit('updated', st);
@@ -754,7 +790,9 @@ export class CompanionBridgeServer extends EventEmitter {
     const { lanIps, tailscaleIps } = getLocalNetworkIps();
     return {
       profile: this.memoryStore.getProfile(),
+      profileTimestamps: this.memoryStore.getProfileTimestamps(),
       memories: this.memoryStore.list(),
+      deletedIds: this.memoryStore.getDeletedIds(),
       routines: s.voiceRoutines || [],
       config: this.buildSharedConfig(),
       timers: this.timerManager.list(),
@@ -914,13 +952,24 @@ export class CompanionBridgeServer extends EventEmitter {
         const expectedBuf = Buffer.from(this.activePairingCode, 'utf8');
         const actualBuf = Buffer.from(submittedCode, 'utf8');
         if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
-          sendJson(res, 401, { ok: false, error: 'Invalid pairing code.' });
+          this.pairingFailedAttempts += 1;
+          if (this.pairingFailedAttempts >= MAX_PAIR_ATTEMPTS) {
+            this.activePairingCode = '';
+            this.pairingExpiresAt = 0;
+            this.activeQrPayload = '';
+            this.activeQrDataUrl = '';
+            this.emit('updated', this.getStatus());
+            sendJson(res, 429, { ok: false, error: 'Too many failed pairing attempts — pairing code invalidated. Generate a fresh code on Windows.' });
+            return;
+          }
+          sendJson(res, 401, { ok: false, error: `Invalid pairing code (${MAX_PAIR_ATTEMPTS - this.pairingFailedAttempts} attempts remaining).` });
           return;
         }
 
         // Single-use code: clear immediately upon successful pairing
         this.activePairingCode = '';
         this.pairingExpiresAt = 0;
+        this.pairingFailedAttempts = 0;
         this.activeQrPayload = '';
         this.activeQrDataUrl = '';
 
@@ -989,7 +1038,9 @@ export class CompanionBridgeServer extends EventEmitter {
           const body = await readJsonBody(req);
           const merged = this.memoryStore.mergeFromRemote({
             profile: body.profile as Record<string, string> | undefined,
+            profileTimestamps: body.profileTimestamps as Record<string, number> | undefined,
             memories: body.memories as Array<Record<string, unknown>> | undefined,
+            deletedIds: body.deletedIds as Record<string, number> | undefined,
           });
           if (Array.isArray(body.chatHistory) && body.chatHistory.length > 0) {
             const mergedChat = this.settingsStore.mergeRemoteHistory(
@@ -1041,6 +1092,11 @@ export class CompanionBridgeServer extends EventEmitter {
       if (method === 'POST' && pathname === '/api/v1/files/upload') {
         const body = await readJsonBody(req);
         const filename = sanitizeFilename(String(body.filename || 'upload.bin'));
+        const ext = path.extname(filename).toLowerCase();
+        if (BLOCKED_UPLOAD_EXTS.has(ext)) {
+          sendJson(res, 400, { ok: false, error: `Uploading executable/script files (${ext}) is blocked for safety.` });
+          return;
+        }
         const mimeType = String(body.mimeType || 'application/octet-stream').slice(0, 120);
         const dataBase64 = String(body.dataBase64 || '');
         if (!dataBase64) {
@@ -1068,6 +1124,7 @@ export class CompanionBridgeServer extends EventEmitter {
         };
         this.transferItems.unshift(item);
         this.transferItems = this.transferItems.slice(0, 30);
+        this.saveTransfers();
         this.activityLog.record({
           level: 'info',
           category: 'action',
@@ -1182,7 +1239,14 @@ export class CompanionBridgeServer extends EventEmitter {
             trig,
             this.memoryStore.getProfile(),
             (p) => this.memoryStore.updateProfile(p),
-            { timerManager: this.timerManager, routines: this.settingsStore.getRaw().voiceRoutines }
+            {
+              timerManager: this.timerManager,
+              routines: this.settingsStore.getRaw().voiceRoutines,
+              runAiStep: async (aiPrompt: string) => {
+                const aiReply = await this.handleRemoteChat(device, { prompt: aiPrompt, provider: 'auto' });
+                return aiReply.text || '';
+              },
+            }
           );
           sendJson(res, 200, { ok: fast.handled, message: fast.text || `No routine matched "${trig}".` });
           return;
@@ -1265,6 +1329,321 @@ export class CompanionBridgeServer extends EventEmitter {
     }
   }
 
+  private async executeRemotePcTool(
+    device: PairedDeviceRecord,
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    try {
+      switch (name) {
+        case 'pc_mute_app': {
+          const appName = String(args.app || '').trim();
+          const mute = args.mute !== false;
+          const res = await runQuickSystemAction(mute ? 'mute_app' : 'unmute_app', appName);
+          this.activityLog.record({
+            level: res.ok ? 'info' : 'warn',
+            category: 'action',
+            source: `Companion (${device.name})`,
+            summary: `PC ${mute ? 'mute_app' : 'unmute_app'} "${appName}": ${res.message}`,
+          });
+          return res;
+        }
+        case 'pc_set_app_volume': {
+          const appName = String(args.app || '').trim();
+          const pct = Math.max(0, Math.min(100, Math.round(Number(args.percent ?? 50))));
+          const res = await runQuickSystemAction('set_app_volume', `${appName}|${pct}`);
+          return res;
+        }
+        case 'pc_list_audio_apps': {
+          const res = await uiaWorker.controlAppAudio('', {});
+          return { ok: true, sessions: res.sessions };
+        }
+        case 'pc_windows_notifications': {
+          const mode = String(args.mode || 'disable_all').toLowerCase();
+          const appName = String(args.app || '').trim();
+          let spec = 'disable all';
+          if (appName && (mode.includes('mute') || mode.includes('disable'))) spec = `mute_app:${appName}`;
+          else if (appName && (mode.includes('unmute') || mode.includes('enable'))) spec = `enable_app:${appName}`;
+          else if (mode === 'disable_sounds') spec = 'disable sounds';
+          else if (mode === 'enable_sounds') spec = 'enable sounds';
+          else if (mode === 'enable_all') spec = 'enable all';
+          const res = await runQuickSystemAction('windows_notifications', spec);
+          this.activityLog.record({
+            level: res.ok ? 'info' : 'warn',
+            category: 'action',
+            source: `Companion (${device.name})`,
+            summary: `PC notifications (${spec}): ${res.message}`,
+          });
+          return res;
+        }
+        case 'pc_quick_action': {
+          const action = String(args.action || '') as QuickActionKind;
+          if (!ALLOWED_REMOTE_PC_ACTIONS.has(action)) {
+            return { ok: false, error: `Action "${action}" is not allowed.` };
+          }
+          const res = await runQuickSystemAction(action, args.value !== undefined ? String(args.value) : undefined);
+          this.activityLog.record({
+            level: res.ok ? 'info' : 'warn',
+            category: 'action',
+            source: `Companion (${device.name})`,
+            summary: `PC ${action}: ${res.message}`,
+          });
+          return res;
+        }
+        case 'pc_list_windows': {
+          const wins = await uiaWorker.listVisibleWindows();
+          return { ok: true, count: wins.length, windows: wins };
+        }
+        case 'pc_focus_window': {
+          return await uiaWorker.focusWindow(String(args.query || ''));
+        }
+        case 'pc_close_app': {
+          const res = await runQuickSystemAction('close_app', String(args.app || ''));
+          return res;
+        }
+        case 'pc_timer': {
+          const act = String(args.action || 'list').toLowerCase();
+          if (act === 'set') {
+            const added = this.timerManager.add(Math.max(5, Number(args.seconds || 60)), String(args.label || 'Timer'));
+            return { ok: true, timer: added };
+          }
+          if (act === 'extend') {
+            const ext = this.timerManager.extend(args.label ? String(args.label) : undefined, Number(args.seconds || 300));
+            return ext ? { ok: true, timer: ext } : { ok: false, error: 'No matching active timer.' };
+          }
+          if (act === 'cancel') {
+            return { ok: true, ...this.timerManager.cancel(String(args.label || 'all')) };
+          }
+          return { ok: true, timers: this.timerManager.list() };
+        }
+        case 'pc_web_search': {
+          const gemKey = this.settingsStore.getGeminiApiKey();
+          const resWeb = await searchLiveWeb({ apiKey: gemKey || '', query: String(args.query || '') });
+          return { ok: true, answer: resWeb.answer, sources: resWeb.sources };
+        }
+        default:
+          return { ok: false, error: `Unknown PC tool: ${name}` };
+      }
+    } catch (err) {
+      return { ok: false, error: String((err as Error)?.message || err) };
+    }
+  }
+
+  private async runRemoteGeminiWithPcTools(
+    device: PairedDeviceRecord,
+    apiKey: string,
+    systemPrompt: string,
+    prompt: string,
+    history: Array<{ role: string; text: string }>,
+    imageBase64?: string
+  ): Promise<{ text: string; model: string; usedTools: boolean; latencyMs: number } | null> {
+    const t0 = Date.now();
+    const toolDecls = [
+      {
+        name: 'pc_mute_app',
+        description: 'Mute or unmute a specific running Windows app in the Windows Volume Mixer (e.g., Discord, Spotify, Chrome) strictly on this PC without affecting Android or other apps.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            app: { type: 'STRING', description: 'App/process name (e.g., Discord, Spotify, chrome, firefox)' },
+            mute: { type: 'BOOLEAN', description: 'true to mute, false to unmute' },
+          },
+          required: ['app'],
+        },
+      },
+      {
+        name: 'pc_set_app_volume',
+        description: 'Set the Windows Volume Mixer volume percentage (0-100) for a specific running app.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            app: { type: 'STRING', description: 'App/process name' },
+            percent: { type: 'NUMBER', description: 'Volume 0-100' },
+          },
+          required: ['app', 'percent'],
+        },
+      },
+      {
+        name: 'pc_list_audio_apps',
+        description: 'List all apps currently registered in the Windows Volume Mixer with their volume % and mute status.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'pc_windows_notifications',
+        description: 'Disable or enable Windows notification sounds or all Windows toast notifications strictly on this PC (globally or for a specific app like Discord). NEVER tell the user to set account-wide Discord Do Not Disturb.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            mode: { type: 'STRING', description: 'disable_all | enable_all | disable_sounds | enable_sounds | mute_app | unmute_app' },
+            app: { type: 'STRING', description: 'Optional specific app name when mode is mute_app or unmute_app' },
+          },
+          required: ['mode'],
+        },
+      },
+      {
+        name: 'pc_quick_action',
+        description: 'Execute a Windows PC system action: volume_up, volume_down, set_volume, volume_mute_on, volume_mute_off, set_brightness, media_play_pause, media_next, media_prev, play_music (value="spotify|Artist"), now_playing, launch_app, open_url, system_vitals, toggle_dark_mode, show_desktop, minimize_window, maximize_window, lock_pc.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: { type: 'STRING', description: 'QuickActionKind name' },
+            value: { type: 'STRING', description: 'Optional action parameter' },
+          },
+          required: ['action'],
+        },
+      },
+      {
+        name: 'pc_list_windows',
+        description: 'List currently open visible Windows applications and window titles on the PC.',
+        parameters: { type: 'OBJECT', properties: {} },
+      },
+      {
+        name: 'pc_focus_window',
+        description: 'Restore and bring an open PC window to the foreground by app name or title.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { query: { type: 'STRING', description: 'App or window title fragment' } },
+          required: ['query'],
+        },
+      },
+      {
+        name: 'pc_close_app',
+        description: 'Gracefully close an open Windows application by name (e.g., Discord, Spotify, Notepad).',
+        parameters: {
+          type: 'OBJECT',
+          properties: { app: { type: 'STRING', description: 'App/process name' } },
+          required: ['app'],
+        },
+      },
+      {
+        name: 'pc_timer',
+        description: 'Create, extend, cancel, or list countdown timers on the Home PC.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: { type: 'STRING', description: 'set | extend | cancel | list' },
+            seconds: { type: 'NUMBER', description: 'Duration in seconds for set/extend' },
+            label: { type: 'STRING', description: 'Optional timer label' },
+          },
+          required: ['action'],
+        },
+      },
+      {
+        name: 'pc_web_search',
+        description: 'Search the live web using Google Search grounding from the Home PC.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { query: { type: 'STRING', description: 'Search query' } },
+          required: ['query'],
+        },
+      },
+    ];
+
+    const pcToolGuidance =
+      '\n[PC Control Rules: You have live Windows PC tools right here! When the user asks to silence/mute an app (like Discord), disable PC notifications/sounds, adjust volume, play media, check windows, or control the PC, ALWAYS call the appropriate pc_* tool directly instead of telling them how to click settings manually. NEVER suggest account-wide Discord Do Not Disturb because that would silence their Android phone too — always silence locally on Windows using pc_mute_app or pc_windows_notifications!]';
+
+    const contents: Array<Record<string, unknown>> = [];
+    for (const h of history.slice(-6)) {
+      if (h.role === 'user' || h.role === 'assistant') {
+        contents.push({
+          role: h.role === 'user' ? 'user' : 'model',
+          parts: [{ text: String(h.text || '') }],
+        });
+      }
+    }
+    const userParts: Array<Record<string, unknown>> = [{ text: prompt }];
+    if (imageBase64) {
+      userParts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64.replace(/^data:image\/\w+;base64,/, '') } });
+    }
+    contents.push({ role: 'user', parts: userParts });
+
+    const candidates = ['gemini-3.8-flash', 'gemini-4-neon', 'gemini-3.5-flash-lite'];
+    let usedTools = false;
+
+    for (const model of candidates) {
+      const working = JSON.parse(JSON.stringify(contents)) as Array<Record<string, unknown>>;
+      let failed = false;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+      for (let step = 0; step < 5; step++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: `${systemPrompt}${pcToolGuidance}` }] },
+              contents: working,
+              tools: [{ functionDeclarations: toolDecls }],
+            }),
+            signal: AbortSignal.timeout(22_000),
+          });
+          if (!res.ok) {
+            failed = true;
+            break;
+          }
+          const data = (await res.json()) as {
+            candidates?: Array<{
+              content?: {
+                role?: string;
+                parts?: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }>;
+              };
+            }>;
+          };
+          const content = data.candidates?.[0]?.content;
+          const parts = content?.parts || [];
+          const calls = parts.filter((p) => p.functionCall).map((p) => p.functionCall!);
+          const texts = parts.filter((p) => typeof p.text === 'string').map((p) => p.text!);
+
+          if (!calls.length) {
+            const finalTxt = texts.join('\n').trim();
+            if (finalTxt) {
+              return { text: finalTxt, model, usedTools, latencyMs: Date.now() - t0 };
+            }
+            failed = true;
+            break;
+          }
+
+          usedTools = true;
+          working.push(content as Record<string, unknown>);
+          const respParts: Array<Record<string, unknown>> = [];
+          for (const fc of calls) {
+            const out = await this.executeRemotePcTool(device, fc.name, fc.args || {});
+            respParts.push({ functionResponse: { name: fc.name, response: out } });
+          }
+          working.push({ role: 'user', parts: respParts });
+        } catch {
+          failed = true;
+          break;
+        }
+      }
+
+      if (!failed && usedTools) {
+        // Guaranteed tool-free final synthesis turn so we never stall!
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: `${systemPrompt}\nSummarize the completed PC actions concisely in character.` }] },
+              contents: working,
+            }),
+            signal: AbortSignal.timeout(15_000),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            };
+            const txt = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+            if (txt) return { text: txt, model, usedTools: true, latencyMs: Date.now() - t0 };
+          }
+        } catch {
+          // fall through
+        }
+      }
+    }
+    return null;
+  }
+
   private async handleRemoteChat(
     device: PairedDeviceRecord,
     req: CompanionChatRequest
@@ -1275,13 +1654,24 @@ export class CompanionBridgeServer extends EventEmitter {
     const prompt = String(req.prompt || '').trim();
     const provider = req.provider || 'auto';
 
-    // Tier 0: Instant deterministic fast-path ($0, <300ms) for weather/time/timers/routines
+    // Tier 0: Instant deterministic fast-path ($0, <300ms) for weather/time/timers/routines/audio/notifications
     if (!req.clientTools?.length) {
       const fast = await tryInstantFastPath(
         prompt,
         this.memoryStore.getProfile(),
         (patch) => this.memoryStore.updateProfile(patch),
-        { timerManager: this.timerManager, routines: s.voiceRoutines }
+        {
+          timerManager: this.timerManager,
+          routines: s.voiceRoutines,
+          runAiStep: async (aiPrompt: string) => {
+            const gemKey = this.settingsStore.getGeminiApiKey();
+            if (gemKey) {
+              const t = await askGeminiTieredChat({ apiKey: gemKey, systemPrompt: s.customPersona, prompt: aiPrompt });
+              return t.answer;
+            }
+            return '';
+          },
+        }
       );
       if (fast.handled && fast.text) {
         return {
@@ -1304,6 +1694,33 @@ export class CompanionBridgeServer extends EventEmitter {
     // Option 1: Explicit or auto Local Windows LM Studio (Two-Tier Fast/Heavy Qwen $0)
     const extKey = this.settingsStore.getExternalApiKey();
     const gemKey = this.settingsStore.getGeminiApiKey();
+
+    // If device has PC control permission and prompt asks to control/inspect/silence something on Windows,
+    // use Gemini WITH live PC tools first so natural requests like "silence Discord on my PC" actually execute!
+    const looksLikePcAction =
+      device.permissions.pcControl &&
+      /\b(mute|unmute|silence|quiet|disable|enable|turn off|turn on|volume|notification|sound|chime|discord|spotify|chrome|firefox|steam|window|open|close|quit|kill|launch|play|pause|skip|timer|alarm|brightness|dark mode|lock|pc|computer|desktop|windows)\b/i.test(
+        prompt
+      );
+
+    if (looksLikePcAction && gemKey && provider !== 'local-qwen') {
+      const pcToolRes = await this.runRemoteGeminiWithPcTools(
+        device,
+        gemKey,
+        sysPrompt,
+        prompt,
+        cleanHistory,
+        req.imageBase64
+      );
+      if (pcToolRes) {
+        return {
+          ok: true,
+          text: pcToolRes.text,
+          model: pcToolRes.model,
+          source: `PC Gemini${pcToolRes.usedTools ? ' • PC Tools' : ''} (${pcToolRes.model}) • ${(pcToolRes.latencyMs / 1000).toFixed(1)}s`,
+        };
+      }
+    }
 
     if (provider === 'local-qwen' || (provider === 'auto' && s.mode === 'offline-local')) {
       const pick = selectLocalModelForPrompt({

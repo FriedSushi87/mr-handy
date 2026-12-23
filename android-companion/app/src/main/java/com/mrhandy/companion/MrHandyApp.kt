@@ -602,7 +602,7 @@ class MrHandyApp : Application() {
       onRemoteToolCall = { _, name, args, reply ->
         appScope.launch(Dispatchers.IO) {
           recordActivity("Remote PC -> Phone: $name", "Phone", "running", args.toString().take(100))
-          val out = executor.executeLocalTool(name, args)
+          val out = router.executeGuardedTool(name, args, isRemoteOrigin = true)
           recordActivity("Remote PC -> Phone: $name", "Phone", if (out.optBoolean("ok")) "ok" else "error", out.toString().take(120))
           reply(out)
         }

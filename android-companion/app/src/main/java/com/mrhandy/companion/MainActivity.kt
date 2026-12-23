@@ -1,6 +1,7 @@
 package com.mrhandy.companion
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -95,11 +96,23 @@ class MainActivity : ComponentActivity() {
   @Suppress("DEPRECATION")
   private fun handleIncomingIntent(intent: Intent?, handyApp: MrHandyApp) {
     if (intent == null) return
+    if (intent.action == Intent.ACTION_ASSIST) {
+      handyApp.startVoiceCapture()
+      return
+    }
     val data = intent.data
     if (data != null && data.scheme.equals("mrhandy", ignoreCase = true) && data.host.equals("pair", ignoreCase = true)) {
-      handyApp.pairFromQrPayload(data.toString()) { _, msg ->
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-      }
+      val targetUrl = data.getQueryParameter("url").orEmpty().ifBlank { "unknown server" }
+      AlertDialog.Builder(this)
+        .setTitle("Confirm Home PC Pairing")
+        .setMessage("Pair Mr. Handy with:\n$targetUrl\n\nOnly approve if you generated this pairing link yourself.")
+        .setPositiveButton("Pair") { _, _ ->
+          handyApp.pairFromQrPayload(data.toString()) { _, msg ->
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+          }
+        }
+        .setNegativeButton("Cancel", null)
+        .show()
       return
     }
 

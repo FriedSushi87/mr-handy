@@ -284,13 +284,59 @@ class VoiceManager(
     mainHandler.post { destroyRecognizerSync() }
   }
 
-  fun speak(text: String, mode: VoiceOutputMode, onStart: () -> Unit, onDone: () -> Unit) {
-    val clean = text
+  /**
+   * Cross-platform Mr. Handy Speech Parity Filter (matched identically on Windows PC):
+   * - Strips code blocks, raw URIs (spotify:..., https://..., file://...), and Markdown symbols
+   * - Detects long bullet/numbered/table breakdowns (>= 3 rows): keeps full formatted text on screen
+   *   while speaking ONLY the concise 1-2 sentence takeaway + "Full details are on your screen, sir."
+   */
+  fun prepareForSpeech(text: String, maxChars: Int = 420): String {
+    val raw = text
       .replace(Regex("```[\\s\\S]*?```"), " ")
-      .replace(Regex("[*_`#>]"), "")
-      .replace(Regex("\\s+"), " ")
+      .replace(Regex("\\((?:spotify|https?|file|mailto):[^)\\s]+\\)", RegexOption.IGNORE_CASE), "")
+      .replace(Regex("\\b(?:spotify|https?|file|mailto):\\S+", RegexOption.IGNORE_CASE), "")
+      .replace(Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)"), "$1")
+      .replace("\r\n", "\n")
       .trim()
-      .take(450)
+    if (raw.isEmpty()) return ""
+
+    val lines = raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    val listRe = Regex("^([-*•]|\\d+[.)])\\s+")
+    val tableRe = Regex("^\\|.+\\|$")
+    val isListOrTable: (String) -> Boolean = { l -> listRe.containsMatchIn(l) || tableRe.matches(l) }
+
+    val listCount = lines.count(isListOrTable)
+    var candidate = if (listCount >= 3) {
+      val prose = lines
+        .filter { !isListOrTable(it) && !Regex("^#{1,6}\\s+").containsMatchIn(it) && !Regex("^---+$").matches(it) }
+        .map { it.replace(Regex("[*_`#>|]"), "").replace(Regex(":$"), ".").trim() }
+        .filter { it.length > 2 }
+      val intro = prose.firstOrNull().orEmpty()
+      val outro = if (prose.size > 1) prose.last() else ""
+      val combined = listOf(intro, outro).filter { it.isNotBlank() }.distinct().joinToString(" ")
+      val base = combined.ifBlank { "I have gathered the full breakdown for you, sir." }
+      if (Regex("\\bon your screen\\b", RegexOption.IGNORE_CASE).containsMatchIn(base)) base
+      else "${base.trimEnd('.', '!', '?')}. Full details are on your screen, sir."
+    } else {
+      raw
+        .replace(Regex("^#{1,6}\\s+", RegexOption.MULTILINE), "")
+        .replace(Regex("^---+$", RegexOption.MULTILINE), " ")
+        .replace(Regex("[*_`#>|]"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    }
+
+    candidate = candidate.replace(Regex("\\s+"), " ").trim()
+    if (candidate.length <= maxChars) return candidate
+    val cut = candidate.take(maxChars)
+    val lastStop = maxOf(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "))
+    if (lastStop > (maxChars * 0.45).toInt()) return cut.take(lastStop + 1).trim()
+    val lastSpace = cut.lastIndexOf(' ')
+    return "${(if (lastSpace > (maxChars * 0.55).toInt()) cut.take(lastSpace) else cut).trim()}."
+  }
+
+  fun speak(text: String, mode: VoiceOutputMode, onStart: () -> Unit, onDone: () -> Unit) {
+    val clean = prepareForSpeech(text, 420)
 
     if (clean.isEmpty() || mode == VoiceOutputMode.MUTED) {
       onDone()

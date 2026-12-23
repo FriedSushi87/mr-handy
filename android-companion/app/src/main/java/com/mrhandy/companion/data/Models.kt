@@ -180,6 +180,7 @@ data class CompanionConfig(
   val bridgeDeviceId: String = "",
   val voiceMode: VoiceOutputMode = VoiceOutputMode.ANDROID_NATIVE,
   val preferredTtsVoice: String = "",
+  val autoSpeakTypedReplies: Boolean = true,
   val theme: ThemePalette = ThemePalette.SLATE,
   val persona: String = "You are Mr. Handy, a cheerful, dignified, witty British gentleman robot butler running on Android. Keep replies concise and genuinely helpful.",
   val confirmDestructive: Boolean = true,

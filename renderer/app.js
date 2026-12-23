@@ -166,6 +166,7 @@
   const selectGeminiAccent = document.getElementById('select-gemini-accent');
   const selectOfflineVoice = document.getElementById('select-offline-voice');
   const selectOfflineTtsEngine = document.getElementById('select-offline-tts-engine');
+  const checkAutoSpeakTyped = document.getElementById('check-auto-speak-typed');
   const piperVoiceStatus = document.getElementById('piper-voice-status');
   const piperVoiceDetail = document.getElementById('piper-voice-detail');
   const btnDownloadPiper = document.getElementById('btn-download-piper');
@@ -1932,9 +1933,10 @@
   btnPanelCollapse.addEventListener('click', () => void setView('orb'));
 
   // ==================== SEND TEXT / DICTATED PROMPT ====================
-  async function handleUserPrompt(text, { forceLocal = false, includeScreen = false } = {}) {
+  async function handleUserPrompt(text, { forceLocal = false, includeScreen = false, fromTyped = false } = {}) {
     const clean = text.trim();
     if (!clean) return;
+    const shouldSpeak = !fromTyped || settings.autoSpeakTypedReplies !== false;
 
     if (!forceLocal && settings.mode === 'gemini-live') {
       const ok = await ensureGeminiLiveConnected();
@@ -1977,19 +1979,24 @@
           imageDataUrl: res.imageDataUrl,
           links: res.links,
         });
-        orb.setState('speaking');
-        setSpeakingButtons(true);
-        showStatus(`Speaking (${res.source || 'External'})`, 0);
-        await new Promise((resolve) => {
-          speakOfflineWithUi(res.text, () => {
-            orb.setState(offlineAutoActive ? 'listening' : 'idle');
-            if (!offlineAutoActive) {
-              orbStatusPill.classList.add('hidden');
-              syncOrbExtraHeight();
-            }
-            resolve();
+        if (shouldSpeak) {
+          orb.setState('speaking');
+          setSpeakingButtons(true);
+          showStatus(`Speaking (${res.source || 'External'})`, 0);
+          await new Promise((resolve) => {
+            speakOfflineWithUi(res.text, () => {
+              orb.setState(offlineAutoActive ? 'listening' : 'idle');
+              if (!offlineAutoActive) {
+                orbStatusPill.classList.add('hidden');
+                syncOrbExtraHeight();
+              }
+              resolve();
+            });
           });
-        });
+        } else {
+          orb.setState(offlineAutoActive ? 'listening' : 'idle');
+          showStatus(`${res.source || 'External'} ✓`, 2500);
+        }
         // Auto-sleep mic immediately after starting music so song lyrics never feed back into the mic!
         if (
           (wakeSessionActive || offlineAutoActive) &&
@@ -2024,19 +2031,24 @@
         imageDataUrl: res.imageDataUrl,
         links: res.links,
       });
-      orb.setState('speaking');
-      setSpeakingButtons(true);
-      showStatus('Speaking (Local Qwen4)', 0);
-      await new Promise((resolve) => {
-        speakOfflineWithUi(res.text, () => {
-          orb.setState(offlineAutoActive ? 'listening' : 'offline');
-          if (!offlineAutoActive) {
-            orbStatusPill.classList.add('hidden');
-            syncOrbExtraHeight();
-          }
-          resolve();
+      if (shouldSpeak) {
+        orb.setState('speaking');
+        setSpeakingButtons(true);
+        showStatus('Speaking (Local Qwen4)', 0);
+        await new Promise((resolve) => {
+          speakOfflineWithUi(res.text, () => {
+            orb.setState(offlineAutoActive ? 'listening' : 'offline');
+            if (!offlineAutoActive) {
+              orbStatusPill.classList.add('hidden');
+              syncOrbExtraHeight();
+            }
+            resolve();
+          });
         });
-      });
+      } else {
+        orb.setState(offlineAutoActive ? 'listening' : 'offline');
+        showStatus('Local Qwen4 ✓', 2500);
+      }
       if (
         (wakeSessionActive || offlineAutoActive) &&
         (res.source === 'Instant Music ($0)' || /\b(started playing|auto-playing now)\b/i.test(res.text || ''))
@@ -2143,7 +2155,7 @@
         if (res?.ok) {
           appendChat({ role: 'assistant', text: res.text, source: res.source || 'File Analysis', imageDataUrl: res.imageDataUrl });
           showStatus(`Analyzed ${att.name} ✓`, 3500);
-          speakOfflineWithUi(res.text);
+          if (settings.autoSpeakTypedReplies !== false) speakOfflineWithUi(res.text);
         } else {
           orb.setState('error');
           appendChat({ role: 'system', text: res?.error || 'Could not analyze file.', source: 'File Error' });
@@ -2154,7 +2166,7 @@
       }
       return;
     }
-    void handleUserPrompt(val);
+    void handleUserPrompt(val, { fromTyped: true });
   });
 
   // Quick chips
@@ -3674,6 +3686,7 @@
     checkActiveApp.checked = settings.activeAppContext !== false;
     if (checkFocusSafe) checkFocusSafe.checked = settings.focusSafePopups !== false;
     if (selectOfflineTtsEngine) selectOfflineTtsEngine.value = settings.offlineTtsEngine || 'auto';
+    if (checkAutoSpeakTyped) checkAutoSpeakTyped.checked = settings.autoSpeakTypedReplies !== false;
     checkWakeWord.checked = Boolean(settings.wakeWordEnabled);
     inputWakePhrase.value = settings.wakeWordPhrase || 'Hey Handy';
     const wakePct = Math.round((settings.wakeWordSensitivity ?? 0.84) * 100);
@@ -4381,6 +4394,7 @@
       lmStudioModel: inputLmModel.value.trim() || 'qwen/qwen4-35b-a3b',
       offlineVoiceName: selectOfflineVoice.value,
       offlineTtsEngine: selectOfflineTtsEngine ? selectOfflineTtsEngine.value : 'auto',
+      autoSpeakTypedReplies: checkAutoSpeakTyped ? checkAutoSpeakTyped.checked : true,
       antigravityApproval: selectAgApproval.value,
     };
     if (inputGeminiKey.value.trim()) {

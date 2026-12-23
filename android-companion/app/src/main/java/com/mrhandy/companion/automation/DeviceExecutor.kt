@@ -243,10 +243,15 @@ class DeviceExecutor(private val context: Context) {
       else -> ""
     }
 
-    // 1. Official Android MEDIA_PLAY_FROM_SEARCH (Spotify & YT Music start playing immediately!)
+    // 1. Official Android MEDIA_PLAY_FROM_SEARCH with artist focus + automatic playback verification/Play-tap fallback
+    val focusType = when {
+      Regex("\\b(playlist|mix)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanQuery) -> MediaStore.Audio.Playlists.ENTRY_CONTENT_TYPE
+      Regex("\\b(album)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanQuery) -> MediaStore.Audio.Albums.ENTRY_CONTENT_TYPE
+      else -> MediaStore.Audio.Artists.ENTRY_CONTENT_TYPE
+    }
     try {
       val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
-        putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+        putExtra(MediaStore.EXTRA_MEDIA_FOCUS, focusType)
         putExtra(SearchManager.QUERY, cleanQuery)
         putExtra(MediaStore.EXTRA_MEDIA_ARTIST, cleanQuery)
         if (targetPkg.isNotBlank()) setPackage(targetPkg)
@@ -260,6 +265,22 @@ class DeviceExecutor(private val context: Context) {
           "com.google.android.youtube" -> "YouTube"
           else -> "your music player"
         }
+        // Verify playback started ~1.8s later; if Spotify opened paused on the artist page, tap Play locally!
+        Thread {
+          try {
+            Thread.sleep(1850)
+            val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (!audio.isMusicActive) {
+              val tapped = HandyAccessibilityService.instance?.tapSpotifyPlayIfVisible() == true
+              if (!tapped) {
+                Thread.sleep(600)
+                if (!audio.isMusicActive) {
+                  controlMediaPlayback("play")
+                }
+              }
+            }
+          } catch (_: Exception) {}
+        }.start()
         return true to "Playing \"$cleanQuery\" on $appLabel."
       }
     } catch (_: Exception) {
@@ -332,13 +353,13 @@ class DeviceExecutor(private val context: Context) {
     }
   }
 
-  fun setAlarm(hour: Int, minute: Int, label: String = ""): Pair<Boolean, String> {
+  fun setAlarm(hour: Int, minute: Int, label: String = "", skipUi: Boolean = true): Pair<Boolean, String> {
     return try {
       val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
         putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
         putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
         if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
-        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       appCtx.startActivity(intent)
@@ -348,17 +369,74 @@ class DeviceExecutor(private val context: Context) {
     }
   }
 
-  fun setCountdownTimer(seconds: Int, label: String = ""): Pair<Boolean, String> {
+  fun dismissAlarm(hour: Int? = null, minute: Int? = null, label: String = "", mode: String = ""): Pair<Boolean, String> {
+    return try {
+      val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+        val searchMode = when {
+          mode.equals("all", ignoreCase = true) -> AlarmClock.ALARM_SEARCH_MODE_ALL
+          hour != null -> {
+            putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+            putExtra(AlarmClock.EXTRA_MINUTES, (minute ?: 0).coerceIn(0, 59))
+            AlarmClock.ALARM_SEARCH_MODE_TIME
+          }
+          label.isNotBlank() -> {
+            putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
+            AlarmClock.ALARM_SEARCH_MODE_LABEL
+          }
+          else -> AlarmClock.ALARM_SEARCH_MODE_NEXT
+        }
+        putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, searchMode)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(intent)
+      val desc = when {
+        mode.equals("all", true) -> "all alarms"
+        hour != null -> String.format(Locale.US, "your %02d:%02d alarm", hour, minute ?: 0)
+        label.isNotBlank() -> "your \"$label\" alarm"
+        else -> "your next alarm"
+      }
+      true to "Dismissed $desc."
+    } catch (e: Exception) {
+      false to "Could not dismiss alarm via Clock API: ${e.message}"
+    }
+  }
+
+  fun dismissTimer(): Pair<Boolean, String> {
+    return try {
+      val intent = Intent(AlarmClock.ACTION_DISMISS_TIMER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+      true to "Dismissed active timer."
+    } catch (e: Exception) {
+      false to "Could not dismiss timer: ${e.message}"
+    }
+  }
+
+  fun deleteAlarmFast(timeHint: String = ""): Pair<Boolean, String> {
+    val svc = HandyAccessibilityService.instance
+      ?: return false to "Enable Accessibility Service in Device Control to delete alarms automatically (or use dismiss_alarm to turn it off)."
+    val (opened, openMsg) = showDefaultAlarms()
+    if (!opened) return false to openMsg
+    return svc.deleteAlarmLocallyInClockUi(timeHint)
+  }
+
+  fun setCountdownTimer(seconds: Int, label: String = "", skipUi: Boolean = true): Pair<Boolean, String> {
     val sec = seconds.coerceAtLeast(1)
     return try {
       val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
         putExtra(AlarmClock.EXTRA_LENGTH, sec)
         if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
-        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+        putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       appCtx.startActivity(intent)
-      true to "Started ${sec}s timer${if (label.isNotBlank()) " ($label)" else ""}."
+      val mins = sec / 60
+      val rem = sec % 60
+      val nice = when {
+        mins > 0 && rem > 0 -> "${mins}m ${rem}s"
+        mins > 0 -> "$mins minute${if (mins == 1) "" else "s"}"
+        else -> "$sec seconds"
+      }
+      true to "Started a $nice timer${if (label.isNotBlank()) " ($label)" else ""}."
     } catch (e: Exception) {
       false to "Could not start timer: ${e.message}"
     }
@@ -429,12 +507,49 @@ class DeviceExecutor(private val context: Context) {
   }
 
   fun createCalendarEvent(title: String, startMs: Long, durationMin: Int, location: String, notes: String): Pair<Boolean, String> {
+    val cleanTitle = title.ifBlank { "Mr. Handy Event" }
+    val start = if (startMs > 0) startMs else System.currentTimeMillis() + 3600_000L
+    val end = start + durationMin.coerceAtLeast(15) * 60_000L
+
+    // Fast Tier-1 silent Calendar insert when WRITE_CALENDAR is granted (<100ms, zero UI pop-up!)
+    if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED &&
+      ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+    ) {
+      try {
+        var calId = -1L
+        appCtx.contentResolver.query(
+          CalendarContract.Calendars.CONTENT_URI,
+          arrayOf(CalendarContract.Calendars._ID, CalendarContract.Calendars.IS_PRIMARY),
+          "${CalendarContract.Calendars.VISIBLE} = 1",
+          null,
+          "${CalendarContract.Calendars.IS_PRIMARY} DESC"
+        )?.use { c ->
+          if (c.moveToFirst()) calId = c.getLong(0)
+        }
+        if (calId > 0) {
+          val values = android.content.ContentValues().apply {
+            put(CalendarContract.Events.CALENDAR_ID, calId)
+            put(CalendarContract.Events.TITLE, cleanTitle)
+            put(CalendarContract.Events.DTSTART, start)
+            put(CalendarContract.Events.DTEND, end)
+            put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
+            if (location.isNotBlank()) put(CalendarContract.Events.EVENT_LOCATION, location)
+            if (notes.isNotBlank()) put(CalendarContract.Events.DESCRIPTION, notes)
+          }
+          val inserted = appCtx.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+          if (inserted != null) {
+            return true to "Added \"$cleanTitle\" directly to your Calendar."
+          }
+        }
+      } catch (_: Exception) {
+        // fallback to ACTION_INSERT UI
+      }
+    }
+
     return try {
-      val start = if (startMs > 0) startMs else System.currentTimeMillis() + 3600_000L
-      val end = start + durationMin.coerceAtLeast(15) * 60_000L
       val intent = Intent(Intent.ACTION_INSERT).apply {
         data = CalendarContract.Events.CONTENT_URI
-        putExtra(CalendarContract.Events.TITLE, title.ifBlank { "Mr. Handy Event" })
+        putExtra(CalendarContract.Events.TITLE, cleanTitle)
         putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
         putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
         if (location.isNotBlank()) putExtra(CalendarContract.Events.EVENT_LOCATION, location)
@@ -442,9 +557,29 @@ class DeviceExecutor(private val context: Context) {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       appCtx.startActivity(intent)
-      true to "Opened calendar event draft: \"${title.ifBlank { "Mr. Handy Event" }}\"."
+      true to "Opened calendar event draft: \"$cleanTitle\"."
     } catch (e: Exception) {
       false to "Could not open Calendar: ${e.message}"
+    }
+  }
+
+  fun deleteCalendarEventByTitle(titleQuery: String): Pair<Boolean, String> {
+    if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.WRITE_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
+      return false to "Grant Calendar permission in Device tab -> Permission Health to delete events silently."
+    }
+    val q = titleQuery.trim()
+    if (q.isEmpty()) return false to "Specify the event title to delete."
+    return try {
+      val now = System.currentTimeMillis() - 86_400_000L
+      val deleted = appCtx.contentResolver.delete(
+        CalendarContract.Events.CONTENT_URI,
+        "${CalendarContract.Events.TITLE} LIKE ? AND ${CalendarContract.Events.DTSTART} >= ?",
+        arrayOf("%$q%", now.toString())
+      )
+      if (deleted > 0) true to "Deleted $deleted calendar event(s) matching \"$q\"."
+      else false to "No upcoming calendar event matched \"$q\"."
+    } catch (e: Exception) {
+      false to "Could not delete calendar event: ${e.message}"
     }
   }
 
@@ -763,39 +898,46 @@ class DeviceExecutor(private val context: Context) {
     val lines = mutableListOf<String>()
     val sources = JSONArray()
 
-    // 1. DuckDuckGo HTML search ($0, zero API key!)
-    try {
-      val url = "https://html.duckduckgo.com/html/?q=${URLEncoder.encode(q, "UTF-8")}"
-      val req = Request.Builder()
-        .url(url)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
-        .get()
-        .build()
-      val html = netHttp.newCall(req).execute().use { res -> if (res.isSuccessful) res.body?.string().orEmpty() else "" }
-      val titleRe = Regex("""<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
-      val snipRe = Regex("""<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
-      val titles = titleRe.findAll(html).take(6).toList()
-      val snips = snipRe.findAll(html).take(6).toList()
-      titles.forEachIndexed { idx, m ->
-        val t = decodeHtmlEntities(m.groupValues[2])
-        val s = snips.getOrNull(idx)?.groupValues?.getOrNull(1)?.let { decodeHtmlEntities(it) }.orEmpty()
-        var href = m.groupValues[1]
-        Regex("uddg=([^&]+)").find(href)?.let { u ->
-          href = try { java.net.URLDecoder.decode(u.groupValues[1], "UTF-8") } catch (_: Exception) { href }
+    fun runDuckDuckGo(term: String) {
+      try {
+        val url = "https://html.duckduckgo.com/html/?q=${URLEncoder.encode(term, "UTF-8")}"
+        val req = Request.Builder()
+          .url(url)
+          .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+          .get()
+          .build()
+        val html = netHttp.newCall(req).execute().use { res -> if (res.isSuccessful) res.body?.string().orEmpty() else "" }
+        val titleRe = Regex("""<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+        val snipRe = Regex("""<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
+        val titles = titleRe.findAll(html).take(6).toList()
+        val snips = snipRe.findAll(html).take(6).toList()
+        titles.forEachIndexed { idx, m ->
+          val t = decodeHtmlEntities(m.groupValues[2])
+          val s = snips.getOrNull(idx)?.groupValues?.getOrNull(1)?.let { decodeHtmlEntities(it) }.orEmpty()
+          var href = m.groupValues[1]
+          Regex("uddg=([^&]+)").find(href)?.let { u ->
+            href = try { java.net.URLDecoder.decode(u.groupValues[1], "UTF-8") } catch (_: Exception) { href }
+          }
+          if (t.isNotBlank()) {
+            lines.add("${idx + 1}. $t${if (s.isNotBlank()) " — $s" else ""}")
+            sources.put(JSONObject().put("title", t).put("url", href))
+          }
         }
-        if (t.isNotBlank()) {
-          lines.add("${idx + 1}. $t${if (s.isNotBlank()) " — $s" else ""}")
-          sources.put(JSONObject().put("title", t).put("url", href))
-        }
-      }
-    } catch (_: Exception) {
-      // fall through to Wikipedia fallback
+      } catch (_: Exception) {}
+    }
+
+    // 1. DuckDuckGo HTML search ($0, zero API key!) — auto-strip literal quotes on 0-result retry!
+    runDuckDuckGo(q)
+    if (lines.isEmpty() && (q.contains('"') || q.contains('\''))) {
+      val stripped = q.replace("\"", "").replace("'", "").replace(Regex("\\s+"), " ").trim()
+      if (stripped.isNotBlank() && stripped != q) runDuckDuckGo(stripped)
     }
 
     // 2. Wikipedia OpenSearch + Summary fallback if DuckDuckGo returned few results
     if (lines.size < 2) {
+      val wikiQuery = q.replace("\"", "").trim()
       try {
-        val wikiUrl = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${URLEncoder.encode(q, "UTF-8")}&utf8=&format=json&srlimit=4"
+        val wikiUrl = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${URLEncoder.encode(wikiQuery, "UTF-8")}&utf8=&format=json&srlimit=4"
         val wJson = netHttp.newCall(Request.Builder().url(wikiUrl).header("User-Agent", "MrHandyAndroid/0.9").get().build())
           .execute().use { JSONObject(it.body?.string().orEmpty().ifBlank { "{}" }) }
         val arr = wJson.optJSONObject("query")?.optJSONArray("search") ?: JSONArray()
@@ -975,6 +1117,14 @@ class DeviceExecutor(private val context: Context) {
             args.optString("minute", "0").toIntOrNull() ?: 0,
             args.optString("label", "")
           )
+          "dismiss_alarm", "cancel_alarm", "turn_off_alarm" -> dismissAlarm(
+            hour = args.optString("hour", "").toIntOrNull(),
+            minute = args.optString("minute", "").toIntOrNull(),
+            label = args.optString("label", ""),
+            mode = args.optString("mode", "")
+          )
+          "delete_alarm", "remove_alarm" -> deleteAlarmFast(args.optString("timeHint", args.optString("label", "")))
+          "dismiss_timer", "cancel_timer" -> dismissTimer()
           "set_timer" -> setCountdownTimer(
             args.optString("seconds", "60").toIntOrNull() ?: 60,
             args.optString("label", "")
@@ -1004,13 +1154,18 @@ class DeviceExecutor(private val context: Context) {
         JSONObject().put("ok", ok).put("message", msg)
       }
       "android_calendar" -> {
-        val (ok, msg) = createCalendarEvent(
-          title = args.optString("title", "Mr. Handy Event"),
-          startMs = args.optString("startMillis", "0").toLongOrNull() ?: 0L,
-          durationMin = args.optString("durationMin", "60").toIntOrNull() ?: 60,
-          location = args.optString("location", ""),
-          notes = args.optString("notes", "")
-        )
+        val act = args.optString("action", "create").lowercase()
+        val (ok, msg) = if (act == "delete" || act == "remove") {
+          deleteCalendarEventByTitle(args.optString("title", ""))
+        } else {
+          createCalendarEvent(
+            title = args.optString("title", "Mr. Handy Event"),
+            startMs = args.optString("startMillis", "0").toLongOrNull() ?: 0L,
+            durationMin = args.optString("durationMin", "60").toIntOrNull() ?: 60,
+            location = args.optString("location", ""),
+            notes = args.optString("notes", "")
+          )
+        }
         JSONObject().put("ok", ok).put("message", msg)
       }
       "android_hardware" -> {
