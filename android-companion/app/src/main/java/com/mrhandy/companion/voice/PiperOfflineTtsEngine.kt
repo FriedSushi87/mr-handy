@@ -257,20 +257,31 @@ class PiperOfflineTtsEngine(private val context: Context) {
     }
   }
 
-  fun speak(text: String, onStart: () -> Unit, onDone: () -> Unit): Boolean {
-    val tts = ensureLoaded() ?: return false
+  fun speak(
+    text: String,
+    onStart: () -> Unit,
+    onDone: () -> Unit,
+    onError: (() -> Unit)? = null
+  ): Boolean {
+    if (!isInstalled()) return false
     val myGen = playGen.incrementAndGet()
     stopTrackOnly()
     Thread {
       var track: AudioTrack? = null
+      var failed = false
+      var startedAudio = false
       try {
-        if (myGen != playGen.get()) {
-          onDone()
+        if (myGen != playGen.get()) return@Thread
+        val tts = ensureLoaded()
+        if (tts == null) {
+          failed = true
           return@Thread
         }
+        if (myGen != playGen.get()) return@Thread
         val audio = tts.generate(text = text, sid = 0, speed = 1.03f)
-        if (myGen != playGen.get() || audio.samples.isEmpty()) {
-          onDone()
+        if (myGen != playGen.get()) return@Thread
+        if (audio.samples.isEmpty()) {
+          failed = true
           return@Thread
         }
         val sr = audio.sampleRate.coerceIn(8000, 48000)
@@ -279,10 +290,11 @@ class PiperOfflineTtsEngine(private val context: Context) {
         }
         val minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
           .coerceAtLeast(4096)
+        val bufBytes = maxOf(minBuf * 4, 16_384)
         track = AudioTrack.Builder()
           .setAudioAttributes(
             AudioAttributes.Builder()
-              .setUsage(AudioAttributes.USAGE_ASSISTANT)
+              .setUsage(AudioAttributes.USAGE_MEDIA)
               .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
               .build()
           )
@@ -293,35 +305,52 @@ class PiperOfflineTtsEngine(private val context: Context) {
               .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
               .build()
           )
-          .setBufferSizeInBytes(maxOf(minBuf, pcm.size * 2))
-          .setTransferMode(AudioTrack.MODE_STATIC)
+          .setBufferSizeInBytes(bufBytes)
+          .setTransferMode(AudioTrack.MODE_STREAM)
           .build()
 
-        if (myGen != playGen.get()) {
-          track.release()
-          onDone()
+        if (track.state != AudioTrack.STATE_INITIALIZED || myGen != playGen.get()) {
+          if (myGen == playGen.get()) failed = true
           return@Thread
         }
+
         activeTrack = track
-        track.write(pcm, 0, pcm.size)
+        startedAudio = true
         onStart()
         track.play()
 
-        // Wait cleanly until playback finishes or stop() bumps playGen
-        val durationMs = ((pcm.size.toLong() * 1000L) / sr) + 120L
-        val deadline = System.currentTimeMillis() + durationMs
-        while (myGen == playGen.get() && System.currentTimeMillis() < deadline) {
-          Thread.sleep(45)
+        // Stream PCM in 4096-sample chunks so long utterances never exceed AudioFlinger static buffer limits
+        // and barge-in stop() halts cleanly within ~50ms
+        var offset = 0
+        val chunkSize = 4096
+        while (offset < pcm.size && myGen == playGen.get()) {
+          val count = minOf(chunkSize, pcm.size - offset)
+          val written = track.write(pcm, offset, count, AudioTrack.WRITE_BLOCKING)
+          if (written <= 0) break
+          offset += written
+        }
+
+        // Let the tail buffer finish playing out cleanly if not interrupted
+        if (myGen == playGen.get()) {
+          val tailMs = ((bufBytes.toLong() * 500L) / (sr.toLong() * 2L)).coerceIn(80L, 450L)
+          val tailEnd = System.currentTimeMillis() + tailMs
+          while (myGen == playGen.get() && System.currentTimeMillis() < tailEnd) {
+            Thread.sleep(30)
+          }
         }
       } catch (_: Throwable) {
-        // ignore playback errors cleanly
+        if (!startedAudio && myGen == playGen.get()) failed = true
       } finally {
         try {
           track?.stop()
           track?.release()
         } catch (_: Exception) {}
         if (activeTrack === track) activeTrack = null
-        onDone()
+        if (failed && onError != null) {
+          onError()
+        } else {
+          onDone()
+        }
       }
     }.start()
     return true

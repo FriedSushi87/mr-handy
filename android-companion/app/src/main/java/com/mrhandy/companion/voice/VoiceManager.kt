@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 data class TtsVoiceChoice(
   val name: String,
@@ -44,6 +45,7 @@ class VoiceManager(
   @Volatile private var ttsReady = false
   @Volatile private var preferredVoiceName = ""
   private var mediaPlayer: MediaPlayer? = null
+  private val speakGen = AtomicInteger(0)
   val piper = PiperOfflineTtsEngine(context)
 
   init {
@@ -177,6 +179,8 @@ class VoiceManager(
     onError: (String) -> Unit,
     onRms: (Float) -> Unit
   ) {
+    speakGen.incrementAndGet()
+    try { piper.stop() } catch (_: Exception) {}
     mainHandler.post {
       // CRITICAL: clean up previous speaker & recognizer SYNCHRONOUSLY on main thread
       // (never post an async stopListening() behind startListening()!)
@@ -341,98 +345,135 @@ class VoiceManager(
     val clean = prepareForSpeech(text, 420)
 
     if (clean.isEmpty() || mode == VoiceOutputMode.MUTED) {
-      onDone()
+      mainHandler.post { onDone() }
       return
     }
 
-    stopSpeaking()
+    val myGen = speakGen.incrementAndGet()
+    // Stop any active Piper audio immediately, then serialize all TTS teardown & start on mainHandler
+    // so an async stopSpeaking() callback can NEVER kill a freshly started Piper/Bridge utterance!
+    try { piper.stop() } catch (_: Exception) {}
 
-    if (mode == VoiceOutputMode.PIPER_OFFLINE) {
-      val started = piper.speak(
-        text = clean,
-        onStart = { mainHandler.post { onStart() } },
-        onDone = { mainHandler.post { onDone() } }
-      )
-      if (started) return
-      // Graceful fallback if offline Piper pack hasn't been downloaded yet
-      speakNative(clean, onStart, onDone)
-      return
-    }
+    mainHandler.post {
+      if (myGen != speakGen.get()) return@post
+      stopSpeakingSync()
 
-    if (mode == VoiceOutputMode.WINDOWS_BRIDGE) {
-      scope.launch(Dispatchers.IO) {
-        val (bytes, _) = bridge.synthesizeWindowsTts(clean)
-        if (bytes != null && bytes.isNotEmpty()) {
-          playAudioBytes(bytes, onStart, onDone)
-        } else if (piper.isInstalled()) {
+      when (mode) {
+        VoiceOutputMode.PIPER_OFFLINE -> {
           val started = piper.speak(
             text = clean,
-            onStart = { mainHandler.post { onStart() } },
-            onDone = { mainHandler.post { onDone() } }
+            onStart = { mainHandler.post { if (myGen == speakGen.get()) onStart() } },
+            onDone = { mainHandler.post { if (myGen == speakGen.get()) onDone() } },
+            onError = {
+              mainHandler.post {
+                if (myGen == speakGen.get()) speakNativeSync(clean, myGen, onStart, onDone)
+              }
+            }
           )
-          if (!started) speakNative(clean, onStart, onDone)
-        } else {
-          speakNative(clean, onStart, onDone)
+          if (!started) {
+            speakNativeSync(clean, myGen, onStart, onDone)
+          }
+        }
+        VoiceOutputMode.WINDOWS_BRIDGE -> {
+          scope.launch(Dispatchers.IO) {
+            val (bytes, _) = bridge.synthesizeWindowsTts(clean)
+            mainHandler.post {
+              if (myGen != speakGen.get()) return@post
+              if (bytes != null && bytes.isNotEmpty()) {
+                playAudioBytesSync(bytes, myGen, onStart, onDone)
+              } else if (piper.isInstalled()) {
+                val started = piper.speak(
+                  text = clean,
+                  onStart = { mainHandler.post { if (myGen == speakGen.get()) onStart() } },
+                  onDone = { mainHandler.post { if (myGen == speakGen.get()) onDone() } },
+                  onError = {
+                    mainHandler.post {
+                      if (myGen == speakGen.get()) speakNativeSync(clean, myGen, onStart, onDone)
+                    }
+                  }
+                )
+                if (!started) speakNativeSync(clean, myGen, onStart, onDone)
+              } else {
+                speakNativeSync(clean, myGen, onStart, onDone)
+              }
+            }
+          }
+        }
+        VoiceOutputMode.ANDROID_NATIVE -> {
+          speakNativeSync(clean, myGen, onStart, onDone)
+        }
+        VoiceOutputMode.MUTED -> {
+          onDone()
         }
       }
+    }
+  }
+
+  private fun playAudioBytesSync(bytes: ByteArray, myGen: Int, onStart: () -> Unit, onDone: () -> Unit) {
+    try {
+      val tmp = File(context.cacheDir, "handy_tts_${System.currentTimeMillis()}.mp3")
+      tmp.writeBytes(bytes)
+      val mp = MediaPlayer().apply {
+        setDataSource(tmp.absolutePath)
+        setOnPreparedListener {
+          if (myGen != speakGen.get()) {
+            tmp.delete()
+            release()
+            if (mediaPlayer === this) mediaPlayer = null
+            return@setOnPreparedListener
+          }
+          onStart()
+          start()
+        }
+        setOnCompletionListener {
+          tmp.delete()
+          release()
+          if (mediaPlayer === this) mediaPlayer = null
+          if (myGen == speakGen.get()) onDone()
+        }
+        setOnErrorListener { _, _, _ ->
+          tmp.delete()
+          release()
+          if (mediaPlayer === this) mediaPlayer = null
+          if (myGen == speakGen.get()) onDone()
+          true
+        }
+        prepareAsync()
+      }
+      mediaPlayer = mp
+    } catch (_: Exception) {
+      if (myGen == speakGen.get()) onDone()
+    }
+  }
+
+  private fun speakNativeSync(clean: String, myGen: Int, onStart: () -> Unit, onDone: () -> Unit) {
+    val engine = tts
+    if (!ttsReady || engine == null) {
+      if (myGen == speakGen.get()) onDone()
       return
     }
-
-    speakNative(clean, onStart, onDone)
-  }
-
-  private fun playAudioBytes(bytes: ByteArray, onStart: () -> Unit, onDone: () -> Unit) {
-    mainHandler.post {
-      try {
-        val tmp = File(context.cacheDir, "handy_tts_${System.currentTimeMillis()}.mp3")
-        tmp.writeBytes(bytes)
-        val mp = MediaPlayer().apply {
-          setDataSource(tmp.absolutePath)
-          setOnPreparedListener {
-            onStart()
-            start()
-          }
-          setOnCompletionListener {
-            tmp.delete()
-            release()
-            if (mediaPlayer === this) mediaPlayer = null
-            onDone()
-          }
-          setOnErrorListener { _, _, _ ->
-            tmp.delete()
-            release()
-            if (mediaPlayer === this) mediaPlayer = null
-            onDone()
-            true
-          }
-          prepareAsync()
-        }
-        mediaPlayer = mp
-      } catch (_: Exception) {
-        onDone()
+    val id = "handy_${System.currentTimeMillis()}"
+    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+      override fun onStart(utteranceId: String?) {
+        mainHandler.post { if (myGen == speakGen.get()) onStart() }
       }
-    }
-  }
-
-  private fun speakNative(clean: String, onStart: () -> Unit, onDone: () -> Unit) {
-    mainHandler.post {
-      val engine = tts
-      if (!ttsReady || engine == null) {
-        onDone()
-        return@post
+      override fun onDone(utteranceId: String?) {
+        mainHandler.post { if (myGen == speakGen.get()) onDone() }
       }
-      val id = "handy_${System.currentTimeMillis()}"
-      engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) { onStart() }
-        override fun onDone(utteranceId: String?) { onDone() }
-        @Deprecated("Deprecated in Java")
-        override fun onError(utteranceId: String?) { onDone() }
-      })
-      engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, id)
+      @Deprecated("Deprecated in Java")
+      override fun onError(utteranceId: String?) {
+        mainHandler.post { if (myGen == speakGen.get()) onDone() }
+      }
+    })
+    val res = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, id)
+    if (res == TextToSpeech.ERROR && myGen == speakGen.get()) {
+      onDone()
     }
   }
 
   fun stopSpeaking() {
+    speakGen.incrementAndGet()
+    try { piper.stop() } catch (_: Exception) {}
     mainHandler.post { stopSpeakingSync() }
   }
 
