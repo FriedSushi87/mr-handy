@@ -1412,7 +1412,9 @@ export class CompanionBridgeServer extends EventEmitter {
             return ext ? { ok: true, timer: ext } : { ok: false, error: 'No matching active timer.' };
           }
           if (act === 'cancel') {
-            return { ok: true, ...this.timerManager.cancel(String(args.label || 'all')) };
+            const target = args.label ? String(args.label).trim() : '';
+            const res = this.timerManager.cancel(target);
+            return { ok: res.removed > 0, ...res };
           }
           return { ok: true, timers: this.timerManager.list() };
         }

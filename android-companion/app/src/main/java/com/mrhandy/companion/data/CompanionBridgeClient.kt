@@ -77,6 +77,7 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     .readTimeout(1600, TimeUnit.MILLISECONDS)
     .build()
 
+  private val wsGen = java.util.concurrent.atomic.AtomicInteger(0)
   @Volatile private var ws: WebSocket? = null
   @Volatile private var activeBaseUrlCache: String = ""
   @Volatile private var activeBaseUrlAt: Long = 0L
@@ -572,7 +573,8 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     wsIntentionalClose = false
     wsReconnectAttempt = 0
     cancelPendingReconnect()
-    openWebSocketNow()
+    val gen = wsGen.incrementAndGet()
+    Thread { openWebSocketNow(gen) }.start()
   }
 
   private fun cancelPendingReconnect() {
@@ -580,8 +582,8 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     pendingReconnectRunnable = null
   }
 
-  private fun scheduleReconnect() {
-    if (wsIntentionalClose) return
+  private fun scheduleReconnect(forGen: Int) {
+    if (wsIntentionalClose || forGen != wsGen.get()) return
     val token = prefs.getBridgeToken()
     val cfg = prefs.loadConfig()
     if (token.isBlank() || (cfg.bridgeUrl.isBlank() && cfg.bridgeLanUrl.isBlank())) return
@@ -595,15 +597,17 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     }
     wsReconnectAttempt++
     val r = Runnable {
-      if (!wsIntentionalClose) {
-        Thread { openWebSocketNow() }.start()
+      if (!wsIntentionalClose && forGen == wsGen.get()) {
+        val nextGen = wsGen.incrementAndGet()
+        Thread { openWebSocketNow(nextGen) }.start()
       }
     }
     pendingReconnectRunnable = r
     mainHandler.postDelayed(r, delayMs)
   }
 
-  private fun openWebSocketNow() {
+  private fun openWebSocketNow(myGen: Int) {
+    if (wsIntentionalClose || myGen != wsGen.get()) return
     val onConnectedChange = wsOnConnected ?: return
     val onSyncEvent = wsOnSync ?: return
     val onChatEvent = wsOnChatUpdated
@@ -613,6 +617,7 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     ws = null
 
     val url = resolveBestBaseUrl(forceRefresh = wsReconnectAttempt > 0)
+    if (wsIntentionalClose || myGen != wsGen.get()) return
     val token = prefs.getBridgeToken()
     if (url.isBlank() || token.isBlank()) {
       onConnectedChange(false)
@@ -624,15 +629,20 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
       .header("Authorization", "Bearer $token")
       .build()
 
-    ws = http.newWebSocket(
+    val socket = http.newWebSocket(
       req,
       object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+          if (myGen != wsGen.get()) {
+            try { webSocket.close(1000, "Superseded") } catch (_: Exception) {}
+            return
+          }
           wsReconnectAttempt = 0
           onConnectedChange(true)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+          if (myGen != wsGen.get()) return
           try {
             val env = JSONObject(text)
             val type = env.optString("type")
@@ -683,21 +693,29 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+          if (myGen != wsGen.get()) return
           onConnectedChange(false)
-          if (code != 4003 && !wsIntentionalClose) scheduleReconnect()
+          if (code != 4003 && !wsIntentionalClose) scheduleReconnect(myGen)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+          if (myGen != wsGen.get()) return
           onConnectedChange(false)
           invalidateRouteCache()
-          if (response?.code != 401 && !wsIntentionalClose) scheduleReconnect()
+          if (response?.code != 401 && !wsIntentionalClose) scheduleReconnect(myGen)
         }
       }
     )
+    if (myGen != wsGen.get()) {
+      try { socket.close(1000, "Superseded") } catch (_: Exception) {}
+    } else {
+      ws = socket
+    }
   }
 
   fun disconnectWebSocket() {
     wsIntentionalClose = true
+    wsGen.incrementAndGet()
     cancelPendingReconnect()
     try { ws?.close(1000, "Client closing") } catch (_: Exception) {}
     ws = null

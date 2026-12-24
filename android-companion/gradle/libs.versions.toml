@@ -3,7 +3,9 @@ androidGradlePlugin = "9.0.1"
 androidxCore = "1.16.0"
 androidxLifecycle = "2.10.0"
 androidxActivity = "1.10.1"
+androidxFragment = "1.8.9"
 androidxComposeBom = "2026.03.01"
+commonsCompress = "1.27.1"
 coroutines = "1.10.2"
 junit = "4.13.2"
 kotlin = "2.3.20"
@@ -13,6 +15,7 @@ playServicesCodeScanner = "16.1.0"
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidxCore" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidxActivity" }
+androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "androidxFragment" }
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "androidxComposeBom" }
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 androidx-compose-material-icons = { group = "androidx.compose.material", name = "material-icons-extended" }
@@ -26,6 +29,7 @@ androidx-savedstate-ktx = { module = "androidx.savedstate:savedstate-ktx", versi
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 play-services-code-scanner = { module = "com.google.android.gms:play-services-code-scanner", version.ref = "playServicesCodeScanner" }
+commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commonsCompress" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

@@ -722,78 +722,18 @@ export async function runDirectDesktopAgent(options: {
     };
   }
 
+  // Reserve single-run lock BEFORE async MCP connection so stop/concurrent calls never race!
+  activeRunActive = true;
+  activeAbortReason = null;
+  activeAbortController = new AbortController();
+  activeSteeringQueue.length = 0;
+
   const model =
     options.preferredModel || (options.complexity === 'advanced' ? 'gemini-4-neon' : 'gemini-4-hydrogen');
   const tierLabel =
     model === 'gemini-4-neon'
       ? 'Direct Windows-MCP • Gemini 4 Neon'
       : 'Direct Windows-MCP • Gemini 4 Hydrogen';
-
-  const tools = await sharedMcpClient.ensureConnected();
-  if (!tools.length) {
-    throw new Error('windows-mcp connected but exposed 0 tools.');
-  }
-
-  // Keep only the high-value core desktop tools to cut token bloat & speed up every LLM turn by ~2x
-  const CORE_TOOLS = new Set([
-    'PowerShell',
-    'App',
-    'Click',
-    'Type',
-    'Shortcut',
-    'Scroll',
-    'Screenshot',
-    'Snapshot',
-    'FileSystem',
-    'Wait',
-    'Clipboard',
-    'Process',
-  ]);
-  const selectedTools = tools.filter((t) => CORE_TOOLS.has(t.name));
-  const activeTools = selectedTools.length >= 4 ? selectedTools : tools;
-
-  const functionDeclarations = [
-    ...LOCAL_TURBO_TOOLS,
-    ...activeTools.map((t) => ({
-      name: t.name,
-      description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 320),
-      parameters: sanitizeSchemaForGemini(t.inputSchema),
-    })),
-  ];
-
-  const genaiMod = await (Function('return import("@google/genai")')() as Promise<{
-    GoogleGenAI: new (opts: Record<string, unknown>) => {
-      models: {
-        generateContent: (opts: Record<string, unknown>) => Promise<{
-          text?: string;
-          functionCalls?: Array<{ name?: string; args?: Record<string, unknown> }>;
-          candidates?: Array<{ content?: Record<string, unknown> }>;
-        }>;
-      };
-    };
-  }>);
-
-  const ai = new genaiMod.GoogleGenAI({
-    apiKey: options.apiKey,
-    httpOptions: { timeout: 45_000 },
-  });
-
-  const dynamicSkills = loadRelevantMicroSkills(options.task);
-  const contents: Array<Record<string, unknown>> = [
-    {
-      role: 'user',
-      parts: [
-        {
-          text: `Execute this task on the user's Windows PC as FAST and DIRECTLY as possible:\n\n"${options.task}"\n\nMCP Turbo v0.5 Core Playbook:\n1. CLI / URL SHORTCUTS FIRST: For websites, subreddits, Gmail, Steam, or Windows Settings, immediately call PowerShell \`Start-Process\`. For desktop apps, try \`App(mode="switch")\` first before \`launch\`.\n2. UIA + BATCHED ACTIONS SECOND (0 vision tokens!): Call \`UIA_Scan\` for interactive element IDs (\`e1\`, \`e2\`, ...) and active monitor (\`Display=[i]\`). Chain clicks/paste/hotkeys in ONE \`BatchActions\` call with \`capture_after: true\` to get a settled screenshot in the SAME turn (halves latency!).\n3. VISUAL FALLBACK LAST: Only call \`Screenshot\` when UIA cannot see the target. NEVER call \`Screenshot\` twice in a row, and never wait > 1s.\n4. SAFETY & STEERING: Obey any [LIVE USER STEERING] update immediately. Never execute destructive deletes, outbound email sends, or purchases without explicit confirmation. Finish with a crisp 1-sentence summary.${dynamicSkills}`,
-        },
-      ],
-    },
-  ];
-
-  activeRunActive = true;
-  activeAbortReason = null;
-  activeAbortController = new AbortController();
-  activeSteeringQueue.length = 0;
 
   let stepsExecuted = 0;
   let lastScreenshotDataUrl: string | undefined;
@@ -804,15 +744,104 @@ export async function runDirectDesktopAgent(options: {
     return `${tierLabel} • ${stepsExecuted} step${stepsExecuted === 1 ? '' : 's'} in ${sec}s`;
   };
   let mouseWatchTimer: NodeJS.Timeout | null = null;
+  const stopMouseWatch = () => {
+    if (mouseWatchTimer) {
+      clearInterval(mouseWatchTimer);
+      mouseWatchTimer = null;
+    }
+  };
 
-  const startMouseWatch = () => {
-    if (options.mouseGrabAbort === false) return;
-    stopMouseWatch();
-    let origin = screen.getCursorScreenPoint();
-    // 140px deadzone completely ignores optical gaming mouse micro-jitter (unlike 1-5px triggers!)
-    const THRESHOLD_PX = 140;
-    mouseWatchTimer = setInterval(() => {
-      if (activeAbortReason) return;
+  try {
+    let tools: McpToolDef[];
+    try {
+      tools = await sharedMcpClient.ensureConnected();
+    } catch (err) {
+      if (activeAbortReason) {
+        return {
+          status: 'aborted',
+          summary: activeAbortReason,
+          tierUsed: tierLabel,
+          stepsExecuted: 0,
+        };
+      }
+      throw err;
+    }
+    if (activeAbortReason) {
+      return {
+        status: 'aborted',
+        summary: activeAbortReason,
+        tierUsed: tierLabel,
+        stepsExecuted: 0,
+      };
+    }
+    if (!tools.length) {
+      throw new Error('windows-mcp connected but exposed 0 tools.');
+    }
+
+    // Keep only the high-value core desktop tools to cut token bloat & speed up every LLM turn by ~2x
+    const CORE_TOOLS = new Set([
+      'PowerShell',
+      'App',
+      'Click',
+      'Type',
+      'Shortcut',
+      'Scroll',
+      'Screenshot',
+      'Snapshot',
+      'FileSystem',
+      'Wait',
+      'Clipboard',
+      'Process',
+    ]);
+    const selectedTools = tools.filter((t) => CORE_TOOLS.has(t.name));
+    const activeTools = selectedTools.length >= 4 ? selectedTools : tools;
+
+    const functionDeclarations = [
+      ...LOCAL_TURBO_TOOLS,
+      ...activeTools.map((t) => ({
+        name: t.name,
+        description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 320),
+        parameters: sanitizeSchemaForGemini(t.inputSchema),
+      })),
+    ];
+
+    const genaiMod = await (Function('return import("@google/genai")')() as Promise<{
+      GoogleGenAI: new (opts: Record<string, unknown>) => {
+        models: {
+          generateContent: (opts: Record<string, unknown>) => Promise<{
+            text?: string;
+            functionCalls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+            candidates?: Array<{ content?: Record<string, unknown> }>;
+          }>;
+        };
+      };
+    }>);
+
+    const ai = new genaiMod.GoogleGenAI({
+      apiKey: options.apiKey,
+      httpOptions: { timeout: 45_000 },
+    });
+
+    const dynamicSkills = loadRelevantMicroSkills(options.task);
+    const contents: Array<Record<string, unknown>> = [
+      {
+        role: 'user',
+        parts: [
+          {
+            text: `Execute this task on the user's Windows PC as FAST and DIRECTLY as possible:\n\n"${options.task}"\n\nMCP Turbo v0.5 Core Playbook:\n1. CLI / URL SHORTCUTS FIRST: For websites, subreddits, Gmail, Steam, or Windows Settings, immediately call PowerShell \`Start-Process\`. For desktop apps, try \`App(mode="switch")\` first before \`launch\`.\n2. UIA + BATCHED ACTIONS SECOND (0 vision tokens!): Call \`UIA_Scan\` for interactive element IDs (\`e1\`, \`e2\`, ...) and active monitor (\`Display=[i]\`). Chain clicks/paste/hotkeys in ONE \`BatchActions\` call with \`capture_after: true\` to get a settled screenshot in the SAME turn (halves latency!).\n3. VISUAL FALLBACK LAST: Only call \`Screenshot\` when UIA cannot see the target. NEVER call \`Screenshot\` twice in a row, and never wait > 1s.\n4. SAFETY & STEERING: Obey any [LIVE USER STEERING] update immediately. Never execute destructive deletes, outbound email sends, or purchases without explicit confirmation. Finish with a crisp 1-sentence summary.${dynamicSkills}`,
+          },
+        ],
+      },
+    ];
+
+    const startMouseWatch = () => {
+      if (options.mouseGrabAbort === false) return;
+      stopMouseWatch();
+      let origin = screen.getCursorScreenPoint();
+      // 140px deadzone completely ignores optical gaming mouse micro-jitter (unlike 1-5px triggers!)
+      const THRESHOLD_PX = 140;
+      mouseWatchTimer = setInterval(() => {
+        if (activeAbortReason) return;
       try {
         const cur = screen.getCursorScreenPoint();
         const dist = Math.hypot(cur.x - origin.x, cur.y - origin.y);
@@ -831,15 +860,7 @@ export async function runDirectDesktopAgent(options: {
     }, 160);
   };
 
-  const stopMouseWatch = () => {
-    if (mouseWatchTimer) {
-      clearInterval(mouseWatchTimer);
-      mouseWatchTimer = null;
-    }
-  };
-
-  try {
-    for (let step = 0; step < maxSteps; step++) {
+  for (let step = 0; step < maxSteps; step++) {
       if (activeAbortReason) {
         return {
           status: 'aborted',
@@ -925,9 +946,19 @@ export async function runDirectDesktopAgent(options: {
 
       const calls = response.functionCalls || [];
       if (!calls.length) {
+        const cleanText = String(response.text || '').trim();
+        if (!cleanText && !candidateContent) {
+          return {
+            status: 'error',
+            summary: 'Desktop control model returned an empty response without completing the task.',
+            tierUsed: formatTierWithTelemetry(),
+            stepsExecuted,
+            lastScreenshotDataUrl,
+          };
+        }
         return {
           status: 'completed',
-          summary: (response.text || 'Completed the desktop task.').trim(),
+          summary: cleanText || 'Completed the desktop task.',
           tierUsed: formatTierWithTelemetry(),
           stepsExecuted,
           lastScreenshotDataUrl,
@@ -1091,8 +1122,8 @@ export async function runDirectDesktopAgent(options: {
     }
 
     return {
-      status: 'completed',
-      summary: `Executed ${stepsExecuted} desktop steps toward your request. Check your screen to confirm the final state.`,
+      status: 'error',
+      summary: `Reached the ${maxSteps}-step desktop control limit (${stepsExecuted} steps executed) without finishing. Check your screen to confirm the current state.`,
       tierUsed: formatTierWithTelemetry(),
       stepsExecuted,
       lastScreenshotDataUrl,
@@ -1141,45 +1172,6 @@ export async function runExternalDesktopAgent(options: {
     };
   }
 
-  const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
-  const model = (options.model?.trim() || 'anthropic/claude-sonnet-4').replace(/:batch$/i, '');
-  const tierLabel = `Direct Windows-MCP • External (${model})`;
-
-  options.onProgress?.('Connecting to Windows-MCP desktop engine…');
-  const mcpTools = await sharedMcpClient.ensureConnected();
-  if (!mcpTools.length) {
-    throw new Error('Windows-MCP connected but reported 0 tools.');
-  }
-
-  const oaTurboTools = LOCAL_TURBO_TOOLS.map((t) => ({
-    type: 'function',
-    function: {
-      name: t.name,
-      description: t.description,
-      parameters: toOpenAiSchema(t.parameters as Record<string, unknown>),
-    },
-  }));
-  const oaTools = [
-    ...oaTurboTools,
-    ...mcpTools.map((t: McpToolDef) => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 320),
-        parameters: (t.inputSchema as Record<string, unknown>) || { type: 'object', properties: {} },
-      },
-    })),
-  ];
-
-  const dynamicSkills = loadRelevantMicroSkills(options.task);
-  const messages: Array<Record<string, unknown>> = [
-    {
-      role: 'system',
-      content: `You are Mr. Handy's Windows Desktop Control agent. Prefer PowerShell/App shortcuts and UIA_Scan + BatchActions first, use Screenshot only when needed, never execute destructive deletes/purchases/sends without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}`,
-    },
-    { role: 'user', content: options.task },
-  ];
-
   activeRunActive = true;
   activeAbortReason = null;
   activeAbortController = new AbortController();
@@ -1196,7 +1188,68 @@ export async function runExternalDesktopAgent(options: {
     }
   };
 
-  const startMouseWatch = () => {
+  const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const model = (options.model?.trim() || 'anthropic/claude-sonnet-4').replace(/:batch$/i, '');
+  const tierLabel = `Direct Windows-MCP • External (${model})`;
+
+  try {
+    options.onProgress?.('Connecting to Windows-MCP desktop engine…');
+    let mcpTools: McpToolDef[];
+    try {
+      mcpTools = await sharedMcpClient.ensureConnected();
+    } catch (err) {
+      if (activeAbortReason) {
+        return {
+          status: 'aborted',
+          summary: activeAbortReason,
+          tierUsed: tierLabel,
+          stepsExecuted: 0,
+        };
+      }
+      throw err;
+    }
+    if (activeAbortReason) {
+      return {
+        status: 'aborted',
+        summary: activeAbortReason,
+        tierUsed: tierLabel,
+        stepsExecuted: 0,
+      };
+    }
+    if (!mcpTools.length) {
+      throw new Error('Windows-MCP connected but reported 0 tools.');
+    }
+
+    const oaTurboTools = LOCAL_TURBO_TOOLS.map((t) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: toOpenAiSchema(t.parameters as Record<string, unknown>),
+      },
+    }));
+    const oaTools = [
+      ...oaTurboTools,
+      ...mcpTools.map((t: McpToolDef) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: (t.description || `Windows desktop tool ${t.name}`).slice(0, 320),
+          parameters: (t.inputSchema as Record<string, unknown>) || { type: 'object', properties: {} },
+        },
+      })),
+    ];
+
+    const dynamicSkills = loadRelevantMicroSkills(options.task);
+    const messages: Array<Record<string, unknown>> = [
+      {
+        role: 'system',
+        content: `You are Mr. Handy's Windows Desktop Control agent. Prefer PowerShell/App shortcuts and UIA_Scan + BatchActions first, use Screenshot only when needed, never execute destructive deletes/purchases/sends without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}`,
+      },
+      { role: 'user', content: options.task },
+    ];
+
+    const startMouseWatch = () => {
     if (options.mouseGrabAbort === false) return;
     stopMouseWatch();
     const origin = screen.getCursorScreenPoint();
@@ -1219,8 +1272,7 @@ export async function runExternalDesktopAgent(options: {
     }, 160);
   };
 
-  try {
-    for (let step = 0; step < 18; step++) {
+  for (let step = 0; step < 18; step++) {
       if (activeAbortReason) {
         return {
           status: 'aborted',
@@ -1297,9 +1349,19 @@ export async function runExternalDesktopAgent(options: {
 
       if (!calls.length) {
         const sec = Math.max(0.1, (Date.now() - runStartMs) / 1000).toFixed(1);
+        const contentText = (msg?.content || '').trim();
+        if (!msg || (!contentText && stepsExecuted === 0)) {
+          return {
+            status: 'error',
+            summary: 'External desktop provider returned an empty response with no tool actions.',
+            tierUsed: `${tierLabel} • ${stepsExecuted} steps in ${sec}s`,
+            stepsExecuted,
+            lastScreenshotDataUrl,
+          };
+        }
         return {
           status: 'completed',
-          summary: (msg?.content || '').trim() || `Completed desktop task in ${stepsExecuted} steps.`,
+          summary: contentText || `Completed desktop task in ${stepsExecuted} steps.`,
           tierUsed: `${tierLabel} • ${stepsExecuted} steps in ${sec}s`,
           stepsExecuted,
           lastScreenshotDataUrl,
@@ -1410,8 +1472,8 @@ export async function runExternalDesktopAgent(options: {
 
     const sec = Math.max(0.1, (Date.now() - runStartMs) / 1000).toFixed(1);
     return {
-      status: 'completed',
-      summary: `Executed ${stepsExecuted} desktop steps toward your request.`,
+      status: 'error',
+      summary: `Reached maximum desktop control steps (${stepsExecuted} executed) without completing the task.`,
       tierUsed: `${tierLabel} • ${stepsExecuted} steps in ${sec}s`,
       stepsExecuted,
       lastScreenshotDataUrl,

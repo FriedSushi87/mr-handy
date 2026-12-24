@@ -221,6 +221,8 @@
 
   document.getElementById('btn-clear-board').addEventListener('click', async () => {
     if (!latestCards.length) return;
+    // Capture intended board ID BEFORE awaiting confirmation so a background board switch never clears the wrong board!
+    const targetBoardId = selectBoard.value;
     const ok = await openModal({
       title: 'Clear All Cards?',
       desc: `Remove all ${latestCards.length} cards from this Workshop project board?`,
@@ -229,8 +231,8 @@
     });
     if (ok) {
       editingCardId = null;
-      await aura.warRoomClear();
-      showToast('Cleared board cards.');
+      const cleared = await aura.warRoomClear(targetBoardId);
+      showToast(cleared ? 'Cleared board cards.' : 'Board changed or no longer exists.');
     }
   });
 
@@ -242,11 +244,15 @@
       okLabel: 'Add Note',
     });
     if (title) {
-      await aura.warRoomPin({
-        kind: 'note',
-        title,
-        content: 'Click ✎ to edit this note…',
-      });
+      try {
+        await aura.warRoomPin({
+          kind: 'note',
+          title,
+          content: 'Click ✎ to edit this note…',
+        });
+      } catch (err) {
+        showToast(String(err?.message || err || 'Could not add note (board full).'));
+      }
     }
   });
 
@@ -277,12 +283,17 @@
     });
     if (name) {
       editingCardId = null;
-      await aura.warRoomCreateBoard(name);
-      showToast(`Created board "${name}"`);
+      try {
+        await aura.warRoomCreateBoard(name);
+        showToast(`Created board "${name}"`);
+      } catch (err) {
+        showToast(String(err?.message || err || 'Board limit reached (max 25).'));
+      }
     }
   });
 
   btnDelBoard.addEventListener('click', async () => {
+    const targetBoardId = selectBoard.value;
     const opt = selectBoard.options[selectBoard.selectedIndex];
     const label = opt ? opt.textContent : 'this board';
     const ok = await openModal({
@@ -293,7 +304,7 @@
     });
     if (ok) {
       editingCardId = null;
-      await aura.warRoomDeleteBoard(selectBoard.value);
+      await aura.warRoomDeleteBoard(targetBoardId);
       showToast('Deleted project board.');
     }
   });

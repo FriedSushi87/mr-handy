@@ -44,6 +44,7 @@ class VoiceManager(
   @Volatile private var ttsReady = false
   @Volatile private var preferredVoiceName = ""
   private var mediaPlayer: MediaPlayer? = null
+  val piper = PiperOfflineTtsEngine(context)
 
   init {
     tts = TextToSpeech(context.applicationContext) { status ->
@@ -161,6 +162,7 @@ class VoiceManager(
   }
 
   private fun stopSpeakingSync() {
+    try { piper.stop() } catch (_: Exception) {}
     try { tts?.stop() } catch (_: Exception) {}
     try {
       mediaPlayer?.stop()
@@ -345,11 +347,30 @@ class VoiceManager(
 
     stopSpeaking()
 
+    if (mode == VoiceOutputMode.PIPER_OFFLINE) {
+      val started = piper.speak(
+        text = clean,
+        onStart = { mainHandler.post { onStart() } },
+        onDone = { mainHandler.post { onDone() } }
+      )
+      if (started) return
+      // Graceful fallback if offline Piper pack hasn't been downloaded yet
+      speakNative(clean, onStart, onDone)
+      return
+    }
+
     if (mode == VoiceOutputMode.WINDOWS_BRIDGE) {
       scope.launch(Dispatchers.IO) {
         val (bytes, _) = bridge.synthesizeWindowsTts(clean)
         if (bytes != null && bytes.isNotEmpty()) {
           playAudioBytes(bytes, onStart, onDone)
+        } else if (piper.isInstalled()) {
+          val started = piper.speak(
+            text = clean,
+            onStart = { mainHandler.post { onStart() } },
+            onDone = { mainHandler.post { onDone() } }
+          )
+          if (!started) speakNative(clean, onStart, onDone)
         } else {
           speakNative(clean, onStart, onDone)
         }
@@ -418,6 +439,7 @@ class VoiceManager(
   fun shutdown() {
     stopListening()
     stopSpeaking()
+    piper.release()
     mainHandler.post {
       tts?.shutdown()
       tts = null

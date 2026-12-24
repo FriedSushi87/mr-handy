@@ -62,6 +62,7 @@ export class BackgroundAgentManager extends EventEmitter {
   private agents: BackgroundAgentRecord[] = [];
   private timers = new Map<string, NodeJS.Timeout>();
   private inFlight = new Set<string>();
+  private isShutDown = false;
   private localQueue: Promise<void> = Promise.resolve();
 
   constructor(settingsStore: SettingsStore) {
@@ -172,14 +173,23 @@ export class BackgroundAgentManager extends EventEmitter {
           : undefined,
     };
 
-    this.agents.unshift(record);
-    if (this.agents.length > 50) {
-      const evicted = this.agents.slice(50);
-      for (const e of evicted) {
-        this.clearTimer(e.id);
+    // Capacity guard: recycle ONLY finished history (completed/error) so active workers/reminders NEVER lose their timers!
+    if (this.agents.length >= 50) {
+      let idxToEvict = -1;
+      for (let i = this.agents.length - 1; i >= 0; i--) {
+        if (this.agents[i].status === 'completed' || this.agents[i].status === 'error') {
+          idxToEvict = i;
+          break;
+        }
       }
-      this.agents = this.agents.slice(0, 50);
+      if (idxToEvict === -1) {
+        throw new Error('Maximum of 50 active background workers reached. Pause or remove an active worker first.');
+      }
+      const [evicted] = this.agents.splice(idxToEvict, 1);
+      if (evicted) this.clearTimer(evicted.id);
     }
+
+    this.agents.unshift(record);
     this.emitUpdated();
 
     if (kind === 'research' || kind === 'builder') {
@@ -206,11 +216,13 @@ export class BackgroundAgentManager extends EventEmitter {
 
   private scheduleWatcher(record: BackgroundAgentRecord, customDelayMs?: number): void {
     this.clearTimer(record.id);
+    if (this.isShutDown) return;
     const intervalMs = Math.max(60_000, Math.round((record.intervalMinutes || 30) * 60_000));
     const delayMs = customDelayMs !== undefined ? Math.max(5000, customDelayMs) : intervalMs;
     record.nextRunAt = Date.now() + delayMs;
     const handle = setTimeout(() => {
       this.timers.delete(record.id);
+      if (this.isShutDown) return;
       const current = this.agents.find((x) => x.id === record.id);
       if (!current || current.status === 'paused') return;
       if (current.status === 'running' || this.inFlight.has(record.id)) {
@@ -218,6 +230,7 @@ export class BackgroundAgentManager extends EventEmitter {
         return;
       }
       void this.executeAgent(record.id).finally(() => {
+        if (this.isShutDown) return;
         const after = this.agents.find((x) => x.id === record.id);
         if (after && after.status !== 'paused') {
           this.scheduleWatcher(after);
@@ -230,6 +243,7 @@ export class BackgroundAgentManager extends EventEmitter {
 
   private scheduleReminderTimer(record: BackgroundAgentRecord, delayMs: number): void {
     this.clearTimer(record.id);
+    if (this.isShutDown) return;
     record.nextRunAt = Date.now() + delayMs;
     const handle = setTimeout(() => {
       this.timers.delete(record.id);
@@ -270,11 +284,17 @@ export class BackgroundAgentManager extends EventEmitter {
       });
       return found;
     }
+    const wasPausedWatcher = found.kind === 'watcher' && found.status === 'paused';
     if (found.status === 'paused') {
       found.status = found.kind === 'watcher' ? 'scheduled' : 'running';
     }
     await this.executeAgent(id, true);
-    return this.agents.find((a) => a.id === id) || null;
+    const after = this.agents.find((a) => a.id === id) || null;
+    if (after && after.kind === 'watcher' && after.status !== 'paused' && (wasPausedWatcher || !this.timers.has(after.id))) {
+      this.scheduleWatcher(after);
+      this.save();
+    }
+    return after;
   }
 
   togglePause(id: string): BackgroundAgentRecord | null {
@@ -325,7 +345,14 @@ export class BackgroundAgentManager extends EventEmitter {
     target.status = 'running';
     target.lastError = undefined;
     this.emitUpdated();
-    void this.executeAgent(target.id, true);
+    void this.executeAgent(target.id, true).finally(() => {
+      if (this.isShutDown) return;
+      const after = this.agents.find((a) => a.id === target.id);
+      if (after && after.kind === 'watcher' && after.status !== 'paused' && !this.timers.has(after.id)) {
+        this.scheduleWatcher(after);
+        this.save();
+      }
+    });
     return target;
   }
 
@@ -597,6 +624,7 @@ export class BackgroundAgentManager extends EventEmitter {
   }
 
   shutdown(): void {
+    this.isShutDown = true;
     for (const id of this.timers.keys()) {
       this.clearTimer(id);
     }

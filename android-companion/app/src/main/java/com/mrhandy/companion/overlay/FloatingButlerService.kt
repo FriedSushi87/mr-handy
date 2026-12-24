@@ -18,14 +18,21 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -584,13 +591,18 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
       WindowManager.LayoutParams.MATCH_PARENT,
       WindowManager.LayoutParams.MATCH_PARENT,
       overlayType(),
-      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+      0,
       PixelFormat.TRANSLUCENT
     ).apply {
       gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+      @Suppress("DEPRECATION")
       softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        fitInsetsTypes = WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars() or WindowInsets.Type.ime()
+      }
     }
 
+    val imeBottomPxState = mutableStateOf(0)
     // Intercept Back key on the overlay container to collapse smoothly back to the floating micro-robot
     val container = object : FrameLayout(this) {
       override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -602,17 +614,27 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
       }
     }
     attachLifecycleOwners(container)
+    ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
+      val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+      imeBottomPxState.value = imeBottom
+      ViewCompat.onApplyWindowInsets(v, insets)
+    }
 
     val cv = ComposeView(this).apply {
       attachLifecycleOwners(this)
       setContent {
         MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF38BDF8))) {
           val focusManager = LocalFocusManager.current
+          val imeBottomPx by imeBottomPxState
+          val imeOpen = imeBottomPx > 0
           // Full-screen translucent scrim: tapping anywhere outside the floating chat card clears focus (closes Paste/Autofill popups) and collapses back to the robot!
-          Box(
+          BoxWithConstraints(
             modifier = Modifier
               .fillMaxSize()
               .background(Color(0x5A020617))
+              .statusBarsPadding()
+              .navigationBarsPadding()
+              .imePadding()
               .clickable(
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() }
@@ -622,11 +644,12 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
               },
             contentAlignment = Alignment.BottomCenter
           ) {
+            val compactForKeyboard = imeOpen || maxHeight < 520.dp
             Box(
               modifier = Modifier
-                .fillMaxWidth(0.93f)
-                .fillMaxHeight(0.64f)
-                .padding(bottom = 26.dp)
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(if (compactForKeyboard) 0.92f else 0.64f)
+                .padding(bottom = if (compactForKeyboard) 8.dp else 18.dp, top = if (compactForKeyboard) 8.dp else 12.dp)
                 .clickable(
                   indication = null,
                   interactionSource = remember { MutableInteractionSource() }
@@ -640,6 +663,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
                 onCollapseToOrb = { hideExpandedChatOverlay() },
                 onTuckToNotif = { tuckIntoNotificationBar() },
                 onOpenFullApp = {
+                  handyApp.requestOpenChatTab()
                   hideExpandedChatOverlay()
                   startActivity(Intent(this@FloatingButlerService, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
@@ -702,8 +726,7 @@ private fun FloatingChatCard(
   val approval by app.pendingApproval.collectAsState()
   val bridgeOnline by app.bridgeOnline.collectAsState()
   val liveTranscript by app.liveTranscript.collectAsState()
-
-  var draft by remember { mutableStateOf("") }
+  val draft by app.chatDraft.collectAsState()
   val listState = rememberLazyListState()
 
   LaunchedEffect(messages.size) {
@@ -883,7 +906,7 @@ private fun FloatingChatCard(
 
         OutlinedTextField(
           value = draft,
-          onValueChange = { draft = it },
+          onValueChange = { app.setChatDraft(it) },
           placeholder = { Text("Ask Mr. Handy…", fontSize = 13.sp) },
           singleLine = true,
           modifier = Modifier.weight(1f),
@@ -899,8 +922,9 @@ private fun FloatingChatCard(
         IconButton(
           onClick = {
             if (draft.isNotBlank()) {
-              app.sendUserPrompt(draft, speakReply = cfg.autoSpeakTypedReplies)
-              draft = ""
+              val toSend = draft
+              app.setChatDraft("")
+              app.sendUserPrompt(toSend, speakReply = cfg.autoSpeakTypedReplies)
             }
           },
           modifier = Modifier

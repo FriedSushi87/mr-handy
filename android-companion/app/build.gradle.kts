@@ -10,8 +10,11 @@ android {
     applicationId = "com.mrhandy.companion"
     minSdk = 26
     targetSdk = 35
-    versionCode = 5
-    versionName = "0.9.0-alpha.5"
+    versionCode = 6
+    versionName = "0.9.0-alpha.6"
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
   }
 
   buildTypes {
@@ -51,6 +54,7 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.activity.compose)
+  implementation(libs.androidx.fragment)
   implementation(libs.androidx.savedstate.ktx)
   implementation(libs.kotlinx.coroutines.android)
 
@@ -62,5 +66,7 @@ dependencies {
 
   implementation(libs.okhttp)
   implementation(libs.play.services.code.scanner)
+  implementation(libs.commons.compress)
+  implementation(files("libs/sherpa-onnx-1.12.40.aar"))
   testImplementation(libs.junit)
 }

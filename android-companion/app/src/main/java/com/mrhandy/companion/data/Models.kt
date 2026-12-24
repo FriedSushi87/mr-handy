@@ -27,7 +27,8 @@ enum class ProviderMode(val id: String, val label: String) {
 }
 
 enum class VoiceOutputMode(val id: String, val label: String) {
-  ANDROID_NATIVE("native", "Android British TTS (Offline)"),
+  PIPER_OFFLINE("piper", "Offline British Neural (Piper Alan)"),
+  ANDROID_NATIVE("native", "Android System TTS (Offline)"),
   WINDOWS_BRIDGE("windows", "Home PC Neural Voice (Edge/Piper)"),
   MUTED("muted", "Silent (Text Only)");
 
@@ -86,7 +87,11 @@ data class AgentActivityItem(
   val target: String,
   val status: String, // "running" | "ok" | "denied" | "error"
   val detail: String,
-  val timestampMs: Long = System.currentTimeMillis()
+  val timestampMs: Long = System.currentTimeMillis(),
+  val undoLabel: String = "",
+  val undoActionKind: String = "", // "pc_action" | "phone_prompt"
+  val undoActionName: String = "",
+  val undoActionValue: String = ""
 )
 
 data class PendingApproval(

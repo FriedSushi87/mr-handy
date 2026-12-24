@@ -1039,11 +1039,30 @@ class DeviceExecutor(private val context: Context) {
     }
   }
 
+  companion object {
+    /**
+     * API-26-compatible bounded stream reader (avoids java.io.InputStream.readNBytes which requires Android API 33!).
+     */
+    internal fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray {
+      if (maxBytes <= 0) return ByteArray(0)
+      val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 8192))
+      val buf = ByteArray(minOf(maxBytes, 8192))
+      var remaining = maxBytes
+      while (remaining > 0) {
+        val read = input.read(buf, 0, minOf(buf.size, remaining))
+        if (read <= 0) break
+        out.write(buf, 0, read)
+        remaining -= read
+      }
+      return out.toByteArray()
+    }
+  }
+
   fun readStorageFile(relativePath: String): Pair<Boolean, String> {
     return try {
       val f = resolveScopedStorageFile(relativePath)
       if (!f.exists() || !f.isFile) return false to "File not found: $relativePath"
-      val bytes = f.inputStream().use { it.readNBytes(48 * 1024) }
+      val bytes = f.inputStream().use { readBoundedBytes(it, 48 * 1024) }
       true to String(bytes, Charsets.UTF_8)
     } catch (e: Exception) {
       false to (e.message ?: "Read failed (grant All Files Access in Device Control if needed).")

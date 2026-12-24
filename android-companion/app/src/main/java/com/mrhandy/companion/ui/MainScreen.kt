@@ -58,6 +58,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -131,6 +132,10 @@ fun MrHandyRootScreen(
 
   var tabIndex by remember { mutableIntStateOf(0) }
   var showGuideDialog by remember { mutableStateOf(false) }
+  val openChatTabEvent by app.openChatTabEvent.collectAsState()
+  LaunchedEffect(openChatTabEvent) {
+    if (openChatTabEvent > 0) tabIndex = 0
+  }
 
   val accentColor = when (cfg.theme) {
     ThemePalette.EMERALD -> Color(0xFF3BE8B0)
@@ -304,8 +309,7 @@ private fun ConversationTab(
   val cfg by app.config.collectAsState()
   val perms by app.permissions.collectAsState()
   val clipboard = LocalClipboardManager.current
-
-  var input by remember { mutableStateOf("") }
+  val input by app.chatDraft.collectAsState()
   var onboardingFeedback by remember { mutableStateOf("") }
   val listState = rememberLazyListState()
 
@@ -533,7 +537,7 @@ private fun ConversationTab(
 
       OutlinedTextField(
         value = input,
-        onValueChange = { input = it },
+        onValueChange = { app.setChatDraft(it) },
         placeholder = { Text("Ask Mr. Handy or control this phone…", fontSize = 13.sp) },
         singleLine = true,
         modifier = Modifier.weight(1f),
@@ -543,8 +547,9 @@ private fun ConversationTab(
       IconButton(
         onClick = {
           if (input.isNotBlank()) {
-            app.sendUserPrompt(input, speakReply = app.config.value.autoSpeakTypedReplies)
-            input = ""
+            val toSend = input
+            app.setChatDraft("")
+            app.sendUserPrompt(toSend, speakReply = app.config.value.autoSpeakTypedReplies)
           }
         },
         modifier = Modifier
@@ -891,6 +896,15 @@ private fun AgentActivityTab(app: MrHandyApp) {
             if (item.detail.isNotBlank()) {
               Text(item.detail, fontSize = 11.5.sp, color = Color(0xFF94A3B8), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
+            if (item.undoLabel.isNotBlank()) {
+              Spacer(Modifier.height(6.dp))
+              OutlinedButton(
+                onClick = { app.runUndoAction(item) },
+                modifier = Modifier.height(30.dp)
+              ) {
+                Text("↩ Undo: ${item.undoLabel}", fontSize = 11.sp)
+              }
+            }
           }
         }
       }
@@ -1144,6 +1158,90 @@ private fun ConfigurationTab(
         Spacer(Modifier.width(6.dp))
         Text("Test Butler Voice", fontSize = 12.sp)
       }
+      Spacer(Modifier.height(8.dp))
+
+      // 100% Air-Gapped Offline British Neural Voice (Sherpa-ONNX + Piper Alan en_GB)
+      var piperStatus by remember { mutableStateOf(app.voice.piper.getStatus()) }
+      var piperDownloading by remember { mutableStateOf(false) }
+      var piperProgress by remember { mutableStateOf(0) }
+      var piperStage by remember { mutableStateOf("") }
+
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(10.dp))
+          .background(Color(0xFF0C1324))
+          .border(1.dp, if (piperStatus.installed) Color(0x5534D399) else Color(0x28FFFFFF), RoundedCornerShape(10.dp))
+          .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text("🎙 Offline British Neural Voice (Piper Alan)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color.White)
+          Text(
+            if (piperStatus.installed) "Installed (${String.format(Locale.US, "%.1f", piperStatus.sizeMb)} MB)" else "Not installed",
+            fontSize = 10.5.sp,
+            color = if (piperStatus.installed) Color(0xFF6EE7B7) else Color(0xFF94A3B8)
+          )
+        }
+        Text(
+          "Downloads a ~21 MB on-device British gentleman neural voice (en_GB-alan-medium int8) so Mr. Handy sounds crisp & British even when your Home PC is offline.",
+          fontSize = 11.sp,
+          color = Color(0xFF94A3B8),
+          lineHeight = 15.sp
+        )
+        if (piperDownloading) {
+          LinearProgressIndicator(
+            progress = { (piperProgress / 100f).coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth()
+          )
+          Text(piperStage.ifBlank { "Downloading ($piperProgress%)…" }, fontSize = 11.sp, color = Color(0xFF7DD3FC))
+        } else if (piperStage.isNotBlank()) {
+          Text(piperStage, fontSize = 11.sp, color = Color(0xFF93C5FD))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (!piperStatus.installed) {
+            Button(
+              enabled = !piperDownloading,
+              onClick = {
+                piperDownloading = true
+                piperProgress = 0
+                piperStage = "Starting download…"
+                app.appScope.launch {
+                  val (ok, msg) = app.voice.piper.downloadVoicePack { pct, stage ->
+                    app.appScope.launch {
+                      piperProgress = pct
+                      piperStage = stage
+                    }
+                  }
+                  piperDownloading = false
+                  piperStatus = app.voice.piper.getStatus()
+                  piperStage = msg
+                  if (ok) {
+                    voiceMode = VoiceOutputMode.PIPER_OFFLINE
+                    app.updateConfiguration(cfg.copy(voiceMode = VoiceOutputMode.PIPER_OFFLINE))
+                  }
+                }
+              }
+            ) { Text("Download (~21 MB)", fontSize = 11.5.sp) }
+          } else {
+            OutlinedButton(onClick = { app.previewVoice(VoiceOutputMode.PIPER_OFFLINE, "") }) {
+              Text("Test Alan Voice", fontSize = 11.5.sp)
+            }
+            OutlinedButton(onClick = {
+              app.voice.piper.deleteVoicePack()
+              piperStatus = app.voice.piper.getStatus()
+              piperStage = "Removed offline voice pack."
+            }) {
+              Text("Delete", fontSize = 11.5.sp, color = Color(0xFFFCA5A5))
+            }
+          }
+        }
+      }
+      Spacer(Modifier.height(6.dp))
       Spacer(Modifier.height(6.dp))
       Row(
         modifier = Modifier.fillMaxWidth(),

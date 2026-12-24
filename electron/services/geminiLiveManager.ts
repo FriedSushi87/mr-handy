@@ -636,6 +636,8 @@ function sanitizeTranscriptText(raw: string): string {
 export class GeminiLiveManager extends EventEmitter {
   private session: LiveSessionLike | null = null;
   private connected = false;
+  private connectionGen = 0;
+  private pendingConnect: Promise<void> | null = null;
   private manualVadMode = false;
   private settingsStore: SettingsStore;
   private overlayManager: ScreenOverlayManager;
@@ -700,7 +702,19 @@ export class GeminiLiveManager extends EventEmitter {
 
   async connect(): Promise<void> {
     if (this.connected && this.session) return;
+    if (this.pendingConnect) return this.pendingConnect;
 
+    const myGen = ++this.connectionGen;
+    const run = this.connectInternal(myGen).finally(() => {
+      if (this.pendingConnect === run) {
+        this.pendingConnect = null;
+      }
+    });
+    this.pendingConnect = run;
+    return run;
+  }
+
+  private async connectInternal(myGen: number): Promise<void> {
     const apiKey = this.settingsStore.getGeminiApiKey();
     if (!apiKey) {
       throw new Error('No Gemini Studio API key configured yet. Open Settings to paste your key or switch to Local Qwen4 mode.');
@@ -819,16 +833,18 @@ export class GeminiLiveManager extends EventEmitter {
       resolveSetup = null;
     }, 2500);
 
-    this.session = await ai.live.connect({
+    const newSession = await ai.live.connect({
       model: 'gemini-4-live',
       config: liveConfig,
       callbacks: {
         onopen: () => {
+          if (myGen !== this.connectionGen) return;
           this.connected = true;
           this.emit('state', 'listening' as OrbState);
           this.emit('status', 'Mr. Handy online');
         },
         onmessage: (message: Record<string, unknown>) => {
+          if (myGen !== this.connectionGen) return;
           if (message.setupComplete && resolveSetup) {
             clearTimeout(setupTimeout);
             resolveSetup();
@@ -842,6 +858,7 @@ export class GeminiLiveManager extends EventEmitter {
             resolveSetup();
             resolveSetup = null;
           }
+          if (myGen !== this.connectionGen) return;
           const msg = String((err as Error)?.message || err || 'Live WebSocket error');
           this.emit('error', msg);
           this.emit('state', 'error' as OrbState);
@@ -852,6 +869,7 @@ export class GeminiLiveManager extends EventEmitter {
             resolveSetup();
             resolveSetup = null;
           }
+          if (myGen !== this.connectionGen) return;
           this.connected = false;
           this.session = null;
           this.emit('state', 'idle' as OrbState);
@@ -873,10 +891,22 @@ export class GeminiLiveManager extends EventEmitter {
       },
     });
 
+    if (myGen !== this.connectionGen) {
+      clearTimeout(setupTimeout);
+      try {
+        newSession.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    this.session = newSession;
     await setupReady;
   }
 
   disconnect(): void {
+    this.connectionGen += 1;
+    this.pendingConnect = null;
     // Resolve any pending safety approvals as cancelled so keepaliveTimer never leaks!
     for (const [, p] of this.pendingApprovals) {
       try {
@@ -1802,9 +1832,16 @@ export class GeminiLiveManager extends EventEmitter {
             resultPayload = { ok: true, id: added.id, label: added.label, durationSec: added.durationSec };
           }
         } else if (op === 'cancel') {
-          const target = args.label ? String(args.label) : 'all';
+          const target = args.label ? String(args.label).trim() : '';
           const res = this.timerManager.cancel(target);
-          resultPayload = { ok: res.removed > 0, removed: res.removed, label: res.label };
+          resultPayload = res.ambiguous
+            ? {
+                ok: false,
+                ambiguous: true,
+                activeLabels: res.activeLabels,
+                message: `Multiple active timers (${(res.activeLabels || []).join(', ')}) — ask which one to cancel, or pass label="all".`,
+              }
+            : { ok: res.removed > 0, removed: res.removed, label: res.label };
         } else {
           const active = this.timerManager.list();
           resultPayload = {

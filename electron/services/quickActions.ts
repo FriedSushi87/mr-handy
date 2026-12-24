@@ -884,7 +884,7 @@ export function parseTimerDurationSeconds(text: string): { seconds: number; labe
   const stripped = text
     .replace(/\bremind\s+me\s+in\b/gi, ' ')
     .replace(/\b\d+(?:\.\d+)?[\s-]*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi, ' ')
-    .replace(/\b(?:set|start|create|add|snooze|extend|please|can|could|you|for|a|an|my|the|in|timer|alarm|countdown|called|named|to|on)\b/gi, ' ')
+    .replace(/\b(?:set|start|create|add|snooze|extend|by|please|can|could|you|for|a|an|my|the|in|timer|alarm|countdown|called|named|to|on)\b/gi, ' ')
     .replace(/\band\b/gi, ' ')
     .replace(/[.!?,:-]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -986,10 +986,18 @@ export async function tryInstantFastPath(
       const desc = active.map((t) => `${t.label}: ${formatDurationHuman(t.remainingSec)} left`).join('; ');
       return { handled: true, text: `${desc}, sir.`, source: 'Instant Timer ($0)' };
     }
-    const cancelMatch = lower.match(/^(?:cancel|stop|clear|delete|remove)\s+(?:all\s+|my\s+|the\s+)?(?:(.*?)\s+)?timers?$/i);
+    const cancelMatch = lower.match(/^(?:cancel|stop|clear|delete|remove)\s+(all\s+)?(?:(?:my|the)\s+)?(?:(.*?)\s+)?timers?$/i);
     if (cancelMatch) {
-      const target = (cancelMatch[1] || '').trim();
-      const res = ctx.timerManager.cancel(target || 'all');
+      const explicitAll = Boolean(cancelMatch[1]);
+      const target = explicitAll ? 'all' : (cancelMatch[2] || '').trim();
+      const res = ctx.timerManager.cancel(target);
+      if (res.ambiguous && res.activeLabels?.length) {
+        return {
+          handled: true,
+          text: `You have ${res.activeLabels.length} active timers (${res.activeLabels.join(', ')}), sir — name which one to cancel, or say "cancel all timers".`,
+          source: 'Instant Timer ($0)',
+        };
+      }
       return {
         handled: true,
         text: res.removed
@@ -998,27 +1006,64 @@ export async function tryInstantFastPath(
         source: 'Instant Timer ($0)',
       };
     }
-    if (/\b(?:add|extend|snooze)\b/i.test(lower) && /\b(?:timer|alarm|countdown)\b/i.test(lower)) {
-      const parsed = parseTimerDurationSeconds(clean) || { seconds: 300, label: '' };
-      const targetLabel = parsed.label && parsed.label.toLowerCase() !== 'timer' ? parsed.label : undefined;
-      const extended = ctx.timerManager.extend(targetLabel, parsed.seconds);
-      if (extended) {
+    // Distinguish extending/snoozing an existing timer ("extend tea by 2 minutes", "snooze rice", "add 5 minutes to my timer")
+    // from creating a NEW timer ("add a 2 minute timer")!
+    const isExtendOrSnooze =
+      (/\b(?:extend|snooze)\b/i.test(lower) && (/\b(?:timer|alarm|countdown)\b/i.test(lower) || ctx.timerManager.list().length > 0)) ||
+      /\badd\s+\d+(?:\.\d+)?[\s-]*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s+(?:to|onto|on)\b/i.test(lower);
+    if (isExtendOrSnooze) {
+      const hasAnyDurationNumber = /\b\d+(?:\.\d+)?[\s-]*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/i.test(clean);
+      const parsed = parseTimerDurationSeconds(clean);
+      if (hasAnyDurationNumber && !parsed) {
         return {
           handled: true,
-          text: `Extended your "${extended.label}" timer by ${formatDurationHuman(parsed.seconds)} — ${formatDurationHuman(extended.remainingSec)} remaining, sir.`,
+          text: 'Please extend or snooze by at least 5 seconds, sir.',
           source: 'Instant Timer ($0)',
         };
       }
+      const deltaSec = parsed ? parsed.seconds : 300; // Default snooze = 5 min
+      const rawLabel = (parsed
+        ? parsed.label
+        : clean
+            .replace(/\b(?:extend|snooze|add|by|please|for|a|an|my|the|to|on|timer|alarm|countdown)\b/gi, ' ')
+            .replace(/[.!?,:-]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+      ).trim();
+      const targetLabel = rawLabel && rawLabel.toLowerCase() !== 'timer' ? rawLabel : undefined;
+      const extended = ctx.timerManager.extend(targetLabel, deltaSec);
+      if (extended) {
+        return {
+          handled: true,
+          text: `Extended your "${extended.label}" timer by ${formatDurationHuman(deltaSec)} — ${formatDurationHuman(extended.remainingSec)} remaining, sir.`,
+          source: 'Instant Timer ($0)',
+        };
+      }
+      return {
+        handled: true,
+        text: targetLabel
+          ? `No active timer matched "${targetLabel}", sir.`
+          : 'You have no active timers to extend right now, sir.',
+        source: 'Instant Timer ($0)',
+      };
     }
     if (/\b(timer|alarm|countdown|remind me in)\b/i.test(lower) && /\d/.test(lower)) {
       const parsed = parseTimerDurationSeconds(clean);
       if (parsed) {
-        const added = ctx.timerManager.add(parsed.seconds, parsed.label);
-        return {
-          handled: true,
-          text: `Right away, sir — I've started a ${formatDurationHuman(added.durationSec)} ${added.label.toLowerCase() === 'timer' ? 'timer' : `"${added.label}" timer`}.`,
-          source: 'Instant Timer ($0)',
-        };
+        try {
+          const added = ctx.timerManager.add(parsed.seconds, parsed.label);
+          return {
+            handled: true,
+            text: `Right away, sir — I've started a ${formatDurationHuman(added.durationSec)} ${added.label.toLowerCase() === 'timer' ? 'timer' : `"${added.label}" timer`}.`,
+            source: 'Instant Timer ($0)',
+          };
+        } catch (err) {
+          return {
+            handled: true,
+            text: String((err as Error)?.message || 'Could not start timer.'),
+            source: 'Instant Timer ($0)',
+          };
+        }
       }
     }
   }

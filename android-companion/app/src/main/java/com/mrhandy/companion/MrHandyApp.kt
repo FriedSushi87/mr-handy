@@ -72,6 +72,16 @@ class MrHandyApp : Application() {
   private val _liveTranscript = MutableStateFlow("")
   val liveTranscript: StateFlow<String> = _liveTranscript
 
+  private val _chatDraft = MutableStateFlow("")
+  val chatDraft: StateFlow<String> = _chatDraft
+
+  private val _openChatTabEvent = MutableStateFlow(0)
+  val openChatTabEvent: StateFlow<Int> = _openChatTabEvent
+
+  fun requestOpenChatTab() {
+    _openChatTabEvent.value += 1
+  }
+
   private val _statusLine = MutableStateFlow("At your service, sir!")
   val statusLine: StateFlow<String> = _statusLine
 
@@ -177,14 +187,76 @@ class MrHandyApp : Application() {
     _target.value = next
   }
 
+  fun setChatDraft(text: String) {
+    _chatDraft.value = text
+  }
+
   fun refreshDeviceSnapshot() {
     _health.value = executor.getDeviceHealth()
     _permissions.value = executor.getPermissionHealth()
   }
 
   fun recordActivity(title: String, target: String, status: String, detail: String) {
-    val item = AgentActivityItem(title = title, target = target, status = status, detail = detail)
+    val lowTitle = title.lowercase()
+    val lowDetail = detail.lowercase()
+    var undoLabel = ""
+    var undoKind = ""
+    var undoName = ""
+    var undoVal = ""
+
+    if (status == "ok") {
+      when {
+        lowTitle.contains("flashlight") && lowDetail.contains("on") -> {
+          undoLabel = "Turn Flashlight OFF"; undoKind = "phone_prompt"; undoName = "turn off flashlight"
+        }
+        lowTitle.contains("flashlight") && lowDetail.contains("off") -> {
+          undoLabel = "Turn Flashlight ON"; undoKind = "phone_prompt"; undoName = "turn on flashlight"
+        }
+        lowTitle.contains("set alarm") || (lowTitle == "android_alarms" && lowDetail.contains("set alarm")) -> {
+          undoLabel = "Dismiss Alarm"; undoKind = "phone_prompt"; undoName = "dismiss my alarm"
+        }
+        (lowTitle.contains("windows_pc_action") || lowTitle.contains("home pc")) &&
+          Regex("muted\\s+([a-z0-9._-]+)", RegexOption.IGNORE_CASE).containsMatchIn(detail) -> {
+          val appMatch = Regex("muted\\s+([a-z0-9._-]+)", RegexOption.IGNORE_CASE).find(detail)?.groupValues?.getOrNull(1).orEmpty()
+          if (appMatch.isNotBlank() && appMatch.lowercase() !in setOf("system", "audio")) {
+            undoLabel = "Unmute $appMatch"; undoKind = "pc_action"; undoName = "unmute_app"; undoVal = appMatch
+          } else {
+            undoLabel = "Unmute PC"; undoKind = "pc_action"; undoName = "volume_mute_off"
+          }
+        }
+        (lowTitle.contains("windows_pc_action") || lowTitle.contains("home pc")) &&
+          lowDetail.contains("disabled windows notification") -> {
+          undoLabel = "Re-enable PC Notifications"; undoKind = "pc_action"; undoName = "windows_notifications"; undoVal = "enable all"
+        }
+      }
+    }
+
+    val item = AgentActivityItem(
+      title = title,
+      target = target,
+      status = status,
+      detail = detail,
+      undoLabel = undoLabel,
+      undoActionKind = undoKind,
+      undoActionName = undoName,
+      undoActionValue = undoVal
+    )
     _activityLog.update { (listOf(item) + it).take(80) }
+  }
+
+  fun runUndoAction(item: AgentActivityItem) {
+    if (item.undoActionKind == "pc_action" && item.undoActionName.isNotBlank()) {
+      appScope.launch {
+        val (ok, msg) = bridge.sendPcAction(
+          action = item.undoActionName,
+          value = item.undoActionValue.ifBlank { null },
+          kind = "quick_action"
+        )
+        recordActivity("Undo: ${item.undoLabel}", "Home PC", if (ok) "ok" else "error", msg)
+      }
+    } else if (item.undoActionKind == "phone_prompt" && item.undoActionName.isNotBlank()) {
+      sendUserPrompt(item.undoActionName, speakReply = false)
+    }
   }
 
   private suspend fun awaitUserApproval(toolName: String, summary: String, target: String): Boolean {

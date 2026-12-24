@@ -374,6 +374,11 @@ rl.on('line', async (line) => {
     return;
   }
 
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    sendError(null, -32600, 'Invalid Request');
+    return;
+  }
+
   const { id, method, params } = msg;
 
   if (id === undefined || id === null) {

@@ -21,7 +21,7 @@ const workshopApi = {
   warRoomExport: () => ipcRenderer.invoke('warroom:export'),
   warRoomOpenBuilds: () => ipcRenderer.invoke('warroom:open-builds'),
   warRoomRemove: (id: string) => ipcRenderer.invoke('warroom:remove', id),
-  warRoomClear: () => ipcRenderer.invoke('warroom:clear'),
+  warRoomClear: (boardId?: string) => ipcRenderer.invoke('warroom:clear', boardId),
   onWarRoomUpdated: (cb: (state: Record<string, unknown>) => void) => {
     if (typeof cb !== 'function') return () => {};
     const handler = (_e: Electron.IpcRendererEvent, state: Record<string, unknown>) => cb(state);

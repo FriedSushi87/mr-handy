@@ -1167,13 +1167,24 @@ rl.on('line', async (rawLine) => {
   try {
     req = JSON.parse(line);
   } catch {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
     return;
   }
 
   const { id, method, params } = req;
   if (method === 'notifications/initialized') return;
+  if (id === undefined || id === null) return;
 
   try {
+    if (method === 'ping') {
+      send({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
     if (method === 'initialize') {
       send({
         jsonrpc: '2.0',

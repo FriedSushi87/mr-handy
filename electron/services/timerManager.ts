@@ -51,7 +51,7 @@ export class TimerManager extends EventEmitter {
             t &&
             typeof t.id === 'string' &&
             Number.isFinite(Number(t.endsAt)) &&
-            Number(t.endsAt) > now + 1000
+            Number(t.endsAt) > now
         )
         .map((t) => ({
           id: String(t.id),
@@ -119,9 +119,15 @@ export class TimerManager extends EventEmitter {
     if (!Number.isFinite(rawNum) || rawNum <= 0) {
       throw new Error('Timer duration must be a positive number of seconds.');
     }
+    // Prune already-expired timers before checking capacity
+    const now = Date.now();
+    this.timers = this.timers.filter((t) => t.endsAt > now);
+    if (this.timers.length >= 20) {
+      throw new Error('Maximum of 20 active timers reached. Cancel an existing timer before adding another.');
+    }
     const cleanSec = Math.max(5, Math.min(24 * 3600, Math.round(rawNum)));
     const cleanLabel = String(label || 'Timer').trim().slice(0, 50) || 'Timer';
-    const endsAt = Date.now() + cleanSec * 1000;
+    const endsAt = now + cleanSec * 1000;
     const item: StoredTimer = {
       id: crypto.randomUUID(),
       label: cleanLabel,
@@ -130,7 +136,6 @@ export class TimerManager extends EventEmitter {
     };
     this.timers.push(item);
     this.timers.sort((a, b) => a.endsAt - b.endsAt);
-    if (this.timers.length > 20) this.timers = this.timers.slice(0, 20);
     this.save();
     this.armNextTimeout();
     this.emit('updated', this.list());
@@ -147,11 +152,21 @@ export class TimerManager extends EventEmitter {
       .filter((t) => t.endsAt > now);
   }
 
-  cancel(idOrLabel?: string): { removed: number; label?: string } {
+  cancel(idOrLabel?: string): { removed: number; label?: string; ambiguous?: boolean; activeLabels?: string[] } {
     if (!this.timers.length) return { removed: 0 };
     const q = String(idOrLabel ?? '').trim().toLowerCase();
-    // Guard: empty string does NOT destructively wipe all timers; require explicit 'all'
-    if (!q) return { removed: 0 };
+    // Guard: omitted label cancels only when there is a single active timer; otherwise ask for clarification (or explicit 'all')
+    if (!q) {
+      if (this.timers.length === 1) {
+        const lone = this.timers[0];
+        this.timers = [];
+        this.save();
+        this.armNextTimeout();
+        this.emit('updated', []);
+        return { removed: 1, label: lone.label };
+      }
+      return { removed: 0, ambiguous: true, activeLabels: this.timers.map((t) => t.label) };
+    }
     if (q === 'all') {
       const n = this.timers.length;
       const firstLabel = this.timers[0]?.label;
@@ -177,8 +192,9 @@ export class TimerManager extends EventEmitter {
   }
 
   extend(idOrLabel: string | undefined, deltaSec: number): ActiveTimer | null {
-    const addSec = Math.round(Number(deltaSec) || 0);
-    if (!this.timers.length || addSec === 0) return null;
+    const rawDelta = Number(deltaSec);
+    if (!this.timers.length || !Number.isFinite(rawDelta) || Math.abs(rawDelta) < 5) return null;
+    const addSec = Math.max(-24 * 3600, Math.min(24 * 3600, Math.round(rawDelta)));
     const q = String(idOrLabel || '').trim().toLowerCase();
     const target =
       !q || q === 'next' || q === 'current' || q === 'my'
@@ -188,9 +204,10 @@ export class TimerManager extends EventEmitter {
           this.timers.find((t) => t.label.toLowerCase().includes(q));
     if (!target) return null;
     const now = Date.now();
-    const nextEnds = Math.max(now + 5000, target.endsAt + addSec * 1000);
+    const maxEnds = now + 24 * 3600 * 1000;
+    const nextEnds = Math.max(now + 5000, Math.min(maxEnds, target.endsAt + addSec * 1000));
     target.endsAt = nextEnds;
-    target.durationSec = Math.max(5, Math.min(24 * 3600, target.durationSec + addSec));
+    target.durationSec = Math.max(5, Math.min(24 * 3600, Math.ceil((nextEnds - now) / 1000)));
     this.timers.sort((a, b) => a.endsAt - b.endsAt);
     this.save();
     this.armNextTimeout();

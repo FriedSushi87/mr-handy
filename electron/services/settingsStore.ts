@@ -2,7 +2,7 @@ import { app, safeStorage } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { atomicWriteFileAsync, atomicWriteFileSync } from './atomicStore';
+import { atomicWriteFileAsync, atomicWriteFileSync, getPendingSnapshot } from './atomicStore';
 import { McpServerConfig } from './mcpHub';
 
 export type AssistantMode = 'gemini-live' | 'external-api' | 'offline-local';
@@ -588,10 +588,15 @@ export class SettingsStore {
     };
   }
 
-  // Persistent Chat History (compact async atomic write so chat never stalls the main thread)
+  // Persistent Chat History (reads latest pending snapshot so back-to-back merges never lose turns!)
   loadHistory(): PersistedChatEntry[] {
     if (!this.settings.saveChatHistory) return [];
     try {
+      const pending = getPendingSnapshot(this.historyPath);
+      if (pending !== null) {
+        const parsed = JSON.parse(pending);
+        return Array.isArray(parsed) ? parsed.slice(-80) : [];
+      }
       if (fs.existsSync(this.historyPath)) {
         const parsed = JSON.parse(fs.readFileSync(this.historyPath, 'utf8'));
         return Array.isArray(parsed) ? parsed.slice(-80) : [];
@@ -648,10 +653,7 @@ export class SettingsStore {
   }
 
   clearHistory(): void {
-    try {
-      if (fs.existsSync(this.historyPath)) fs.unlinkSync(this.historyPath);
-    } catch {
-      // ignore
-    }
+    // Synchronously commit an empty list so any in-flight async history save is invalidated and never resurrects old chat!
+    atomicWriteFileSync(this.historyPath, '[]');
   }
 }

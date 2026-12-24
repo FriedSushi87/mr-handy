@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ActivityCategory, ActivityLevel, ActivityLogStore } from './services/activityLog';
-import { redactSecrets } from './services/atomicStore';
+import { flushPendingWritesSync, redactSecrets } from './services/atomicStore';
 import { BackgroundAgentKind, BackgroundAgentManager } from './services/backgroundAgents';
 import { CompanionBridgeServer } from './services/companionBridge';
 import {
@@ -1379,10 +1379,7 @@ function registerIpc() {
   ipcMain.handle('warroom:export', () => warRoom.exportBoardHtml());
   ipcMain.handle('warroom:open-builds', () => warRoom.openBuildsFolder());
   ipcMain.handle('warroom:remove', (_e, id: string) => warRoom.removeCard(id));
-  ipcMain.handle('warroom:clear', () => {
-    warRoom.clear();
-    return true;
-  });
+  ipcMain.handle('warroom:clear', (_e, boardId?: string) => warRoom.clear(boardId));
 
   // External Provider (OpenRouter / OpenAI / Custom) Model Fetcher & 3rd Main Mode
   ipcMain.handle(
@@ -2203,6 +2200,7 @@ app.on('will-quit', () => {
   mcpHub?.shutdown();
   overlayManager?.destroy();
   activityLog?.flushNow();
+  flushPendingWritesSync();
 });
 
 app.on('window-all-closed', () => {

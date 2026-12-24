@@ -282,7 +282,7 @@ export class WarRoomManager {
 
   open(boardName?: string): void {
     if (boardName && boardName.trim()) {
-      this.switchOrCreateBoard(boardName.trim(), true);
+      this.switchOrCreateBoard(boardName.trim(), false);
     }
     if (this.win && !this.win.isDestroyed()) {
       this.win.show();
@@ -319,6 +319,9 @@ export class WarRoomManager {
   }
 
   createBoard(name: string, quiet = false): WarRoomState {
+    if (this.boards.length >= 25) {
+      throw new Error('Maximum of 25 Workshop project boards reached. Delete an unused board before creating another.');
+    }
     const clean = String(name || 'New Project').trim().slice(0, 60) || 'New Project';
     const board: WarRoomBoard = {
       id: crypto.randomUUID(),
@@ -352,7 +355,7 @@ export class WarRoomManager {
   }
 
   switchOrCreateBoard(name: string, quiet = false): WarRoomState {
-    const clean = String(name || '').trim();
+    const clean = String(name || '').trim().slice(0, 60);
     if (!clean) return this.getState();
     const existing = this.boards.find((b) => b.name.toLowerCase() === clean.toLowerCase());
     if (existing) {
@@ -368,8 +371,10 @@ export class WarRoomManager {
 
   deleteBoard(boardId?: string): WarRoomState {
     const targetId = boardId || this.activeBoardId;
+    const exists = this.boards.some((b) => b.id === targetId);
+    if (!exists) return this.getState();
+    // Protect the last surviving board — never wipe its cards on deleteBoard (use explicit clear() instead)
     if (this.boards.length <= 1) {
-      this.clear();
       return this.getState();
     }
     this.boards = this.boards.filter((b) => b.id !== targetId);
@@ -393,6 +398,9 @@ export class WarRoomManager {
       this.switchOrCreateBoard(input.boardName.trim(), true);
     }
     const board = this.ensureDefaultBoard();
+    if (board.cards.length >= 40) {
+      throw new Error(`Workshop board "${board.name}" is full (max 40 cards). Remove a card or switch boards first.`);
+    }
     const idx = board.cards.length;
     const col = idx % 3;
     const row = Math.floor(idx / 3);
@@ -413,7 +421,6 @@ export class WarRoomManager {
       createdAt: Date.now(),
     };
     board.cards.push(card);
-    if (board.cards.length > 40) board.cards = board.cards.slice(-40);
     board.updatedAt = Date.now();
     this.save();
     this.broadcast();
@@ -517,12 +524,16 @@ export class WarRoomManager {
     return false;
   }
 
-  clear(): void {
-    const board = this.ensureDefaultBoard();
+  clear(boardId?: string): boolean {
+    const board = boardId
+      ? this.boards.find((b) => b.id === boardId)
+      : this.ensureDefaultBoard();
+    if (!board) return false;
     board.cards = [];
     board.updatedAt = Date.now();
     this.save();
     this.broadcast();
+    return true;
   }
 
   shutdown(): void {
