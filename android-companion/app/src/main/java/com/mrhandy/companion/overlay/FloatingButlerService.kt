@@ -739,6 +739,7 @@ private fun FloatingChatCard(
   val liveTranscript by app.liveTranscript.collectAsState()
   val draft by app.chatDraft.collectAsState()
   val streamingReply by app.streamingReply.collectAsState()
+  val speakingMsgId by app.speakingMessageId.collectAsState()
   val listState = rememberLazyListState()
 
   LaunchedEffect(messages.size, streamingReply?.second?.length ?: 0) {
@@ -875,17 +876,18 @@ private fun FloatingChatCard(
                   fontWeight = FontWeight.Bold
                 )
                 if (!isUser) {
+                  val isReplayingThis = state == ButlerState.SPEAKING && speakingMsgId == msg.id
                   IconButton(
                     onClick = {
-                      if (state == ButlerState.SPEAKING) app.stopVoiceNow()
-                      else app.speakMessageText(msg.text)
+                      if (isReplayingThis) app.stopVoiceNow()
+                      else app.speakMessageText(msg.text, msg.id)
                     },
                     modifier = Modifier.size(20.dp)
                   ) {
                     Icon(
-                      if (state == ButlerState.SPEAKING) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                      if (isReplayingThis) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
                       contentDescription = "Speak reply",
-                      tint = Color(0xFF94A3B8),
+                      tint = if (isReplayingThis) Color(0xFFF87171) else Color(0xFF94A3B8),
                       modifier = Modifier.size(13.dp)
                     )
                   }

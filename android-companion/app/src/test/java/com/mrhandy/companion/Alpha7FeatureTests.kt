@@ -1,6 +1,7 @@
 package com.mrhandy.companion
 
 import com.mrhandy.companion.ai.AiProviderRouter
+import com.mrhandy.companion.automation.DeviceExecutor
 import com.mrhandy.companion.data.CompanionConfig
 import com.mrhandy.companion.voice.PiperOfflineTtsEngine
 import org.junit.Assert.assertEquals
@@ -20,6 +21,30 @@ class Alpha7FeatureTests {
     assertTrue(AiProviderRouter.promptNeedsDeviceOrPcTools("Mute Discord on my PC"))
     assertTrue(AiProviderRouter.promptNeedsDeviceOrPcTools("Set an alarm for 7am"))
     assertTrue(AiProviderRouter.promptNeedsDeviceOrPcTools("Look at my screen"))
+    assertTrue(AiProviderRouter.promptNeedsDeviceOrPcTools("Turn off the living room lights via Home Assistant"))
+    assertTrue(AiProviderRouter.promptNeedsDeviceOrPcTools("Blur the top layer in PhotoCraft"))
+  }
+
+  @Test
+  fun spotifyDeepLinkResolverExtractsArtistAndTrackUrisCleanly() {
+    val artistJson = """
+      {"entities":{"Q123":{"claims":{"P1902":[{"mainsnak":{"datavalue":{"value":"4ptP0tV3C4F8cJMkWzdtXv"}}}]}}}}
+    """.trimIndent()
+    assertEquals(
+      "spotify:artist:4ptP0tV3C4F8cJMkWzdtXv",
+      DeviceExecutor.parseSpotifyUriFromWikidataJson(artistJson, listOf("Q123"))
+    )
+
+    val trackJson = """
+      {"entities":{"Q999":{"claims":{"P2207":[{"mainsnak":{"datavalue":{"value":"abc123track"}}}]}}}}
+    """.trimIndent()
+    assertEquals(
+      "spotify:track:abc123track",
+      DeviceExecutor.parseSpotifyUriFromWikidataJson(trackJson, listOf("Q999"))
+    )
+
+    assertEquals("spotify:collection:tracks", DeviceExecutor.buildFallbackSpotifyUri("my liked songs"))
+    assertEquals("spotify:search:Ott", DeviceExecutor.buildFallbackSpotifyUri("Ott"))
   }
 
   @Test

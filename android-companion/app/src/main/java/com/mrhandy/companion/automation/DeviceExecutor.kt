@@ -227,6 +227,63 @@ class DeviceExecutor(private val context: Context) {
 
   // ==================== NATIVE 1-STEP ANDROID DAILY COMMANDS ====================
 
+  private fun resolveSpotifyUri(query: String): String {
+    val cleanQ = query.trim()
+    if (Regex("^(?:my\\s+)?liked\\s+songs?$", RegexOption.IGNORE_CASE).matches(cleanQ)) {
+      return "spotify:collection:tracks"
+    }
+    val fastHttp = netHttp.newBuilder()
+      .connectTimeout(2200, TimeUnit.MILLISECONDS)
+      .readTimeout(2400, TimeUnit.MILLISECONDS)
+      .build()
+
+    fun lookupWikidata(term: String): String {
+      return try {
+        val enc = URLEncoder.encode(term, "UTF-8")
+        val sReq = Request.Builder()
+          .url("https://www.wikidata.org/w/api.php?action=wbsearchentities&search=$enc&language=en&limit=5&format=json")
+          .header("User-Agent", "MrHandyAndroid/0.9")
+          .build()
+        val ids = fastHttp.newCall(sReq).execute().use { res ->
+          if (!res.isSuccessful) return ""
+          val arr = JSONObject(res.body?.string().orEmpty()).optJSONArray("search") ?: return ""
+          (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("id")?.takeIf { id -> id.isNotBlank() } }
+        }
+        if (ids.isEmpty()) return ""
+        val eReq = Request.Builder()
+          .url("https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${ids.joinToString("|")}&props=claims&format=json")
+          .header("User-Agent", "MrHandyAndroid/0.9")
+          .build()
+        fastHttp.newCall(eReq).execute().use { res ->
+          if (!res.isSuccessful) return ""
+          parseSpotifyUriFromWikidataJson(res.body?.string().orEmpty(), ids)
+        }
+      } catch (_: Exception) {
+        ""
+      }
+    }
+
+    var uri = lookupWikidata(cleanQ)
+    if (uri.isBlank()) {
+      // Normalize via iTunes Search API (~150ms) and retry Wikidata
+      try {
+        val enc = URLEncoder.encode(cleanQ, "UTF-8")
+        val iReq = Request.Builder()
+          .url("https://itunes.apple.com/search?term=$enc&limit=2&media=music")
+          .header("User-Agent", "MrHandyAndroid/0.9")
+          .build()
+        val artistName = fastHttp.newCall(iReq).execute().use { res ->
+          if (!res.isSuccessful) ""
+          else JSONObject(res.body?.string().orEmpty()).optJSONArray("results")?.optJSONObject(0)?.optString("artistName").orEmpty()
+        }
+        if (artistName.isNotBlank() && !artistName.equals(cleanQ, ignoreCase = true)) {
+          uri = lookupWikidata(artistName)
+        }
+      } catch (_: Exception) {}
+    }
+    return uri.ifBlank { buildFallbackSpotifyUri(cleanQ) }
+  }
+
   fun playMedia(query: String, preferredApp: String = ""): Pair<Boolean, String> {
     val cleanQuery = query.trim()
     if (cleanQuery.isEmpty()) return false to "Specify an artist, song, or playlist to play."
@@ -243,33 +300,48 @@ class DeviceExecutor(private val context: Context) {
       else -> ""
     }
 
-    // 1. Official Android MEDIA_PLAY_FROM_SEARCH with artist focus + automatic playback verification/Play-tap fallback
-    val focusType = when {
-      Regex("\\b(playlist|mix)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanQuery) -> MediaStore.Audio.Playlists.ENTRY_CONTENT_TYPE
-      Regex("\\b(album)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleanQuery) -> MediaStore.Audio.Albums.ENTRY_CONTENT_TYPE
-      else -> MediaStore.Audio.Artists.ENTRY_CONTENT_TYPE
+    // 1. Spotify: ALWAYS use crash-free ACTION_VIEW deep links (spotify:artist:... / spotify:track:... / spotify:search:...)
+    // Newer Spotify Android builds crash ("Spotify has stopped") when third-party apps fire MEDIA_PLAY_FROM_SEARCH on cold start!
+    if (targetPkg == "com.spotify.music") {
+      Thread {
+        try {
+          val spotifyUri = resolveSpotifyUri(cleanQuery)
+          val spIntent = Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUri)).apply {
+            setPackage("com.spotify.music")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+          }
+          try {
+            appCtx.startActivity(spIntent)
+          } catch (_: Exception) {
+            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(cleanQuery)}"))
+              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appCtx.startActivity(fallback)
+          }
+          Thread.sleep(1500)
+          HandyAccessibilityService.instance?.tapSpotifyPlayIfVisible(cleanQuery)
+        } catch (_: Exception) {}
+      }.start()
+      return true to "Playing \"$cleanQuery\" on Spotify."
     }
+
+    // 2. Non-Spotify players (YouTube Music, Apple Music, Amazon Music): official MEDIA_PLAY_FROM_SEARCH
     try {
       val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
-        putExtra(MediaStore.EXTRA_MEDIA_FOCUS, focusType)
         putExtra(SearchManager.QUERY, cleanQuery)
-        putExtra(MediaStore.EXTRA_MEDIA_ARTIST, cleanQuery)
         if (targetPkg.isNotBlank()) setPackage(targetPkg)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       if (intent.resolveActivity(pm) != null) {
         appCtx.startActivity(intent)
         val appLabel = when (targetPkg) {
-          "com.spotify.music" -> "Spotify"
           "com.google.android.apps.youtube.music" -> "YouTube Music"
           "com.google.android.youtube" -> "YouTube"
+          "com.apple.android.music" -> "Apple Music"
           else -> "your music player"
         }
-        // Tap the requested artist/track's Play button (or #1 Popular track) directly in Spotify's UI.
-        // NEVER fall back to KEYCODE_MEDIA_PLAY here — that resumes whatever unrelated song was previously paused!
         Thread {
           try {
-            Thread.sleep(1150)
+            Thread.sleep(1350)
             HandyAccessibilityService.instance?.tapSpotifyPlayIfVisible(cleanQuery)
           } catch (_: Exception) {}
         }.start()
@@ -277,16 +349,6 @@ class DeviceExecutor(private val context: Context) {
       }
     } catch (_: Exception) {
       // fall through
-    }
-
-    // 2. Fallback: Spotify URI search deep-link or generic media search
-    if (targetPkg == "com.spotify.music") {
-      try {
-        val spIntent = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(cleanQuery)}"))
-          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        appCtx.startActivity(spIntent)
-        return true to "Opened Spotify search for \"$cleanQuery\"."
-      } catch (_: Exception) {}
     }
 
     return try {
@@ -380,6 +442,9 @@ class DeviceExecutor(private val context: Context) {
         putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, searchMode)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
+      if (intent.resolveActivity(appCtx.packageManager) == null) {
+        return showDefaultAlarms()
+      }
       appCtx.startActivity(intent)
       val desc = when {
         mode.equals("all", true) -> "all alarms"
@@ -396,6 +461,9 @@ class DeviceExecutor(private val context: Context) {
   fun dismissTimer(): Pair<Boolean, String> {
     return try {
       val intent = Intent(AlarmClock.ACTION_DISMISS_TIMER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      if (intent.resolveActivity(appCtx.packageManager) == null) {
+        return showDefaultAlarms()
+      }
       appCtx.startActivity(intent)
       true to "Dismissed active timer."
     } catch (e: Exception) {
@@ -444,15 +512,22 @@ class DeviceExecutor(private val context: Context) {
       else -> "d"
     }
     return try {
-      val uri = if (mode.lowercase() == "search") {
-        Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
-      } else {
-        Uri.parse("google.navigation:q=${Uri.encode(dest)}&mode=$modeCode")
-      }
-      val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+      val geoIntent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(dest)}")).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      appCtx.startActivity(intent)
+      if (mode.lowercase() == "search") {
+        appCtx.startActivity(geoIntent)
+      } else {
+        val navIntent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${Uri.encode(dest)}&mode=$modeCode")).apply {
+          setPackage("com.google.android.apps.maps")
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (navIntent.resolveActivity(appCtx.packageManager) != null) {
+          appCtx.startActivity(navIntent)
+        } else {
+          appCtx.startActivity(geoIntent)
+        }
+      }
       true to "Launched navigation to \"$dest\"."
     } catch (e: Exception) {
       false to "Could not launch Maps: ${e.message}"
@@ -1032,6 +1107,40 @@ class DeviceExecutor(private val context: Context) {
   }
 
   companion object {
+    internal fun parseSpotifyUriFromWikidataJson(jsonStr: String, orderedIds: List<String>): String {
+      // Pure Kotlin parser (works identically on Android runtime AND headless JVM unit tests without org.json stubs)
+      fun extractClaimValue(scope: String, prop: String): String {
+        val propIdx = scope.indexOf("\"$prop\"")
+        if (propIdx < 0) return ""
+        val window = scope.substring(propIdx, minOf(scope.length, propIdx + 420))
+        val m = Regex("\"datavalue\"\\s*:\\s*\\{[^}]*\"value\"\\s*:\\s*\"([A-Za-z0-9]{10,40})\"").find(window)
+        return m?.groupValues?.getOrNull(1).orEmpty()
+      }
+      for (id in orderedIds) {
+        val idIdx = jsonStr.indexOf("\"$id\"")
+        if (idIdx < 0) continue
+        val nextIdPos = orderedIds
+          .filter { it != id }
+          .map { jsonStr.indexOf("\"$it\"", idIdx + id.length + 2) }
+          .filter { it > idIdx }
+          .minOrNull() ?: jsonStr.length
+        val slice = jsonStr.substring(idIdx, nextIdPos)
+        val trackId = extractClaimValue(slice, "P2207")
+        if (trackId.isNotBlank()) return "spotify:track:$trackId"
+        val artistId = extractClaimValue(slice, "P1902")
+        if (artistId.isNotBlank()) return "spotify:artist:$artistId"
+      }
+      return ""
+    }
+
+    internal fun buildFallbackSpotifyUri(query: String): String {
+      val cleanQ = query.trim()
+      if (Regex("^(?:my\\s+)?liked\\s+songs?$", RegexOption.IGNORE_CASE).matches(cleanQ)) {
+        return "spotify:collection:tracks"
+      }
+      return "spotify:search:${URLEncoder.encode(cleanQ, "UTF-8").replace("+", "%20")}"
+    }
+
     /**
      * API-26-compatible bounded stream reader (avoids java.io.InputStream.readNBytes which requires Android API 33!).
      */

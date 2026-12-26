@@ -79,6 +79,9 @@ class MrHandyApp : Application() {
   private val _streamingReply = MutableStateFlow<Pair<String, String>?>(null)
   val streamingReply: StateFlow<Pair<String, String>?> = _streamingReply
 
+  private val _speakingMessageId = MutableStateFlow<String?>(null)
+  val speakingMessageId: StateFlow<String?> = _speakingMessageId
+
   private val _openChatTabEvent = MutableStateFlow(0)
   val openChatTabEvent: StateFlow<Int> = _openChatTabEvent
 
@@ -394,6 +397,7 @@ class MrHandyApp : Application() {
 
   fun stopVoiceNow() {
     _liveTranscript.value = ""
+    _speakingMessageId.value = null
     voice.stopListening()
     voice.stopSpeaking()
     _butlerState.value = ButlerState.IDLE
@@ -403,9 +407,10 @@ class MrHandyApp : Application() {
 
   fun listBritishVoices(): List<TtsVoiceChoice> = voice.listBritishVoices()
 
-  fun speakMessageText(text: String) {
+  fun speakMessageText(text: String, messageId: String? = null) {
     val clean = text.trim()
     if (clean.isEmpty()) return
+    _speakingMessageId.value = messageId
     voice.speak(
       text = clean,
       mode = _config.value.voiceMode,
@@ -414,6 +419,7 @@ class MrHandyApp : Application() {
         _audioLevel.value = 0.45f
       },
       onDone = {
+        _speakingMessageId.value = null
         _butlerState.value = ButlerState.IDLE
         _audioLevel.value = 0f
       }
