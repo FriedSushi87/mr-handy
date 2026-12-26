@@ -233,15 +233,15 @@ class DeviceExecutor(private val context: Context) {
       return "spotify:collection:tracks"
     }
     val fastHttp = netHttp.newBuilder()
-      .connectTimeout(2200, TimeUnit.MILLISECONDS)
-      .readTimeout(2400, TimeUnit.MILLISECONDS)
+      .connectTimeout(1800, TimeUnit.MILLISECONDS)
+      .readTimeout(2000, TimeUnit.MILLISECONDS)
       .build()
 
     fun lookupWikidata(term: String): String {
       return try {
         val enc = URLEncoder.encode(term, "UTF-8")
         val sReq = Request.Builder()
-          .url("https://www.wikidata.org/w/api.php?action=wbsearchentities&search=$enc&language=en&limit=5&format=json")
+          .url("https://www.wikidata.org/w/api.php?action=wbsearchentities&search=$enc&language=en&limit=8&format=json")
           .header("User-Agent", "MrHandyAndroid/0.9")
           .build()
         val ids = fastHttp.newCall(sReq).execute().use { res ->
@@ -264,8 +264,10 @@ class DeviceExecutor(private val context: Context) {
     }
 
     var uri = lookupWikidata(cleanQ)
+    if (uri.isBlank()) uri = lookupWikidata("$cleanQ musician")
+    if (uri.isBlank()) uri = lookupWikidata("$cleanQ band")
     if (uri.isBlank()) {
-      // Normalize via iTunes Search API (~150ms) and retry Wikidata
+      // Normalize via iTunes Search API (~150ms) and retry Wikidata with music qualifier
       try {
         val enc = URLEncoder.encode(cleanQ, "UTF-8")
         val iReq = Request.Builder()
@@ -276,8 +278,11 @@ class DeviceExecutor(private val context: Context) {
           if (!res.isSuccessful) ""
           else JSONObject(res.body?.string().orEmpty()).optJSONArray("results")?.optJSONObject(0)?.optString("artistName").orEmpty()
         }
-        if (artistName.isNotBlank() && !artistName.equals(cleanQ, ignoreCase = true)) {
-          uri = lookupWikidata(artistName)
+        if (artistName.isNotBlank()) {
+          if (!artistName.equals(cleanQ, ignoreCase = true)) {
+            uri = lookupWikidata(artistName)
+          }
+          if (uri.isBlank()) uri = lookupWikidata("$artistName singer")
         }
       } catch (_: Exception) {}
     }

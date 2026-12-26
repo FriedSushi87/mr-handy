@@ -357,11 +357,112 @@ class HandyAccessibilityService : AccessibilityService() {
       return Triple(bestPlay, alreadyPlaying, bestReason)
     }
 
+    fun clickOrTapNode(node: AccessibilityNodeInfo): Boolean {
+      var cur: AccessibilityNodeInfo? = node
+      var depth = 0
+      while (cur != null && !cur.isClickable && depth < 4) {
+        cur = cur.parent
+        depth++
+      }
+      if (cur != null && cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        return true
+      }
+      val r = Rect()
+      node.getBoundsInScreen(r)
+      if (r.width() > 0 && r.height() > 0) {
+        return tapCoords(r.centerX().toFloat(), r.centerY().toFloat())
+      }
+      return false
+    }
+
+    /**
+     * If Spotify landed on its Search Results page (which has no Play button — only Artist / Song / Album rows),
+     * either opens the matching Artist row (returning "artist" so the loop then clicks Play on the Artist page)
+     * OR directly taps a matching "Song • <query>" row (returning "song" for immediate 1-tap playback!).
+     */
+    fun tryHandleSpotifySearchPage(root: AccessibilityNodeInfo): Pair<String, String> {
+      val queue = ArrayDeque<AccessibilityNodeInfo>()
+      queue.add(root)
+      var isSearchPage = false
+      var verifiedY = -1
+      var artistMatchNode: AccessibilityNodeInfo? = null
+      var artistMatchScore = -1
+      var songRowNode: AccessibilityNodeInfo? = null
+      var songRowScore = -1
+      var songRowLabel = ""
+      val rect = Rect()
+
+      while (queue.isNotEmpty()) {
+        val node = queue.removeFirst()
+        for (i in 0 until node.childCount) {
+          node.getChild(i)?.let { queue.add(it) }
+        }
+        val desc = node.contentDescription?.toString().orEmpty().trim()
+        val txt = node.text?.toString().orEmpty().trim()
+        val label = desc.ifBlank { txt }
+        val lowLabel = label.lowercase()
+        val resId = node.viewIdResourceName?.lowercase().orEmpty()
+        node.getBoundsInScreen(rect)
+        val cy = rect.centerY()
+        if (rect.width() < 16 || rect.height() < 16 || cy < minY || cy > maxY) continue
+
+        if (lowLabel == "content filters" || (cy < dm.heightPixels * 0.28f && (lowLabel == "artists" || lowLabel == "songs"))) {
+          isSearchPage = true
+        }
+        if (resId.endsWith("/verified_badge") || lowLabel == "verified") {
+          verifiedY = cy
+        }
+
+        // Artist row title (e.g. Ott[id=title] near top with Verified badge / Artist subtitle)
+        if (resId.endsWith("/title") && cleanHint.isNotBlank()) {
+          val score = when {
+            lowLabel == cleanHint -> 10
+            lowLabel.startsWith(cleanHint) && !lowLabel.contains("radio") && !lowLabel.contains("this is") -> 7
+            else -> 0
+          }
+          if (score > 0 && cy < dm.heightPixels * 0.45f) {
+            val bonus = if (verifiedY > 0 && kotlin.math.abs(cy - verifiedY) < 90) 4 else 0
+            if (score + bonus > artistMatchScore) {
+              artistMatchScore = score + bonus
+              artistMatchNode = node
+            }
+          }
+        }
+
+        // Song row subtitle (e.g. "Song • Ott" — tapping it plays immediately in 1 tap!)
+        if (resId.endsWith("/subtitle") && (lowLabel.startsWith("song •") || lowLabel.startsWith("song ·") || lowLabel.startsWith("song -"))) {
+          isSearchPage = true
+          val score = if (cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) 10 else 4
+          if (score > songRowScore) {
+            songRowScore = score
+            songRowNode = node
+            songRowLabel = label
+          }
+        }
+      }
+
+      if (!isSearchPage) return "" to ""
+      // Prefer tapping the Artist row (opens Ott's Artist page -> Play button plays full artist discography)
+      artistMatchNode?.let { aNode ->
+        if (clickOrTapNode(aNode)) {
+          return "artist" to "openedSearchArtist('${cleanHint}')"
+        }
+      }
+      // Fallback: tap the first matching "Song • ..." row on Search for immediate 1-tap playback!
+      songRowNode?.let { sNode ->
+        if (clickOrTapNode(sNode)) {
+          return "song" to "tappedSearchSong('${songRowLabel.take(32)}')"
+        }
+      }
+      return "" to ""
+    }
+
     var lastSample = ""
-    for (attempt in 0 until 10) {
+    var openedSearchArtist = false
+    for (attempt in 0 until 12) {
       val root = findMediaWindowRoot()
       if (root != null) {
-        val sample = if (attempt == 9 || attempt == 4) mutableListOf<String>() else null
+        val sample = if (attempt == 11 || attempt == 4) mutableListOf<String>() else null
         val (playNode, alreadyPlaying, reason) = findPlayNode(
           root,
           allowFirstPopularTrack = attempt >= 4,
@@ -373,17 +474,23 @@ class HandyAccessibilityService : AccessibilityService() {
           return true
         }
         if (playNode != null) {
-          val r = Rect()
-          playNode.getBoundsInScreen(r)
-          val clicked = playNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-          if (clicked) {
-            diagOut?.append("\na11yResult=clicked:$reason(attempt=$attempt)")
+          val tapped = clickOrTapNode(playNode)
+          if (tapped) {
+            diagOut?.append("\na11yResult=played:$reason(attempt=$attempt)")
             return true
           }
-          if (r.width() > 0 && r.height() > 0) {
-            val tapped = tapCoords(r.centerX().toFloat(), r.centerY().toFloat())
-            diagOut?.append("\na11yResult=gestureTap:$reason(tapped=$tapped,attempt=$attempt)")
-            return tapped
+        }
+        // If no Play button is visible yet, check if Spotify landed on the Search Results page!
+        if (!openedSearchArtist && attempt >= 1) {
+          val (searchKind, searchMsg) = tryHandleSpotifySearchPage(root)
+          if (searchKind == "song") {
+            diagOut?.append("\na11yResult=$searchMsg(attempt=$attempt)")
+            return true
+          } else if (searchKind == "artist") {
+            openedSearchArtist = true
+            diagOut?.append("\na11yNav=$searchMsg(attempt=$attempt)")
+            try { Thread.sleep(1150) } catch (_: InterruptedException) { break }
+            continue
           }
         }
       }
