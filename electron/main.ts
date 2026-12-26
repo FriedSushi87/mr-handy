@@ -64,6 +64,12 @@ import {
   selectLocalModelForPrompt,
   testGeminiApiKey,
 } from './services/router';
+import {
+  deleteLearnedSkill,
+  distillSkillDraftFromTrace,
+  listLearnedSkills,
+  saveLearnedSkill,
+} from './services/skillLoader';
 import { TimerManager } from './services/timerManager';
 import {
   installHandyViaWinget,
@@ -102,7 +108,24 @@ let mcpHub: McpHubManager;
 let companionBridge: CompanionBridgeServer;
 let currentViewMode: WindowViewMode = 'orb';
 let orbExtraHeightPx = 0;
+let orbClickThrough = false;
 const recentErrors: string[] = [];
+
+function applyOrbClickThrough(ignore: boolean) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const next = currentViewMode === 'orb' && Boolean(ignore);
+  if (next === orbClickThrough) return;
+  orbClickThrough = next;
+  try {
+    if (next) {
+      mainWindow.setIgnoreMouseEvents(true, { forward: true });
+    } else {
+      mainWindow.setIgnoreMouseEvents(false);
+    }
+  } catch {
+    // ignore platform errors
+  }
+}
 
 function recordError(msg: string, source = 'System', detail?: string) {
   const safeMsg = redactSecrets(msg);
@@ -223,6 +246,7 @@ function setWindowViewMode(mode: WindowViewMode) {
   mainWindow.setFocusable(needsKeyboardFocus);
   mainWindow.setBounds({ x: nextX, y: nextY, width: target.width, height: target.height }, false);
   syncPanelRoundedClip(mode, target.width, target.height);
+  applyOrbClickThrough(mode === 'orb');
   if (needsKeyboardFocus) {
     mainWindow.show();
     mainWindow.focus();
@@ -304,6 +328,8 @@ function createWindow() {
     if (currentViewMode !== 'orb') {
       const b = mainWindow!.getBounds();
       syncPanelRoundedClip(currentViewMode, b.width, b.height);
+    } else {
+      applyOrbClickThrough(true);
     }
   });
 
@@ -514,6 +540,10 @@ function registerIpc() {
   ipcMain.on('window:set-orb-extra-height', (_e, extraPx: number) => {
     // Keep orb height fixed to avoid triggering Windows DWM non-client caption repaints during orb mode
     orbExtraHeightPx = Number.isFinite(Number(extraPx)) ? Math.max(0, Math.min(110, Math.round(Number(extraPx)))) : 0;
+  });
+
+  ipcMain.on('window:set-ignore-mouse', (_e, ignore: boolean) => {
+    applyOrbClickThrough(Boolean(ignore));
   });
 
   ipcMain.handle('app:get-version', () => app.getVersion());
@@ -763,13 +793,14 @@ function registerIpc() {
 
   ipcMain.handle(
     'tts:synthesize',
-    async (_e, payload: { text: string; voice?: string; engine?: string }) => {
+    async (_e, payload: { text: string; voice?: string; engine?: string; speed?: number }) => {
       const raw = settingsStore.getRaw();
       const engine =
         payload?.engine === 'edge' || payload?.engine === 'piper' || payload?.engine === 'sapi' || payload?.engine === 'auto'
           ? payload.engine
           : raw.offlineTtsEngine || 'auto';
-      const res = await synthesizeNeuralTts(payload?.text || '', payload?.voice, engine);
+      const speed = typeof payload?.speed === 'number' && Number.isFinite(payload.speed) ? payload.speed : undefined;
+      const res = await synthesizeNeuralTts(payload?.text || '', payload?.voice, engine, speed);
       if (!res.ok) {
         activityLog.record({
           level: 'warn',
@@ -1567,6 +1598,10 @@ function registerIpc() {
         prompt,
         fastModel: settings.externalFastModel,
         smartModel: settings.externalModel,
+        desktopModel: settings.externalDesktopModel,
+        visionModel: settings.externalVisionModel,
+        searchModel: settings.externalSearchModel,
+        imageModel: settings.externalImageModel,
         autoRoute: settings.externalAutoRoute !== false,
         includeScreen: autoLook,
       });
@@ -1580,6 +1615,14 @@ function registerIpc() {
         imageBase64,
         history: payload.history,
         extraMcpTools: mcpHub.listTools(),
+        enabledPacks: settings.commandPacks,
+        onToken: (delta, fullText) => {
+          sendToRenderer('aura:stream-delta', {
+            delta,
+            fullText,
+            source: `External (${routed.tier}) • ${routed.model}`,
+          });
+        },
         toolExecutor: async (call) => {
           const a = call.args || {};
           if (mcpHub.hasTool(call.name)) {
@@ -1724,14 +1767,20 @@ function registerIpc() {
               const out = await runExternalDesktopAgent({
                 baseUrl: settings.externalBaseUrl,
                 apiKey: extKey,
-                model: settings.externalModel || 'anthropic/claude-sonnet-4',
+                model: settings.externalDesktopModel || settings.externalModel || 'anthropic/claude-sonnet-4',
                 task: taskStr,
                 mouseGrabAbort: settings.mouseGrabAbort !== false,
+                preferUiaFirst: settings.preferUiaFirst !== false,
+                includeLearnedSkills: settings.learnedSkillsEnabled !== false,
                 onProgress: (stepMsg) => {
                   sendToRenderer('aura:status', stepMsg);
                   sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
                 },
               });
+              if (settings.learnedSkillsEnabled !== false && out.status === 'completed' && out.toolTrace && out.toolTrace.length >= 2) {
+                const draft = distillSkillDraftFromTrace(taskStr, out.toolTrace);
+                if (draft) sendToRenderer('aura:skill-proposal', draft);
+              }
               sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
               return { ok: out.status === 'completed', summary: out.summary, tier: out.tierUsed };
             } finally {
@@ -1789,14 +1838,20 @@ function registerIpc() {
           const out = await runExternalDesktopAgent({
             baseUrl: settings.externalBaseUrl,
             apiKey: extKey,
-            model: settings.externalModel || 'anthropic/claude-sonnet-4',
+            model: settings.externalDesktopModel || settings.externalModel || 'anthropic/claude-sonnet-4',
             task: payload.task,
             mouseGrabAbort: settings.mouseGrabAbort !== false,
+            preferUiaFirst: settings.preferUiaFirst !== false,
+            includeLearnedSkills: settings.learnedSkillsEnabled !== false,
             onProgress: (stepMsg) => {
               sendToRenderer('aura:status', stepMsg);
               sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
             },
           });
+          if (settings.learnedSkillsEnabled !== false && out.status === 'completed' && out.toolTrace && out.toolTrace.length >= 2) {
+            const draft = distillSkillDraftFromTrace(payload.task, out.toolTrace);
+            if (draft) sendToRenderer('aura:skill-proposal', draft);
+          }
           sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
           return out;
         } finally {
@@ -1821,11 +1876,17 @@ function registerIpc() {
             complexity,
             preferredModel: settings.desktopAgentModel,
             mouseGrabAbort: settings.mouseGrabAbort !== false,
+            preferUiaFirst: settings.preferUiaFirst !== false,
+            includeLearnedSkills: settings.learnedSkillsEnabled !== false,
             onProgress: (stepMsg) => {
               sendToRenderer('aura:status', stepMsg);
               sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
             },
           });
+          if (settings.learnedSkillsEnabled !== false && out.status === 'completed' && out.toolTrace && out.toolTrace.length >= 2) {
+            const draft = distillSkillDraftFromTrace(payload.task, out.toolTrace);
+            if (draft) sendToRenderer('aura:skill-proposal', draft);
+          }
           sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
           return out;
         } catch (err) {
@@ -1897,7 +1958,12 @@ function registerIpc() {
           prompt,
           memoryStore.getProfile(),
           (patch) => memoryStore.updateProfile(patch),
-          { timerManager, routines: settings.voiceRoutines, runAiStep: runRoutineAiStep }
+          {
+            timerManager,
+            routines: settings.voiceRoutines,
+            runAiStep: runRoutineAiStep,
+            commandPacks: settings.commandPacks,
+          }
         );
         if (fast.handled && fast.text) {
           activityLog.record({
@@ -1920,7 +1986,7 @@ function registerIpc() {
         /\b(antigravity|take control|click on|control my screen|open steam|maximize|edit my file|run a script|install )\b/.test(
           lower
         );
-      if (wantsPcControl && (apiKey || hasExt)) {
+      if (wantsPcControl && settings.commandPacks?.uiAutomation !== false && (apiKey || hasExt)) {
         const complexity = /\b(build|refactor|debug|architect|project|app)\b/.test(lower)
           ? 'advanced'
           : 'fast';
@@ -1933,6 +1999,8 @@ function registerIpc() {
                 complexity,
                 preferredModel: settings.desktopAgentModel,
                 mouseGrabAbort: settings.mouseGrabAbort !== false,
+                preferUiaFirst: settings.preferUiaFirst !== false,
+                includeLearnedSkills: settings.learnedSkillsEnabled !== false,
                 onProgress: (stepMsg) => {
                   sendToRenderer('aura:status', stepMsg);
                   sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
@@ -1941,14 +2009,20 @@ function registerIpc() {
             : await runExternalDesktopAgent({
                 baseUrl: settings.externalBaseUrl,
                 apiKey: extKey,
-                model: settings.externalModel || 'anthropic/claude-sonnet-4',
+                model: settings.externalDesktopModel || settings.externalModel || 'anthropic/claude-sonnet-4',
                 task: prompt,
                 mouseGrabAbort: settings.mouseGrabAbort !== false,
+                preferUiaFirst: settings.preferUiaFirst !== false,
+                includeLearnedSkills: settings.learnedSkillsEnabled !== false,
                 onProgress: (stepMsg) => {
                   sendToRenderer('aura:status', stepMsg);
                   sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
                 },
               });
+          if (settings.learnedSkillsEnabled !== false && res.status === 'completed' && res.toolTrace && res.toolTrace.length >= 2) {
+            const draft = distillSkillDraftFromTrace(prompt, res.toolTrace);
+            if (draft) sendToRenderer('aura:skill-proposal', draft);
+          }
           sendToRenderer('aura:metric', { type: 'pc-task', amount: 1 });
           return {
             text: res.summary,
@@ -2060,6 +2134,40 @@ function registerIpc() {
       };
     }
   );
+
+  // Local Learned Skills Library (Opt-in Playbooks — always user-approved before saving)
+  ipcMain.handle('skills:list', () => listLearnedSkills());
+  ipcMain.handle(
+    'skills:save',
+    (_e, payload: { id?: string; title: string; triggers: string[]; instructions: string; source?: 'distilled' | 'manual' | 'researched' }) => {
+      const res = saveLearnedSkill(payload);
+      if (res.ok && res.skill) {
+        activityLog.record({
+          level: 'info',
+          category: 'action',
+          source: 'Learned Skills',
+          summary: `Saved learned skill "${res.skill.title}" (${res.skill.triggers.join(', ')})`,
+        });
+      }
+      return res;
+    }
+  );
+  ipcMain.handle('skills:delete', (_e, id: string) => deleteLearnedSkill(String(id || '')));
+  ipcMain.handle('skills:research-draft', async (_e, topic: string) => {
+    const cleanTopic = String(topic || '').trim();
+    if (!cleanTopic) return { ok: false, error: 'Topic is required.' };
+    const gemKey = settingsStore.getGeminiApiKey();
+    const web = await searchLiveWeb({
+      apiKey: gemKey || '',
+      query: `${cleanTopic} keyboard shortcuts automation guide how to`,
+    });
+    const draft = distillSkillDraftFromTrace(
+      cleanTopic,
+      ['Search official shortcuts & CLI/URL triggers first', 'Prefer UIA_Scan + BatchActions over screenshots'],
+      web.answer || ''
+    );
+    return draft ? { ok: true, proposal: draft } : { ok: false, error: 'Could not draft skill.' };
+  });
 }
 
 app.on('web-contents-created', (_event, contents) => {

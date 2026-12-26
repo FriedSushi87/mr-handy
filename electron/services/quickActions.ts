@@ -427,10 +427,11 @@ async function resolveSpotifyUri(query: string): Promise<{ uri: string; resolved
 }
 
 /**
- * Uses Windows UIAutomation + direct Win32 coordinate click (~1-8s cold-start resilient, $0)
- * to restore/focus Spotify and click the green Play button reliably (Chromium's InvokePattern can no-op).
+ * Uses Per-Monitor DPI-Aware Windows UIAutomation + InvokePattern / physical-pixel click (~1-9s cold-start resilient, $0)
+ * to restore/focus Spotify, wait for the requested artist/track page to render, and click the green Play button reliably!
  */
-async function clickSpotifyPlayButton(): Promise<boolean> {
+async function clickSpotifyPlayButton(queryHint = ''): Promise<boolean> {
+  const safeHint = queryHint.replace(/['"`$\\]/g, '').trim().slice(0, 40);
   try {
     const ps = `
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -439,62 +440,83 @@ using System;
 using System.Runtime.InteropServices;
 public class SpClick {
   [StructLayout(LayoutKind.Sequential)] public struct PT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out PT pt);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  public static void InitDpi() {
+    try { SetProcessDpiAwarenessContext((IntPtr)(-4)); } catch {}
+  }
   public static void ClickAt(int x, int y) {
     PT prev; GetCursorPos(out prev);
     SetCursorPos(x, y);
-    System.Threading.Thread.Sleep(45);
+    System.Threading.Thread.Sleep(55);
     mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
-    System.Threading.Thread.Sleep(25);
+    System.Threading.Thread.Sleep(30);
     mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
-    System.Threading.Thread.Sleep(45);
+    System.Threading.Thread.Sleep(55);
     SetCursorPos(prev.X, prev.Y);
   }
 }
 "@
-for ($try = 0; $try -lt 12; $try++) {
+[SpClick]::InitDpi()
+$hint = '${safeHint}'
+for ($try = 0; $try -lt 14; $try++) {
   $sp = Get-Process Spotify -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
   if ($sp) {
-    [void][SpClick]::ShowWindow($sp.MainWindowHandle, 9)
+    if ([SpClick]::IsIconic($sp.MainWindowHandle)) {
+      [void][SpClick]::ShowWindow($sp.MainWindowHandle, 9)
+    } else {
+      [void][SpClick]::ShowWindow($sp.MainWindowHandle, 5)
+    }
     [void][SpClick]::SetForegroundWindow($sp.MainWindowHandle)
-    Start-Sleep -Milliseconds 120
+    Start-Sleep -Milliseconds 140
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($sp.MainWindowHandle)
     $winRect = $root.Current.BoundingRectangle
     $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
     $btns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    $best = $null
+    $hintMatch = $null
+    $genericPlay = $null
     foreach ($b in $btns) {
       $name = $b.Current.Name
-      if ($name -and $name -match '^Play(\\s|$)' -and $name -notmatch 'Play Queue|Playing View|Play on|Player') {
-        $rect = $b.Current.BoundingRectangle
-        if ($rect.Width -ge 28 -and $rect.Height -ge 28 -and $rect.Top -gt ($winRect.Top + 75) -and $rect.Bottom -lt ($winRect.Bottom - 95)) {
-          $best = $b
-          break
-        }
-      }
-    }
-    if ($best) {
-      $r = $best.Current.BoundingRectangle
-      if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Left)) {
-        [SpClick]::ClickAt([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height / 2))
-        Write-Output ("PLAY_CLICKED:" + $best.Current.Name)
+      if (-not $name) { continue }
+      if ($name -match 'Play Queue|Playing View|Play on|Player|Playlist|Previous|Next') { continue }
+      $rect = $b.Current.BoundingRectangle
+      if ([double]::IsInfinity($rect.Left) -or $rect.Width -lt 24 -or $rect.Height -lt 24) { continue }
+      if ($rect.Top -le ($winRect.Top + 60) -or $rect.Bottom -ge ($winRect.Bottom - 85)) { continue }
+      if ($hint -and $name -match ('^Pause\\s+.*' + [regex]::Escape($hint))) {
+        Write-Output ("PLAY_CLICKED:ALREADY_PLAYING:" + $name)
         exit 0
       }
-      $pat = $null
-      if ($best.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
-        try {
-          $pat.Invoke()
-          Write-Output ("PLAY_CLICKED:" + $best.Current.Name)
-          exit 0
-        } catch {}
+      if ($hint -and $name -match ('^Play\\s+.*' + [regex]::Escape($hint))) {
+        $hintMatch = $b
+        break
+      }
+      if ($name -match '^Play(\\s|$)' -and -not $genericPlay) {
+        $genericPlay = $b
       }
     }
+    $best = if ($hintMatch) { $hintMatch } elseif ($try -ge 3) { $genericPlay } else { $null }
+    if ($best) {
+      $r = $best.Current.BoundingRectangle
+      $cx = [int]($r.Left + $r.Width / 2)
+      $cy = [int]($r.Top + $r.Height / 2)
+      [SpClick]::ClickAt($cx, $cy)
+      Start-Sleep -Milliseconds 300
+      $pat = $null
+      $afterName = ''
+      try { $afterName = $best.Current.Name } catch {}
+      if ($afterName -match '^Play(\\s|$)' -and $best.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+        try { $pat.Invoke() } catch {}
+      }
+      Write-Output ("PLAY_CLICKED:" + $best.Current.Name + "@" + $cx + "," + $cy)
+      exit 0
+    }
   }
-  Start-Sleep -Milliseconds 650
+  Start-Sleep -Milliseconds 550
 }
 Write-Output "PLAY_NOT_FOUND"
 `.trim();
@@ -502,7 +524,7 @@ Write-Output "PLAY_NOT_FOUND"
     const { stdout } = await execFileAsync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { windowsHide: true, timeout: 14000 }
+      { windowsHide: true, timeout: 15000 }
     );
     return stdout.includes('PLAY_CLICKED:');
   } catch {
@@ -581,14 +603,14 @@ async function playMusicFast(rawValue: string): Promise<{ ok: boolean; message: 
 
     const spotifyExe = path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe');
     if (!running && fs.existsSync(spotifyExe)) {
-      spawn(spotifyExe, [], { detached: true, stdio: 'ignore' }).unref();
+      spawn(spotifyExe, ['--force-renderer-accessibility'], { detached: true, stdio: 'ignore' }).unref();
       await new Promise((r) => setTimeout(r, 3200));
     }
 
     // Use Windows protocol handler (spotify:artist:... / spotify:track:...) which Spotify desktop reliably navigates to!
     await shell.openExternal(targetUri);
-    await new Promise((r) => setTimeout(r, 1600));
-    const started = await clickSpotifyPlayButton();
+    await new Promise((r) => setTimeout(r, 1400));
+    const started = await clickSpotifyPlayButton(isLikedSongs ? 'Liked Songs' : query);
 
     return {
       ok: true,
@@ -863,6 +885,12 @@ export interface FastPathContext {
   timerManager?: TimerManager;
   routines?: VoiceRoutine[];
   runAiStep?: (prompt: string) => Promise<string>;
+  commandPacks?: {
+    mediaAudio?: boolean;
+    timersAlarms?: boolean;
+    appsWindows?: boolean;
+    webSearch?: boolean;
+  };
 }
 
 export function parseTimerDurationSeconds(text: string): { seconds: number; label: string } | null {
@@ -977,7 +1005,7 @@ export async function tryInstantFastPath(
   }
 
   // -0.5. Instant Timers & Countdown Alarms (<10ms, $0)
-  if (ctx?.timerManager) {
+  if (ctx?.timerManager && ctx?.commandPacks?.timersAlarms !== false) {
     if (/^(?:how much time(?: is)? left|check(?: my)? timers?|what timers? (?:do i have|are running)|active timers?)$/i.test(lower)) {
       const active = ctx.timerManager.list();
       if (!active.length) {
@@ -1239,9 +1267,11 @@ export async function tryInstantFastPath(
   }
 
   // 5.5. Per-App Windows Audio Mixer & PC-Only Windows Notification Controls (<100ms, $0)
-  const appNotifMatch = lower.match(
+  const allowMediaAudio = ctx?.commandPacks?.mediaAudio !== false;
+  const allowAppsWindows = ctx?.commandPacks?.appsWindows !== false;
+  const appNotifMatch = allowMediaAudio ? lower.match(
     /^(?:(?:please|can you|could you)\s+)?(mute|silence|disable|turn off|unmute|enable|turn on)\s+([a-z0-9 ._-]{2,28}?)(?:'s)?\s+(?:notification\s+)?(?:notifications?|sounds?|chimes?|alerts?)(?:\s+on\s+(?:my\s+|the\s+)?(?:pc|computer|windows))?$/i
-  );
+  ) : null;
   if (appNotifMatch && !/^(?:windows|my|all|the|pc|system|computer)$/i.test(appNotifMatch[2].trim())) {
     const verb = appNotifMatch[1].toLowerCase();
     const targetApp = appNotifMatch[2].trim();
@@ -1278,9 +1308,9 @@ export async function tryInstantFastPath(
     const res = await runQuickSystemAction('set_app_volume', `${targetApp}|${pct}`);
     return { handled: true, text: res.message, source: 'Instant Volume Mixer ($0)' };
   }
-  const closeAppMatch = lower.match(
+  const closeAppMatch = allowAppsWindows ? lower.match(
     /^(?:(?:please|can you)\s+)?(?:close|quit|exit)\s+(discord|spotify|firefox|chrome|edge|steam|notepad|calculator|calc|vs code|vscode|terminal|paint)(?:\s+on\s+(?:my\s+|the\s+)?(?:pc|computer))?$/i
-  );
+  ) : null;
   if (closeAppMatch) {
     const res = await runQuickSystemAction('close_app', closeAppMatch[1].trim());
     return { handled: true, text: res.message, source: 'Instant Control ($0)' };

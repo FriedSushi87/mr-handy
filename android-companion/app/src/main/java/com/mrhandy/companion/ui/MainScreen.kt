@@ -98,7 +98,9 @@ import com.mrhandy.companion.MrHandyApp
 import com.mrhandy.companion.automation.HandyNotificationService
 import com.mrhandy.companion.data.AppUpdateInfo
 import com.mrhandy.companion.data.ButlerState
+import com.mrhandy.companion.data.CommandPackToggles
 import com.mrhandy.companion.data.ExecutionTarget
+import com.mrhandy.companion.data.OfflineVoicePack
 import com.mrhandy.companion.data.ProviderMode
 import com.mrhandy.companion.data.ThemePalette
 import com.mrhandy.companion.data.VoiceOutputMode
@@ -310,11 +312,13 @@ private fun ConversationTab(
   val perms by app.permissions.collectAsState()
   val clipboard = LocalClipboardManager.current
   val input by app.chatDraft.collectAsState()
+  val streamingReply by app.streamingReply.collectAsState()
   var onboardingFeedback by remember { mutableStateOf("") }
   val listState = rememberLazyListState()
 
-  LaunchedEffect(messages.size) {
-    if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+  LaunchedEffect(messages.size, streamingReply?.second?.length ?: 0) {
+    val total = messages.size + (if (streamingReply != null) 1 else 0)
+    if (total > 0) listState.animateScrollToItem(total - 1)
   }
 
   Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -463,6 +467,24 @@ private fun ConversationTab(
             }
             Spacer(Modifier.height(3.dp))
             MarkdownText(msg.text, color = Color.White, fontSize = 13.5.sp, lineHeight = 19.sp)
+          }
+        }
+      }
+      streamingReply?.let { (src, partial) ->
+        item(key = "streaming_live_main") {
+          Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth(0.88f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(HandySurface)
+                .border(1.dp, Color(0x5538BDF8), RoundedCornerShape(16.dp))
+                .padding(12.dp)
+            ) {
+              Text("$src • Streaming…", color = Color(0xFF7DD3FC), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+              Spacer(Modifier.height(3.dp))
+              MarkdownText(partial, color = Color.White, fontSize = 13.5.sp, lineHeight = 19.sp)
+            }
           }
         }
       }
@@ -924,14 +946,24 @@ private fun ConfigurationTab(
 
   var providerMode by remember(cfg) { mutableStateOf(cfg.providerMode) }
   var geminiModel by remember(cfg) { mutableStateOf(cfg.geminiModel) }
+  var geminiThinkingLevel by remember(cfg) { mutableStateOf(cfg.geminiThinkingLevel) }
   var geminiKeyInput by remember { mutableStateOf("") }
   var orUrl by remember(cfg) { mutableStateOf(cfg.openRouterBaseUrl) }
   var orFast by remember(cfg) { mutableStateOf(cfg.openRouterFastModel) }
   var orSmart by remember(cfg) { mutableStateOf(cfg.openRouterSmartModel) }
+  var orDesktop by remember(cfg) { mutableStateOf(cfg.openRouterDesktopModel) }
+  var orVision by remember(cfg) { mutableStateOf(cfg.openRouterVisionModel) }
+  var orSearch by remember(cfg) { mutableStateOf(cfg.openRouterSearchModel) }
+  var orImage by remember(cfg) { mutableStateOf(cfg.openRouterImageModel) }
   var orKeyInput by remember { mutableStateOf("") }
   var voiceMode by remember(cfg) { mutableStateOf(cfg.voiceMode) }
   var preferredVoice by remember(cfg) { mutableStateOf(cfg.preferredTtsVoice) }
+  var offlinePackId by remember(cfg) { mutableStateOf(cfg.offlineVoicePackId) }
+  var kokoroSpeakerId by remember(cfg) { mutableIntStateOf(cfg.kokoroSpeakerId) }
+  var voiceSpeed by remember(cfg) { mutableStateOf(cfg.voiceSpeed) }
+  var voiceExpressiveness by remember(cfg) { mutableStateOf(cfg.voiceExpressiveness) }
   var autoSpeakTyped by remember(cfg) { mutableStateOf(cfg.autoSpeakTypedReplies) }
+  var commandPacks by remember(cfg) { mutableStateOf(cfg.commandPacks) }
   var theme by remember(cfg) { mutableStateOf(cfg.theme) }
   var confirmDestructive by remember(cfg) { mutableStateOf(cfg.confirmDestructive) }
   var floatingSize by remember(cfg) { mutableStateOf(cfg.floatingSizeDp.toFloat()) }
@@ -1089,6 +1121,17 @@ private fun ConfigurationTab(
         }
       }
       Spacer(Modifier.height(6.dp))
+      Text("Gemini Thinking Speed (Flash / Everyday Chat):", fontSize = 11.sp, color = Color(0xFF94A3B8))
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        listOf("minimal" to "Minimal (Fastest)", "low" to "Low (Balanced)", "medium" to "Medium (Deeper)").forEach { (lvl, lbl) ->
+          FilterChip(
+            selected = geminiThinkingLevel == lvl,
+            onClick = { geminiThinkingLevel = lvl },
+            label = { Text(lbl, fontSize = 11.sp) }
+          )
+        }
+      }
+      Spacer(Modifier.height(6.dp))
       OutlinedTextField(
         value = geminiKeyInput,
         onValueChange = { geminiKeyInput = it },
@@ -1101,7 +1144,7 @@ private fun ConfigurationTab(
       OutlinedTextField(
         value = orFast,
         onValueChange = { orFast = it },
-        label = { Text("OpenRouter Fast Model") },
+        label = { Text("OpenRouter Fast Model (Everyday Chat)") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
       )
@@ -1109,7 +1152,39 @@ private fun ConfigurationTab(
       OutlinedTextField(
         value = orSmart,
         onValueChange = { orSmart = it },
-        label = { Text("OpenRouter Smart Model") },
+        label = { Text("OpenRouter Smart Model (Reasoning & Code)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+      Spacer(Modifier.height(6.dp))
+      OutlinedTextField(
+        value = orDesktop,
+        onValueChange = { orDesktop = it },
+        label = { Text("OpenRouter Desktop/MCP Model (Blank = Smart)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+      Spacer(Modifier.height(6.dp))
+      OutlinedTextField(
+        value = orVision,
+        onValueChange = { orVision = it },
+        label = { Text("OpenRouter Vision Model (Blank = Smart)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+      Spacer(Modifier.height(6.dp))
+      OutlinedTextField(
+        value = orSearch,
+        onValueChange = { orSearch = it },
+        label = { Text("OpenRouter Web Search Model (Blank = Fast)") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+      )
+      Spacer(Modifier.height(6.dp))
+      OutlinedTextField(
+        value = orImage,
+        onValueChange = { orImage = it },
+        label = { Text("OpenRouter Image Gen Model (Optional)") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
       )
@@ -1153,15 +1228,29 @@ private fun ConfigurationTab(
         }
       }
       Spacer(Modifier.height(6.dp))
-      OutlinedButton(onClick = { app.previewVoice(voiceMode, preferredVoice) }) {
+      Text("Speech Speed: ${String.format(Locale.US, "%.2fx", voiceSpeed)} (applies to Piper, Kokoro, Native & PC)", fontSize = 11.5.sp, color = Color(0xFFCBD5E1))
+      Slider(value = voiceSpeed, onValueChange = { voiceSpeed = it }, valueRange = 0.85f..1.50f)
+      Text("Piper Expressiveness / Intonation: ${String.format(Locale.US, "%.2f", voiceExpressiveness)}", fontSize = 11.5.sp, color = Color(0xFFCBD5E1))
+      Slider(value = voiceExpressiveness, onValueChange = { voiceExpressiveness = it }, valueRange = 0.50f..0.95f)
+      OutlinedButton(onClick = {
+        app.previewVoice(
+          mode = voiceMode,
+          preferredVoiceName = preferredVoice,
+          speed = voiceSpeed,
+          expressiveness = voiceExpressiveness,
+          offlinePackId = offlinePackId,
+          kokoroSpeakerId = kokoroSpeakerId
+        )
+      }) {
         Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
         Text("Test Butler Voice", fontSize = 12.sp)
       }
       Spacer(Modifier.height(8.dp))
 
-      // 100% Air-Gapped Offline British Neural Voice (Sherpa-ONNX + Piper Alan en_GB)
-      var piperStatus by remember { mutableStateOf(app.voice.piper.getStatus()) }
+      // 100% Air-Gapped Offline British Neural Voice Pack Picker (Piper VITS & Kokoro-82M)
+      val selectedPack = OfflineVoicePack.fromId(offlinePackId)
+      var piperStatus by remember(offlinePackId) { mutableStateOf(app.voice.piper.getStatus(offlinePackId)) }
       var piperDownloading by remember { mutableStateOf(false) }
       var piperProgress by remember { mutableStateOf(0) }
       var piperStage by remember { mutableStateOf("") }
@@ -1180,15 +1269,54 @@ private fun ConfigurationTab(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          Text("🎙 Offline British Neural Voice (Piper Alan)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color.White)
+          Text("🎙 Offline British Neural Voice Packs", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color.White)
           Text(
             if (piperStatus.installed) "Installed (${String.format(Locale.US, "%.1f", piperStatus.sizeMb)} MB)" else "Not installed",
             fontSize = 10.5.sp,
             color = if (piperStatus.installed) Color(0xFF6EE7B7) else Color(0xFF94A3B8)
           )
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+          OfflineVoicePack.entries.forEach { pack ->
+            val shortLbl = when (pack) {
+              OfflineVoicePack.PIPER_ALAN -> "Piper Alan (21 MB)"
+              OfflineVoicePack.PIPER_NORTHERN -> "Piper Northern UK (21 MB)"
+              OfflineVoicePack.PIPER_CORI -> "Piper Cori HD (28 MB)"
+              OfflineVoicePack.KOKORO_BRITISH -> "Kokoro Butler ⭐ (~110 MB)"
+            }
+            FilterChip(
+              selected = offlinePackId == pack.id,
+              onClick = {
+                offlinePackId = pack.id
+                piperStatus = app.voice.piper.getStatus(pack.id)
+              },
+              label = { Text(shortLbl, fontSize = 11.sp) }
+            )
+          }
+        }
+        if (selectedPack.isKokoro) {
+          Text("Kokoro British Speaker:", fontSize = 11.sp, color = Color(0xFF94A3B8))
+          Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            listOf(
+              9 to "George (Butler)",
+              10 to "Lewis (UK Male)",
+              7 to "Emma (UK Female)",
+              8 to "Isabella (UK)",
+              5 to "Adam (US)"
+            ).forEach { (sid, lbl) ->
+              FilterChip(
+                selected = kokoroSpeakerId == sid,
+                onClick = { kokoroSpeakerId = sid },
+                label = { Text(lbl, fontSize = 11.sp) }
+              )
+            }
+          }
+        }
         Text(
-          "Downloads a ~21 MB on-device British gentleman neural voice (en_GB-alan-medium int8) so Mr. Handy sounds crisp & British even when your Home PC is offline.",
+          if (selectedPack.isKokoro)
+            "Kokoro-82M delivers dramatically warmer, livelier British butler phrasing 100% offline on-device (same Sherpa-ONNX engine)."
+          else
+            "Lightweight ~${selectedPack.approxMb} MB Piper ONNX neural voice — ultra-fast offline speech even when Home PC is asleep.",
           fontSize = 11.sp,
           color = Color(0xFF94A3B8),
           lineHeight = 15.sp
@@ -1207,34 +1335,52 @@ private fun ConfigurationTab(
             Button(
               enabled = !piperDownloading,
               onClick = {
+                val targetId = selectedPack.id
                 piperDownloading = true
                 piperProgress = 0
                 piperStage = "Starting download…"
                 app.appScope.launch {
-                  val (ok, msg) = app.voice.piper.downloadVoicePack { pct, stage ->
+                  val (ok, msg) = app.voice.piper.downloadVoicePack(targetId) { pct, stage ->
                     app.appScope.launch {
                       piperProgress = pct
                       piperStage = stage
                     }
                   }
                   piperDownloading = false
-                  piperStatus = app.voice.piper.getStatus()
+                  piperStatus = app.voice.piper.getStatus(targetId)
                   piperStage = msg
                   if (ok) {
                     voiceMode = VoiceOutputMode.PIPER_OFFLINE
-                    app.updateConfiguration(cfg.copy(voiceMode = VoiceOutputMode.PIPER_OFFLINE))
+                    app.updateConfiguration(
+                      cfg.copy(
+                        voiceMode = VoiceOutputMode.PIPER_OFFLINE,
+                        offlineVoicePackId = targetId,
+                        kokoroSpeakerId = kokoroSpeakerId,
+                        voiceSpeed = voiceSpeed,
+                        voiceExpressiveness = voiceExpressiveness
+                      )
+                    )
                   }
                 }
               }
-            ) { Text("Download (~21 MB)", fontSize = 11.5.sp) }
+            ) { Text("Download (~${selectedPack.approxMb} MB)", fontSize = 11.5.sp) }
           } else {
-            OutlinedButton(onClick = { app.previewVoice(VoiceOutputMode.PIPER_OFFLINE, "") }) {
-              Text("Test Alan Voice", fontSize = 11.5.sp)
+            OutlinedButton(onClick = {
+              app.previewVoice(
+                mode = VoiceOutputMode.PIPER_OFFLINE,
+                preferredVoiceName = "",
+                speed = voiceSpeed,
+                expressiveness = voiceExpressiveness,
+                offlinePackId = selectedPack.id,
+                kokoroSpeakerId = kokoroSpeakerId
+              )
+            }) {
+              Text("Test Voice", fontSize = 11.5.sp)
             }
             OutlinedButton(onClick = {
-              app.voice.piper.deleteVoicePack()
-              piperStatus = app.voice.piper.getStatus()
-              piperStage = "Removed offline voice pack."
+              app.voice.piper.deleteVoicePack(selectedPack.id)
+              piperStatus = app.voice.piper.getStatus(selectedPack.id)
+              piperStage = "Removed ${selectedPack.id}."
             }) {
               Text("Delete", fontSize = 11.5.sp, color = Color(0xFFFCA5A5))
             }
@@ -1267,6 +1413,25 @@ private fun ConfigurationTab(
       ) {
         Text("Require confirmation for destructive/PC tools", fontSize = 12.5.sp)
         Switch(checked = confirmDestructive, onCheckedChange = { confirmDestructive = it })
+      }
+    }
+
+    // Optional Per-Category Command Pack Toggles (Speed & Privacy)
+    SectionCard(
+      title = "Optional Command Packs",
+      helpText = "Turn off any tool category you don't need—disabled packs skip both local fast-paths and AI tool schemas for faster responses."
+    ) {
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        FilterChip(selected = commandPacks.mediaAudio, onClick = { commandPacks = commandPacks.copy(mediaAudio = !commandPacks.mediaAudio) }, label = { Text("Media & Audio", fontSize = 11.sp) })
+        FilterChip(selected = commandPacks.timersAlarms, onClick = { commandPacks = commandPacks.copy(timersAlarms = !commandPacks.timersAlarms) }, label = { Text("Timers & Alarms", fontSize = 11.sp) })
+        FilterChip(selected = commandPacks.appsWindows, onClick = { commandPacks = commandPacks.copy(appsWindows = !commandPacks.appsWindows) }, label = { Text("Apps & System", fontSize = 11.sp) })
+        FilterChip(selected = commandPacks.filesStorage, onClick = { commandPacks = commandPacks.copy(filesStorage = !commandPacks.filesStorage) }, label = { Text("Files", fontSize = 11.sp) })
+      }
+      Spacer(Modifier.height(4.dp))
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        FilterChip(selected = commandPacks.uiAutomation, onClick = { commandPacks = commandPacks.copy(uiAutomation = !commandPacks.uiAutomation) }, label = { Text("UI Automation", fontSize = 11.sp) })
+        FilterChip(selected = commandPacks.webSearch, onClick = { commandPacks = commandPacks.copy(webSearch = !commandPacks.webSearch) }, label = { Text("Web Search", fontSize = 11.sp) })
+        FilterChip(selected = commandPacks.companionBridge, onClick = { commandPacks = commandPacks.copy(companionBridge = !commandPacks.companionBridge) }, label = { Text("Home PC Bridge", fontSize = 11.sp) })
       }
     }
 
@@ -1331,14 +1496,24 @@ private fun ConfigurationTab(
           updated = cfg.copy(
             providerMode = providerMode,
             geminiModel = geminiModel,
+            geminiThinkingLevel = geminiThinkingLevel,
             openRouterBaseUrl = orUrl,
             openRouterFastModel = orFast,
             openRouterSmartModel = orSmart,
+            openRouterDesktopModel = orDesktop,
+            openRouterVisionModel = orVision,
+            openRouterSearchModel = orSearch,
+            openRouterImageModel = orImage,
             bridgeUrl = bridgeUrlInput.trim().trimEnd('/'),
             bridgeLanUrl = bridgeLanInput.trim().trimEnd('/'),
             voiceMode = voiceMode,
             preferredTtsVoice = preferredVoice,
+            offlineVoicePackId = offlinePackId,
+            kokoroSpeakerId = kokoroSpeakerId,
+            voiceSpeed = voiceSpeed,
+            voiceExpressiveness = voiceExpressiveness,
             autoSpeakTypedReplies = autoSpeakTyped,
+            commandPacks = commandPacks,
             theme = theme,
             confirmDestructive = confirmDestructive,
             floatingSizeDp = floatingSize.toInt(),

@@ -44,6 +44,10 @@ class VoiceManager(
   private var tts: TextToSpeech? = null
   @Volatile private var ttsReady = false
   @Volatile private var preferredVoiceName = ""
+  @Volatile private var currentSpeechSpeed = 1.15f
+  @Volatile private var currentExpressiveness = 0.78f
+  @Volatile private var currentOfflinePackId = "piper-alan"
+  @Volatile private var currentKokoroSpeakerId = 9
   private var mediaPlayer: MediaPlayer? = null
   private val speakGen = AtomicInteger(0)
   val piper = PiperOfflineTtsEngine(context)
@@ -120,6 +124,25 @@ class VoiceManager(
     }
   }
 
+  fun updateVoiceTuning(
+    speed: Float,
+    expressiveness: Float,
+    offlinePackId: String,
+    kokoroSpeakerId: Int
+  ) {
+    currentSpeechSpeed = speed.coerceIn(0.85f, 1.50f)
+    currentExpressiveness = expressiveness.coerceIn(0.50f, 0.95f)
+    currentOfflinePackId = offlinePackId.ifBlank { "piper-alan" }
+    currentKokoroSpeakerId = kokoroSpeakerId.coerceIn(0, 10)
+    mainHandler.post {
+      if (ttsReady) {
+        try {
+          tts?.setSpeechRate(currentSpeechSpeed)
+        } catch (_: Exception) {}
+      }
+    }
+  }
+
   fun applyBestBritishVoice(preferred: String = "") {
     preferredVoiceName = preferred.trim()
     mainHandler.post {
@@ -146,7 +169,7 @@ class VoiceManager(
           }
         }
         engine.setPitch(0.96f)
-        engine.setSpeechRate(1.03f)
+        engine.setSpeechRate(currentSpeechSpeed)
       } catch (_: Exception) {
         engine.setLanguage(Locale.UK)
       }
@@ -362,6 +385,10 @@ class VoiceManager(
         VoiceOutputMode.PIPER_OFFLINE -> {
           val started = piper.speak(
             text = clean,
+            packId = currentOfflinePackId,
+            speakerId = currentKokoroSpeakerId,
+            speed = currentSpeechSpeed,
+            expressiveness = currentExpressiveness,
             onStart = { mainHandler.post { if (myGen == speakGen.get()) onStart() } },
             onDone = { mainHandler.post { if (myGen == speakGen.get()) onDone() } },
             onError = {
@@ -376,14 +403,18 @@ class VoiceManager(
         }
         VoiceOutputMode.WINDOWS_BRIDGE -> {
           scope.launch(Dispatchers.IO) {
-            val (bytes, _) = bridge.synthesizeWindowsTts(clean)
+            val (bytes, _) = bridge.synthesizeWindowsTts(clean, currentSpeechSpeed)
             mainHandler.post {
               if (myGen != speakGen.get()) return@post
               if (bytes != null && bytes.isNotEmpty()) {
                 playAudioBytesSync(bytes, myGen, onStart, onDone)
-              } else if (piper.isInstalled()) {
+              } else if (piper.findAnyInstalledPackId(currentOfflinePackId) != null) {
                 val started = piper.speak(
                   text = clean,
+                  packId = currentOfflinePackId,
+                  speakerId = currentKokoroSpeakerId,
+                  speed = currentSpeechSpeed,
+                  expressiveness = currentExpressiveness,
                   onStart = { mainHandler.post { if (myGen == speakGen.get()) onStart() } },
                   onDone = { mainHandler.post { if (myGen == speakGen.get()) onDone() } },
                   onError = {

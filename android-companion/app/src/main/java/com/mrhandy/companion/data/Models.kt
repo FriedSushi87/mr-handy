@@ -27,7 +27,7 @@ enum class ProviderMode(val id: String, val label: String) {
 }
 
 enum class VoiceOutputMode(val id: String, val label: String) {
-  PIPER_OFFLINE("piper", "Offline British Neural (Piper Alan)"),
+  PIPER_OFFLINE("piper", "Offline British Neural (Piper / Kokoro)"),
   ANDROID_NATIVE("native", "Android System TTS (Offline)"),
   WINDOWS_BRIDGE("windows", "Home PC Neural Voice (Edge/Piper)"),
   MUTED("muted", "Silent (Text Only)");
@@ -36,6 +36,59 @@ enum class VoiceOutputMode(val id: String, val label: String) {
     fun fromId(id: String?): VoiceOutputMode = entries.firstOrNull { it.id == id } ?: ANDROID_NATIVE
   }
 }
+
+enum class OfflineVoicePack(
+  val id: String,
+  val label: String,
+  val archiveUrl: String,
+  val approxMb: Int,
+  val isKokoro: Boolean,
+  val defaultSpeakerId: Int = 0
+) {
+  PIPER_ALAN(
+    id = "piper-alan",
+    label = "Piper Alan (UK • ~21 MB • Ultra-Fast)",
+    archiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-alan-medium-int8.tar.bz2",
+    approxMb = 21,
+    isKokoro = false
+  ),
+  PIPER_NORTHERN(
+    id = "piper-northern",
+    label = "Piper Northern Male (UK • ~21 MB • Warm)",
+    archiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-northern_english_male-medium-int8.tar.bz2",
+    approxMb = 21,
+    isKokoro = false
+  ),
+  PIPER_CORI(
+    id = "piper-cori",
+    label = "Piper Cori HD (UK Female • ~28 MB)",
+    archiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-cori-high-int8.tar.bz2",
+    approxMb = 28,
+    isKokoro = false
+  ),
+  KOKORO_BRITISH(
+    id = "kokoro-en",
+    label = "Kokoro-82M British Butler (~110 MB • Most Expressive)",
+    archiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
+    approxMb = 110,
+    isKokoro = true,
+    defaultSpeakerId = 9 // bm_george
+  );
+
+  companion object {
+    fun fromId(id: String?): OfflineVoicePack = entries.firstOrNull { it.id == id } ?: PIPER_ALAN
+  }
+}
+
+data class CommandPackToggles(
+  val mediaAudio: Boolean = true,
+  val timersAlarms: Boolean = true,
+  val appsWindows: Boolean = true,
+  val filesStorage: Boolean = true,
+  val uiAutomation: Boolean = true,
+  val webSearch: Boolean = true,
+  val companionBridge: Boolean = true
+)
 
 enum class ThemePalette(val id: String, val label: String) {
   SLATE("slate", "Chrome Slate"),
@@ -151,7 +204,11 @@ data class PropagatedKeys(
   val externalProvider: String = "none",
   val externalBaseUrl: String = "https://openrouter.ai/api/v1",
   val externalFastModel: String = "openrouter/free",
-  val externalModel: String = "anthropic/claude-sonnet-4"
+  val externalModel: String = "anthropic/claude-sonnet-4",
+  val externalDesktopModel: String = "",
+  val externalVisionModel: String = "",
+  val externalSearchModel: String = "",
+  val externalImageModel: String = ""
 )
 
 data class AppUpdateInfo(
@@ -177,15 +234,25 @@ data class BridgeFileItem(
 data class CompanionConfig(
   val providerMode: ProviderMode = ProviderMode.AUTO,
   val geminiModel: String = "gemini-3.5-flash-lite",
+  val geminiThinkingLevel: String = "minimal", // "minimal" | "low" | "medium"
   val openRouterBaseUrl: String = "https://openrouter.ai/api/v1",
   val openRouterFastModel: String = "openrouter/free",
   val openRouterSmartModel: String = "anthropic/claude-sonnet-4",
+  val openRouterDesktopModel: String = "",
+  val openRouterVisionModel: String = "",
+  val openRouterSearchModel: String = "",
+  val openRouterImageModel: String = "",
   val bridgeUrl: String = "",
   val bridgeLanUrl: String = "",
   val bridgeDeviceId: String = "",
   val voiceMode: VoiceOutputMode = VoiceOutputMode.ANDROID_NATIVE,
   val preferredTtsVoice: String = "",
+  val offlineVoicePackId: String = "piper-alan",
+  val kokoroSpeakerId: Int = 9, // 9=bm_george, 10=bm_lewis, 7=bf_emma, 8=bf_isabella
+  val voiceSpeed: Float = 1.15f,
+  val voiceExpressiveness: Float = 0.78f,
   val autoSpeakTypedReplies: Boolean = true,
+  val commandPacks: CommandPackToggles = CommandPackToggles(),
   val theme: ThemePalette = ThemePalette.SLATE,
   val persona: String = "You are Mr. Handy, a cheerful, dignified, witty British gentleman robot butler running on Android. Keep replies concise and genuinely helpful.",
   val confirmDestructive: Boolean = true,

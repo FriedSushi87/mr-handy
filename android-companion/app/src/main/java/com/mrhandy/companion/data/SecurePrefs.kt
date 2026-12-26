@@ -93,15 +93,33 @@ class SecurePrefs(context: Context) {
     return CompanionConfig(
       providerMode = ProviderMode.fromId(prefs.getString("provider_mode", "auto")),
       geminiModel = migratedGemModel,
+      geminiThinkingLevel = prefs.getString("gemini_thinking_level", "minimal") ?: "minimal",
       openRouterBaseUrl = prefs.getString("or_url", "https://openrouter.ai/api/v1") ?: "https://openrouter.ai/api/v1",
       openRouterFastModel = prefs.getString("or_fast", "openrouter/free") ?: "openrouter/free",
       openRouterSmartModel = prefs.getString("or_smart", "anthropic/claude-sonnet-4") ?: "anthropic/claude-sonnet-4",
+      openRouterDesktopModel = prefs.getString("or_desktop", "") ?: "",
+      openRouterVisionModel = prefs.getString("or_vision", "") ?: "",
+      openRouterSearchModel = prefs.getString("or_search", "") ?: "",
+      openRouterImageModel = prefs.getString("or_image", "") ?: "",
       bridgeUrl = prefs.getString("bridge_url", "") ?: "",
       bridgeLanUrl = prefs.getString("bridge_lan_url", "") ?: "",
       bridgeDeviceId = prefs.getString("bridge_device_id", "") ?: "",
       voiceMode = VoiceOutputMode.fromId(prefs.getString("voice_mode", "native")),
       preferredTtsVoice = prefs.getString("preferred_tts_voice", "") ?: "",
+      offlineVoicePackId = prefs.getString("offline_voice_pack_id", "piper-alan") ?: "piper-alan",
+      kokoroSpeakerId = prefs.getInt("kokoro_speaker_id", 9).coerceIn(0, 10),
+      voiceSpeed = prefs.getFloat("voice_speed", 1.15f).coerceIn(0.85f, 1.50f),
+      voiceExpressiveness = prefs.getFloat("voice_expressiveness", 0.78f).coerceIn(0.50f, 0.95f),
       autoSpeakTypedReplies = prefs.getBoolean("auto_speak_typed", true),
+      commandPacks = CommandPackToggles(
+        mediaAudio = prefs.getBoolean("pack_media_audio", true),
+        timersAlarms = prefs.getBoolean("pack_timers_alarms", true),
+        appsWindows = prefs.getBoolean("pack_apps_windows", true),
+        filesStorage = prefs.getBoolean("pack_files_storage", true),
+        uiAutomation = prefs.getBoolean("pack_ui_automation", true),
+        webSearch = prefs.getBoolean("pack_web_search", true),
+        companionBridge = prefs.getBoolean("pack_companion_bridge", true)
+      ),
       theme = ThemePalette.fromId(prefs.getString("theme", "slate")),
       persona = prefs.getString("persona", CompanionConfig().persona) ?: CompanionConfig().persona,
       confirmDestructive = prefs.getBoolean("confirm_destructive", true),
@@ -118,15 +136,31 @@ class SecurePrefs(context: Context) {
     prefs.edit()
       .putString("provider_mode", cfg.providerMode.id)
       .putString("gemini_model", cfg.geminiModel.trim().ifBlank { "gemini-3.5-flash-lite" })
+      .putString("gemini_thinking_level", cfg.geminiThinkingLevel.trim().ifBlank { "minimal" })
       .putString("or_url", cfg.openRouterBaseUrl.trim().ifBlank { "https://openrouter.ai/api/v1" })
       .putString("or_fast", cfg.openRouterFastModel.trim().ifBlank { "openrouter/free" })
       .putString("or_smart", cfg.openRouterSmartModel.trim().ifBlank { "anthropic/claude-sonnet-4" })
+      .putString("or_desktop", cfg.openRouterDesktopModel.trim())
+      .putString("or_vision", cfg.openRouterVisionModel.trim())
+      .putString("or_search", cfg.openRouterSearchModel.trim())
+      .putString("or_image", cfg.openRouterImageModel.trim())
       .putString("bridge_url", cfg.bridgeUrl.trim().trimEnd('/'))
       .putString("bridge_lan_url", cfg.bridgeLanUrl.trim().trimEnd('/'))
       .putString("bridge_device_id", cfg.bridgeDeviceId.trim())
       .putString("voice_mode", cfg.voiceMode.id)
       .putString("preferred_tts_voice", cfg.preferredTtsVoice.trim())
+      .putString("offline_voice_pack_id", cfg.offlineVoicePackId.trim().ifBlank { "piper-alan" })
+      .putInt("kokoro_speaker_id", cfg.kokoroSpeakerId.coerceIn(0, 10))
+      .putFloat("voice_speed", cfg.voiceSpeed.coerceIn(0.85f, 1.50f))
+      .putFloat("voice_expressiveness", cfg.voiceExpressiveness.coerceIn(0.50f, 0.95f))
       .putBoolean("auto_speak_typed", cfg.autoSpeakTypedReplies)
+      .putBoolean("pack_media_audio", cfg.commandPacks.mediaAudio)
+      .putBoolean("pack_timers_alarms", cfg.commandPacks.timersAlarms)
+      .putBoolean("pack_apps_windows", cfg.commandPacks.appsWindows)
+      .putBoolean("pack_files_storage", cfg.commandPacks.filesStorage)
+      .putBoolean("pack_ui_automation", cfg.commandPacks.uiAutomation)
+      .putBoolean("pack_web_search", cfg.commandPacks.webSearch)
+      .putBoolean("pack_companion_bridge", cfg.commandPacks.companionBridge)
       .putString("theme", cfg.theme.id)
       .putString("persona", cfg.persona.trim().ifBlank { CompanionConfig().persona })
       .putBoolean("confirm_destructive", cfg.confirmDestructive)

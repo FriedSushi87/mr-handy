@@ -99,6 +99,22 @@
   const selectExtPriceFilter = document.getElementById('select-ext-price-filter');
   const checkExtAutoRoute = document.getElementById('check-ext-autoroute');
   const inputExtModel = document.getElementById('input-ext-model');
+  const inputExtDesktopModel = document.getElementById('input-ext-desktop-model');
+  const inputExtVisionModel = document.getElementById('input-ext-vision-model');
+  const inputExtSearchModel = document.getElementById('input-ext-search-model');
+  const inputExtImageModel = document.getElementById('input-ext-image-model');
+  const checkUiaFirst = document.getElementById('check-uia-first');
+  const checkLearnedSkills = document.getElementById('check-learned-skills');
+  const packMediaAudio = document.getElementById('pack-media-audio');
+  const packTimersAlarms = document.getElementById('pack-timers-alarms');
+  const packAppsWindows = document.getElementById('pack-apps-windows');
+  const packFilesStorage = document.getElementById('pack-files-storage');
+  const packUiAutomation = document.getElementById('pack-ui-automation');
+  const packWebSearch = document.getElementById('pack-web-search');
+  const packCompanionBridge = document.getElementById('pack-companion-bridge');
+  const inputSkillResearchTopic = document.getElementById('input-skill-research-topic');
+  const btnSkillResearch = document.getElementById('btn-skill-research');
+  const learnedSkillsListEl = document.getElementById('learned-skills-list');
   const inputExtUrl = document.getElementById('input-ext-url');
   const inputExtKey = document.getElementById('input-ext-key');
   const checkWakeWord = document.getElementById('check-wake-word');
@@ -503,10 +519,14 @@
     }
 
     syncOrbAnimationState();
+    if (mode !== 'orb') {
+      setOrbClickThrough(false);
+    }
     await aura.setViewMode(mode);
     if (mode === 'orb') {
       lastOrbExtraHeight = -1;
       syncOrbExtraHeight();
+      setOrbClickThrough(true);
     }
   }
 
@@ -620,6 +640,10 @@
     el.addEventListener('mousedown', (e) => {
       if (e.button !== 0 || e.target.closest('button, input, select, textarea')) return;
       dragging = true;
+      if (el === orbWrapper) {
+        orbWindowDragging = true;
+        setOrbClickThrough(false);
+      }
       moved = false;
       lastX = e.screenX;
       lastY = e.screenY;
@@ -653,6 +677,7 @@
     window.addEventListener('mouseup', () => {
       if (!dragging) return;
       dragging = false;
+      if (el === orbWrapper) orbWindowDragging = false;
       if (dragRaf !== null) {
         cancelAnimationFrame(dragRaf);
         dragRaf = null;
@@ -705,6 +730,68 @@
   btnPanelStopSpeech.addEventListener('click', (e) => {
     e.stopPropagation();
     stopSpeechNow();
+  });
+
+  // Smart transparent click-through & scroll-through in compact Orb mode so empty space around Mr. Handy
+  // never eats mouse clicks or scroll wheel events on underlying apps/browsers!
+  let orbClickThroughActive = false;
+  let orbWindowDragging = false;
+  let orbFileDragging = false;
+
+  function setOrbClickThrough(ignore) {
+    const next = currentView === 'orb' && Boolean(ignore) && !orbWindowDragging && !orbFileDragging;
+    if (next === orbClickThroughActive) return;
+    orbClickThroughActive = next;
+    if (typeof aura.setIgnoreMouseEvents === 'function') {
+      aura.setIgnoreMouseEvents(next);
+    }
+  }
+
+  function isPointOverVisibleOrbUi(x, y) {
+    if (currentView !== 'orb') return true;
+    const hitRect = (el, pad = 4) => {
+      if (!el || el.classList.contains('hidden')) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      return x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
+    };
+    // Circular hit test on Mr. Handy himself so even the 4 transparent corners pass clicks/scrolls through
+    if (orbWrapper) {
+      const r = orbWrapper.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const radius = Math.max(r.width, r.height) * 0.52;
+      const dx = x - cx;
+      const dy = y - cy;
+      if (dx * dx + dy * dy <= radius * radius) return true;
+    }
+    const controls = orbStage?.querySelector('.orb-controls');
+    if (hitRect(controls, 6)) return true;
+    if (hitRect(orbBadge, 4)) return true;
+    if (hitRect(orbStatusPill, 3)) return true;
+    if (hitRect(orbTimerChip, 3)) return true;
+    if (hitRect(orbTicker, 3)) return true;
+    return false;
+  }
+
+  window.addEventListener('mousemove', (e) => {
+    if (currentView !== 'orb') return;
+    setOrbClickThrough(!isPointOverVisibleOrbUi(e.clientX, e.clientY));
+  });
+  document.addEventListener('mouseleave', () => {
+    if (currentView === 'orb' && !orbWindowDragging) setOrbClickThrough(true);
+  });
+  window.addEventListener('dragenter', () => {
+    if (currentView === 'orb') {
+      orbFileDragging = true;
+      setOrbClickThrough(false);
+    }
+  });
+  window.addEventListener('drop', () => {
+    orbFileDragging = false;
+  });
+  window.addEventListener('dragend', () => {
+    orbFileDragging = false;
   });
 
   // Left-clicking Mr. Handy ALWAYS opens Chat History (even while speaking!)
@@ -1966,12 +2053,35 @@
       appendChat({ role: 'user', text: clean, source: 'Voice / Text' });
       orb.setState('thinking');
       showStatus(`External (${settings.externalModel || 'API'}) thinking…`, 0);
+      let liveStreamEl = null;
+      const unsubStream = typeof aura.onStreamDelta === 'function'
+        ? aura.onStreamDelta((ev) => {
+            if (!ev || !ev.fullText) return;
+            if (!liveStreamEl && chatFeed) {
+              if (chatEmptyHint) chatEmptyHint.classList.add('hidden');
+              liveStreamEl = document.createElement('div');
+              liveStreamEl.className = 'chat-msg assistant streaming-live';
+              liveStreamEl.innerHTML = `<div class="chat-meta">${escapeHtml(ev.source || 'Streaming…')}</div><div class="chat-body"></div>`;
+              chatFeed.appendChild(liveStreamEl);
+            }
+            if (liveStreamEl) {
+              const bodyEl = liveStreamEl.querySelector('.chat-body');
+              if (bodyEl) bodyEl.textContent = ev.fullText;
+              chatFeed.scrollTop = chatFeed.scrollHeight;
+            }
+          })
+        : () => {};
       try {
         const res = await aura.askExternal({
           prompt: clean,
           includeScreen: includeScreen || continuousEye,
           history: chatHistory.slice(0, -1).slice(-8),
         });
+        unsubStream();
+        if (liveStreamEl) {
+          liveStreamEl.remove();
+          liveStreamEl = null;
+        }
         appendChat({
           role: 'assistant',
           text: res.text,
@@ -2005,6 +2115,11 @@
           await sleepWakeSession();
         }
       } catch (err) {
+        unsubStream();
+        if (liveStreamEl) {
+          liveStreamEl.remove();
+          liveStreamEl = null;
+        }
         orb.setState('error');
         const msg = String(err?.message || err);
         aura.recordActivityLog({ level: 'error', category: 'error', source: 'External Provider', summary: msg });
@@ -2161,6 +2276,11 @@
           appendChat({ role: 'system', text: res?.error || 'Could not analyze file.', source: 'File Error' });
         }
       } catch (err) {
+        unsubStream();
+        if (liveStreamEl) {
+          liveStreamEl.remove();
+          liveStreamEl = null;
+        }
         orb.setState('error');
         appendChat({ role: 'system', text: String(err?.message || err), source: 'File Error' });
       }
@@ -3685,6 +3805,16 @@
     checkSmartEye.checked = settings.smartEyeDiff !== false;
     checkActiveApp.checked = settings.activeAppContext !== false;
     if (checkFocusSafe) checkFocusSafe.checked = settings.focusSafePopups !== false;
+    if (checkUiaFirst) checkUiaFirst.checked = settings.preferUiaFirst !== false;
+    if (checkLearnedSkills) checkLearnedSkills.checked = settings.learnedSkillsEnabled !== false;
+    const cp = settings.commandPacks || {};
+    if (packMediaAudio) packMediaAudio.checked = cp.mediaAudio !== false;
+    if (packTimersAlarms) packTimersAlarms.checked = cp.timersAlarms !== false;
+    if (packAppsWindows) packAppsWindows.checked = cp.appsWindows !== false;
+    if (packFilesStorage) packFilesStorage.checked = cp.filesStorage !== false;
+    if (packUiAutomation) packUiAutomation.checked = cp.uiAutomation !== false;
+    if (packWebSearch) packWebSearch.checked = cp.webSearch !== false;
+    if (packCompanionBridge) packCompanionBridge.checked = cp.companionBridge !== false;
     if (selectOfflineTtsEngine) selectOfflineTtsEngine.value = settings.offlineTtsEngine || 'auto';
     if (checkAutoSpeakTyped) checkAutoSpeakTyped.checked = settings.autoSpeakTypedReplies !== false;
     checkWakeWord.checked = Boolean(settings.wakeWordEnabled);
@@ -3699,7 +3829,12 @@
     inputExtUrl.value = settings.externalBaseUrl || 'https://openrouter.ai/api/v1';
     if (inputExtFastModel) inputExtFastModel.value = settings.externalFastModel || 'openrouter/free';
     inputExtModel.value = settings.externalModel || 'anthropic/claude-sonnet-4';
+    if (inputExtDesktopModel) inputExtDesktopModel.value = settings.externalDesktopModel || '';
+    if (inputExtVisionModel) inputExtVisionModel.value = settings.externalVisionModel || '';
+    if (inputExtSearchModel) inputExtSearchModel.value = settings.externalSearchModel || '';
+    if (inputExtImageModel) inputExtImageModel.value = settings.externalImageModel || '';
     if (checkExtAutoRoute) checkExtAutoRoute.checked = settings.externalAutoRoute !== false;
+    void refreshLearnedSkillsList();
     inputExtKey.value = '';
     inputExtKey.placeholder = settings.hasExternalApiKey
       ? `Saved (${settings.externalApiKeyMasked}) — paste new key to replace`
@@ -4376,6 +4511,17 @@
       smartEyeDiff: checkSmartEye.checked,
       activeAppContext: checkActiveApp.checked,
       focusSafePopups: checkFocusSafe ? checkFocusSafe.checked : true,
+      preferUiaFirst: checkUiaFirst ? checkUiaFirst.checked : true,
+      learnedSkillsEnabled: checkLearnedSkills ? checkLearnedSkills.checked : true,
+      commandPacks: {
+        mediaAudio: packMediaAudio ? packMediaAudio.checked : true,
+        timersAlarms: packTimersAlarms ? packTimersAlarms.checked : true,
+        appsWindows: packAppsWindows ? packAppsWindows.checked : true,
+        filesStorage: packFilesStorage ? packFilesStorage.checked : true,
+        uiAutomation: packUiAutomation ? packUiAutomation.checked : true,
+        webSearch: packWebSearch ? packWebSearch.checked : true,
+        companionBridge: packCompanionBridge ? packCompanionBridge.checked : true,
+      },
       wakeWordEnabled: checkWakeWord.checked,
       wakeWordPhrase: inputWakePhrase.value.trim() || 'Hey Handy',
       wakeWordSensitivity: (Number(rangeWakeSens?.value) || 84) / 100,
@@ -4383,6 +4529,10 @@
       externalBaseUrl: inputExtUrl.value.trim() || 'https://openrouter.ai/api/v1',
       externalFastModel: inputExtFastModel ? inputExtFastModel.value.trim() || 'openrouter/free' : 'openrouter/free',
       externalModel: inputExtModel.value.trim() || 'anthropic/claude-sonnet-4',
+      externalDesktopModel: inputExtDesktopModel ? inputExtDesktopModel.value.trim() : '',
+      externalVisionModel: inputExtVisionModel ? inputExtVisionModel.value.trim() : '',
+      externalSearchModel: inputExtSearchModel ? inputExtSearchModel.value.trim() : '',
+      externalImageModel: inputExtImageModel ? inputExtImageModel.value.trim() : '',
       externalAutoRoute: checkExtAutoRoute ? checkExtAutoRoute.checked : true,
       imageSaveDir: inputSaveDir.value.trim(),
       monitorMode: selectMonitorMode.value,
@@ -4876,6 +5026,11 @@
           showStatus(msg, 4500);
         }
       } catch (err) {
+        unsubStream();
+        if (liveStreamEl) {
+          liveStreamEl.remove();
+          liveStreamEl = null;
+        }
         orb.setState('error');
         const msg = String(err?.message || err);
         appendChat({ role: 'system', text: msg, source: 'File Drop Error' });
@@ -5025,6 +5180,109 @@
       e.preventDefault();
       if (cmdPalette?.classList.contains('hidden')) openCommandPalette();
       else closeCommandPalette();
+    }
+  });
+
+  async function refreshLearnedSkillsList() {
+    if (!learnedSkillsListEl || typeof aura.listLearnedSkills !== 'function') return;
+    try {
+      const skills = await aura.listLearnedSkills();
+      learnedSkillsListEl.innerHTML = '';
+      if (!Array.isArray(skills) || !skills.length) {
+        const empty = document.createElement('div');
+        empty.style.color = '#94a3b8';
+        empty.textContent = 'No custom learned skills saved yet — successful multi-step runs will offer a 1-click Save Playbook card.';
+        learnedSkillsListEl.appendChild(empty);
+        return;
+      }
+      for (const sk of skills) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid rgba(148,163,184,0.2);';
+        const info = document.createElement('div');
+        info.style.cssText = 'min-width:0;flex:1;';
+        const titleEl = document.createElement('div');
+        titleEl.style.cssText = 'font-weight:600;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        titleEl.textContent = sk.title;
+        const metaEl = document.createElement('div');
+        metaEl.style.cssText = 'font-size:10.5px;color:#94a3b8;';
+        metaEl.textContent = `Triggers: ${(sk.triggers || []).join(', ')} • ${sk.source || 'manual'}`;
+        info.append(titleEl, metaEl);
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-ghost tiny';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', async () => {
+          await aura.deleteLearnedSkill(sk.id);
+          await refreshLearnedSkillsList();
+        });
+        row.append(info, delBtn);
+        learnedSkillsListEl.appendChild(row);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function showSkillProposalInChat(proposal) {
+    if (!proposal || !chatFeed) return;
+    if (chatEmptyHint) chatEmptyHint.classList.add('hidden');
+    const card = document.createElement('div');
+    card.className = 'chat-msg system';
+    card.style.borderColor = 'rgba(56, 189, 248, 0.55)';
+    const hdr = document.createElement('div');
+    hdr.className = 'chat-meta';
+    hdr.textContent = 'Learned Skill Proposal — Save for Instant Future Reuse?';
+    const body = document.createElement('div');
+    body.className = 'chat-body';
+    body.style.whiteSpace = 'pre-wrap';
+    body.textContent = `${proposal.title}\nTriggers: ${(proposal.triggers || []).join(', ')}\n\n${proposal.instructions}`;
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'display:flex;gap:8px;margin-top:8px;';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'btn-accent tiny';
+    saveBtn.textContent = '✓ Save Learned Skill';
+    saveBtn.addEventListener('click', async () => {
+      const res = await aura.saveLearnedSkill(proposal);
+      btnRow.innerHTML = '';
+      const msg = document.createElement('span');
+      msg.style.color = res?.ok ? '#6ee7b7' : '#fca5a5';
+      msg.textContent = res?.ok ? `Saved "${proposal.title}" to local skills!` : (res?.error || 'Save failed');
+      btnRow.appendChild(msg);
+      void refreshLearnedSkillsList();
+    });
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'btn-ghost tiny';
+    dismissBtn.textContent = 'Discard';
+    dismissBtn.addEventListener('click', () => card.remove());
+    btnRow.append(saveBtn, dismissBtn);
+    card.append(hdr, body, btnRow);
+    chatFeed.appendChild(card);
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+  }
+
+  if (typeof aura.onSkillProposal === 'function') {
+    aura.onSkillProposal((proposal) => showSkillProposalInChat(proposal));
+  }
+
+  btnSkillResearch?.addEventListener('click', async () => {
+    const topic = (inputSkillResearchTopic?.value || '').trim();
+    if (!topic || typeof aura.researchAndDraftSkill !== 'function') return;
+    btnSkillResearch.disabled = true;
+    btnSkillResearch.textContent = 'Researching…';
+    try {
+      const res = await aura.researchAndDraftSkill(topic);
+      if (res?.ok && res.proposal) {
+        if (inputSkillResearchTopic) inputSkillResearchTopic.value = '';
+        await setView('panel');
+        showSkillProposalInChat(res.proposal);
+      } else {
+        showStatus(res?.error || 'Could not research skill', 3500);
+      }
+    } finally {
+      btnSkillResearch.disabled = false;
+      btnSkillResearch.textContent = 'Research & Draft';
     }
   });
 

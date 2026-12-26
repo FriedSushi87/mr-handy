@@ -786,6 +786,11 @@ export async function askGeminiTieredChat(options: {
         systemInstruction:
           `${options.systemPrompt}\nNever reply with placeholder promises like "Let me fetch that" without providing the actual answer.`,
       };
+      if (model.includes('flash')) {
+        cfg.thinkingConfig = { thinkingLevel: 'minimal' };
+      } else if (tier !== 'Carbon') {
+        cfg.thinkingConfig = { thinkingLevel: 'low' };
+      }
       if (wantsLiveWeb) {
         cfg.tools = [{ googleSearch: {} }];
       }

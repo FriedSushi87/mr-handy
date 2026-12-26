@@ -10,8 +10,8 @@ android {
     applicationId = "com.mrhandy.companion"
     minSdk = 26
     targetSdk = 35
-    versionCode = 6
-    versionName = "0.9.0-alpha.6"
+    versionCode = 7
+    versionName = "0.9.0-alpha.7"
     ndk {
       abiFilters += listOf("arm64-v8a")
     }

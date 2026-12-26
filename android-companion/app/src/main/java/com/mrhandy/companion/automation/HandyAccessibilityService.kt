@@ -227,27 +227,103 @@ class HandyAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Local Tier-2 Kotlin UI Macro: taps Spotify's main Play button without any cloud LLM round-trip.
+   * Local Tier-2 Kotlin UI Macro: reliably locates and taps Spotify/YouTube's primary Play button
+   * (matches Play/Shuffle Play labels AND Spotify's view IDs directly on AccessibilityNodeInfo,
+   * polling up to ~5.5s for slow cold starts & ignoring bottom mini-player bars).
    */
-  fun tapSpotifyPlayIfVisible(): Boolean {
-    val root = rootInActiveWindow ?: return false
-    val pkg = root.packageName?.toString().orEmpty()
-    if (!pkg.contains("spotify", ignoreCase = true) && !pkg.contains("youtube", ignoreCase = true)) return false
-    val tree = dumpCompactUiTree(filter = "play", maxNodes = 25)
-    val els = tree.optJSONArray("elements") ?: return false
+  fun tapSpotifyPlayIfVisible(queryHint: String = ""): Boolean {
     val dm = resources.displayMetrics
-    for (i in 0 until els.length()) {
-      val el = els.optJSONObject(i) ?: continue
-      val label = el.optString("label", el.optString("desc", "")).trim()
-      val cy = el.optDouble("cy", 0.0)
-      val clickable = el.optBoolean("clickable", false)
-      if (clickable &&
-        Regex("^play(\\b|\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(label) &&
-        !Regex("queue|playlist|player|next|previous|device", RegexOption.IGNORE_CASE).containsMatchIn(label) &&
-        cy > dm.heightPixels * 0.14 && cy < dm.heightPixels * 0.84
-      ) {
-        return tapCoords(el.optDouble("cx").toFloat(), cy.toFloat())
+    val minY = (dm.heightPixels * 0.12f).toInt()
+    val maxY = (dm.heightPixels * 0.80f).toInt()
+    val cleanHint = queryHint.trim().lowercase()
+
+    fun findPlayNode(root: AccessibilityNodeInfo): Pair<AccessibilityNodeInfo?, Boolean> {
+      val queue = ArrayDeque<AccessibilityNodeInfo>()
+      queue.add(root)
+      var alreadyPlaying = false
+      var bestPlay: AccessibilityNodeInfo? = null
+      var bestPriority = -1
+      val rect = Rect()
+
+      while (queue.isNotEmpty()) {
+        val node = queue.removeFirst()
+        for (i in 0 until node.childCount) {
+          node.getChild(i)?.let { queue.add(it) }
+        }
+        val desc = node.contentDescription?.toString().orEmpty().trim()
+        val txt = node.text?.toString().orEmpty().trim()
+        val label = desc.ifBlank { txt }
+        val resId = node.viewIdResourceName?.lowercase().orEmpty()
+        node.getBoundsInScreen(rect)
+        val cy = rect.centerY()
+        val w = rect.width()
+        val h = rect.height()
+        if (w < 24 || h < 24 || cy < minY || cy > maxY) continue
+
+        val lowLabel = label.lowercase()
+        // If the primary header play/pause button ALREADY says Pause, Spotify is already playing!
+        if (Regex("^pause(\\b|\\s|$)").containsMatchIn(lowLabel) &&
+          (cleanHint.isBlank() || lowLabel.contains(cleanHint) || resId.contains("play") || w >= 90)
+        ) {
+          alreadyPlaying = true
+        }
+
+        if (Regex("queue|playlist|player|next|previous|device|connect|video|podcast").containsMatchIn(lowLabel)) {
+          continue
+        }
+
+        val isPlayId = resId.contains("button_play_and_pause") ||
+          resId.contains("header_play") ||
+          resId.contains("play_button") ||
+          resId.endsWith("/play")
+        val isPlayLabel = Regex("^(?:shuffle\\s+)?play(\\b|\\s|$)").containsMatchIn(lowLabel)
+
+        if (!isPlayId && !isPlayLabel) continue
+        if (isPlayId && lowLabel.startsWith("pause")) {
+          alreadyPlaying = true
+          continue
+        }
+
+        var clickableNode: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (clickableNode != null && !clickableNode.isClickable && depth < 3) {
+          clickableNode = clickableNode.parent
+          depth++
+        }
+        val target = if (clickableNode != null && clickableNode.isClickable) clickableNode else node
+        var priority = 1
+        if (isPlayId) priority += 4
+        if (cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) priority += 5
+        if (lowLabel == "play" || lowLabel == "shuffle play") priority += 3
+        if (w >= 90 && h >= 90) priority += 2 // Big green circular artist Play button
+
+        if (priority > bestPriority) {
+          bestPriority = priority
+          bestPlay = target
+        }
       }
+      return bestPlay to alreadyPlaying
+    }
+
+    for (attempt in 0 until 10) {
+      val root = rootInActiveWindow
+      if (root != null) {
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg.contains("spotify", ignoreCase = true) || pkg.contains("youtube", ignoreCase = true)) {
+          val (playNode, alreadyPlaying) = findPlayNode(root)
+          if (alreadyPlaying) return true
+          if (playNode != null) {
+            val clicked = playNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (clicked) return true
+            val r = Rect()
+            playNode.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) {
+              return tapCoords(r.centerX().toFloat(), r.centerY().toFloat())
+            }
+          }
+        }
+      }
+      try { Thread.sleep(550) } catch (_: InterruptedException) { break }
     }
     return false
   }

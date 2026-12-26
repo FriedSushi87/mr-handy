@@ -698,6 +698,24 @@ export interface DesktopAgentRunResult {
   tierUsed: string;
   stepsExecuted: number;
   lastScreenshotDataUrl?: string;
+  toolTrace?: string[];
+}
+
+async function buildInitialUiaContext(preferUiaFirst: boolean): Promise<string> {
+  if (!preferUiaFirst) return '';
+  try {
+    const scan = await Promise.race([
+      uiaWorker.scanForegroundUIA(55),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 650)),
+    ]);
+    if (!scan || !scan.elements?.length) return '';
+    const lines = scan.elements
+      .slice(0, 45)
+      .map((el) => `${el.id} [${el.type}] "${el.name}" (${el.cx},${el.cy})`);
+    return `\n\n[LIVE FOREGROUND UIA PRE-SCAN — Window: "${scan.title || 'Active Window'}" | ${lines.length} controls ready for BatchActions(click_id) with 0 vision tokens!]\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -711,6 +729,8 @@ export async function runDirectDesktopAgent(options: {
   complexity: 'fast' | 'advanced';
   preferredModel?: 'gemini-4-neon' | 'gemini-4-hydrogen';
   mouseGrabAbort?: boolean;
+  preferUiaFirst?: boolean;
+  includeLearnedSkills?: boolean;
   onProgress?: (msg: string) => void;
 }): Promise<DesktopAgentRunResult> {
   if (activeRunActive) {
@@ -737,6 +757,7 @@ export async function runDirectDesktopAgent(options: {
 
   let stepsExecuted = 0;
   let lastScreenshotDataUrl: string | undefined;
+  const toolTrace: string[] = [];
   const maxSteps = 28;
   const runStartMs = Date.now();
   const formatTierWithTelemetry = () => {
@@ -822,13 +843,16 @@ export async function runDirectDesktopAgent(options: {
       httpOptions: { timeout: 45_000 },
     });
 
-    const dynamicSkills = loadRelevantMicroSkills(options.task);
+    const dynamicSkills = loadRelevantMicroSkills(options.task, {
+      includeLearned: options.includeLearnedSkills !== false,
+    });
+    const initialUia = await buildInitialUiaContext(options.preferUiaFirst !== false);
     const contents: Array<Record<string, unknown>> = [
       {
         role: 'user',
         parts: [
           {
-            text: `Execute this task on the user's Windows PC as FAST and DIRECTLY as possible:\n\n"${options.task}"\n\nMCP Turbo v0.5 Core Playbook:\n1. CLI / URL SHORTCUTS FIRST: For websites, subreddits, Gmail, Steam, or Windows Settings, immediately call PowerShell \`Start-Process\`. For desktop apps, try \`App(mode="switch")\` first before \`launch\`.\n2. UIA + BATCHED ACTIONS SECOND (0 vision tokens!): Call \`UIA_Scan\` for interactive element IDs (\`e1\`, \`e2\`, ...) and active monitor (\`Display=[i]\`). Chain clicks/paste/hotkeys in ONE \`BatchActions\` call with \`capture_after: true\` to get a settled screenshot in the SAME turn (halves latency!).\n3. VISUAL FALLBACK LAST: Only call \`Screenshot\` when UIA cannot see the target. NEVER call \`Screenshot\` twice in a row, and never wait > 1s.\n4. SAFETY & STEERING: Obey any [LIVE USER STEERING] update immediately. Never execute destructive deletes, outbound email sends, or purchases without explicit confirmation. Finish with a crisp 1-sentence summary.${dynamicSkills}`,
+            text: `Execute this task on the user's Windows PC as FAST and DIRECTLY as possible:\n\n"${options.task}"\n\nMCP Turbo v0.7 Core Playbook:\n1. CLI / URL SHORTCUTS FIRST: For websites, subreddits, Gmail, Steam, or Windows Settings, immediately call PowerShell \`Start-Process\`. For desktop apps, try \`App(mode="switch")\` first before \`launch\`.\n2. UIA + BATCHED ACTIONS SECOND (0 vision tokens!): Use the pre-scanned UIA element IDs below or call \`UIA_Scan\` for interactive IDs (\`e1\`, \`e2\`, ...) and active monitor (\`Display=[i]\`). Chain clicks/paste/hotkeys in ONE \`BatchActions\` call with \`capture_after: true\` to get a settled screenshot in the SAME turn (halves latency!).\n3. VISUAL FALLBACK LAST: Only call \`Screenshot\` when UIA cannot see the target. NEVER call \`Screenshot\` twice in a row, and never wait > 1s.\n4. SAFETY & STEERING: Obey any [LIVE USER STEERING] update immediately. Never execute destructive deletes, outbound email sends, or purchases without explicit confirmation. Finish with a crisp 1-sentence summary.${dynamicSkills}${initialUia}`,
           },
         ],
       },
@@ -962,6 +986,7 @@ export async function runDirectDesktopAgent(options: {
           tierUsed: formatTierWithTelemetry(),
           stepsExecuted,
           lastScreenshotDataUrl,
+          toolTrace,
         };
       }
 
@@ -975,6 +1000,8 @@ export async function runDirectDesktopAgent(options: {
         const toolName = call.name || '';
         const toolArgs = (call.args || {}) as Record<string, unknown>;
         stepsExecuted++;
+        const traceEntry = `${toolName}(${JSON.stringify(toolArgs).slice(0, 110)})`;
+        if (toolName !== 'Wait' && toolName !== 'Screenshot') toolTrace.push(traceEntry);
         options.onProgress?.(`Step ${stepsExecuted}: ${toolName}(${JSON.stringify(toolArgs).slice(0, 72)})`);
 
         try {
@@ -1102,6 +1129,7 @@ export async function runDirectDesktopAgent(options: {
           tierUsed: formatTierWithTelemetry(),
           stepsExecuted,
           lastScreenshotDataUrl,
+          toolTrace,
         };
       }
 
@@ -1161,6 +1189,8 @@ export async function runExternalDesktopAgent(options: {
   model: string;
   task: string;
   mouseGrabAbort?: boolean;
+  preferUiaFirst?: boolean;
+  includeLearnedSkills?: boolean;
   onProgress?: (stepMessage: string) => void;
 }): Promise<DesktopAgentRunResult> {
   if (activeRunActive) {
@@ -1178,6 +1208,7 @@ export async function runExternalDesktopAgent(options: {
   activeSteeringQueue.length = 0;
   let stepsExecuted = 0;
   let lastScreenshotDataUrl: string | undefined;
+  const toolTrace: string[] = [];
   const runStartMs = Date.now();
   let mouseWatchTimer: NodeJS.Timeout | null = null;
 
@@ -1240,11 +1271,14 @@ export async function runExternalDesktopAgent(options: {
       })),
     ];
 
-    const dynamicSkills = loadRelevantMicroSkills(options.task);
+    const dynamicSkills = loadRelevantMicroSkills(options.task, {
+      includeLearned: options.includeLearnedSkills !== false,
+    });
+    const initialUia = await buildInitialUiaContext(options.preferUiaFirst !== false);
     const messages: Array<Record<string, unknown>> = [
       {
         role: 'system',
-        content: `You are Mr. Handy's Windows Desktop Control agent. Prefer PowerShell/App shortcuts and UIA_Scan + BatchActions first, use Screenshot only when needed, never execute destructive deletes/purchases/sends without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}`,
+        content: `You are Mr. Handy's Windows Desktop Control agent. Prefer PowerShell/App shortcuts and UIA_Scan + BatchActions first, use Screenshot only when needed, never execute destructive deletes/purchases/sends without confirmation, and finish with a crisp 1-sentence summary.${dynamicSkills}${initialUia}`,
       },
       { role: 'user', content: options.task },
     ];
@@ -1365,6 +1399,7 @@ export async function runExternalDesktopAgent(options: {
           tierUsed: `${tierLabel} • ${stepsExecuted} steps in ${sec}s`,
           stepsExecuted,
           lastScreenshotDataUrl,
+          toolTrace,
         };
       }
 
@@ -1396,6 +1431,9 @@ export async function runExternalDesktopAgent(options: {
           args = {};
         }
         stepsExecuted++;
+        if (toolName !== 'Wait' && toolName !== 'Screenshot') {
+          toolTrace.push(`${toolName}(${JSON.stringify(args).slice(0, 110)})`);
+        }
         options.onProgress?.(`Step ${stepsExecuted}: ${toolName}(${JSON.stringify(args).slice(0, 70)})`);
 
         try {

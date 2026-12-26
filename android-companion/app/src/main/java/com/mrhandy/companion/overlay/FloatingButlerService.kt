@@ -727,10 +727,12 @@ private fun FloatingChatCard(
   val bridgeOnline by app.bridgeOnline.collectAsState()
   val liveTranscript by app.liveTranscript.collectAsState()
   val draft by app.chatDraft.collectAsState()
+  val streamingReply by app.streamingReply.collectAsState()
   val listState = rememberLazyListState()
 
-  LaunchedEffect(messages.size) {
-    if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+  LaunchedEffect(messages.size, streamingReply?.second?.length ?: 0) {
+    val total = messages.size + (if (streamingReply != null) 1 else 0)
+    if (total > 0) listState.animateScrollToItem(total - 1)
   }
 
   Surface(
@@ -853,6 +855,23 @@ private fun FloatingChatCard(
                 Text(msg.source, color = Color(0xFF93C5FD), fontSize = 10.sp, fontWeight = FontWeight.Bold)
               }
               MarkdownText(msg.text, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp)
+            }
+          }
+        }
+        streamingReply?.let { (src, partial) ->
+          item(key = "streaming_live_overlay") {
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth(0.88f)
+                  .clip(RoundedCornerShape(14.dp))
+                  .background(Color(0xFF151E32))
+                  .border(1.dp, Color(0x5538BDF8), RoundedCornerShape(14.dp))
+                  .padding(horizontal = 11.dp, vertical = 8.dp)
+              ) {
+                Text("$src • Streaming…", color = Color(0xFF7DD3FC), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                MarkdownText(partial, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp)
+              }
             }
           }
         }

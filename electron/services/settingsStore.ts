@@ -18,6 +18,26 @@ export type AvatarSize = 'small' | 'medium' | 'large';
 export type VoiceBrevity = 'classic' | 'terse';
 export type OfflineTtsEngine = 'auto' | 'edge' | 'piper' | 'sapi';
 
+export interface CommandPackToggles {
+  mediaAudio: boolean;
+  timersAlarms: boolean;
+  appsWindows: boolean;
+  filesStorage: boolean;
+  uiAutomation: boolean;
+  webSearch: boolean;
+  companionBridge: boolean;
+}
+
+export const DEFAULT_COMMAND_PACKS: CommandPackToggles = {
+  mediaAudio: true,
+  timersAlarms: true,
+  appsWindows: true,
+  filesStorage: true,
+  uiAutomation: true,
+  webSearch: true,
+  companionBridge: true,
+};
+
 export interface VoiceRoutine {
   id: string;
   name: string;
@@ -43,7 +63,14 @@ export interface AuraSettings {
   externalBaseUrl: string;
   externalFastModel: string;
   externalModel: string;
+  externalDesktopModel: string;
+  externalVisionModel: string;
+  externalSearchModel: string;
+  externalImageModel: string;
   externalAutoRoute: boolean;
+  commandPacks: CommandPackToggles;
+  preferUiaFirst: boolean;
+  learnedSkillsEnabled: boolean;
   wakeWordEnabled: boolean;
   wakeWordPhrase: string;
   wakeWordSensitivity: number; // 0.60 (loose) to 0.95 (strict TV-proof)
@@ -131,7 +158,14 @@ const DEFAULT_SETTINGS: AuraSettings = {
   externalBaseUrl: 'https://openrouter.ai/api/v1',
   externalFastModel: 'openrouter/free',
   externalModel: 'anthropic/claude-sonnet-4',
+  externalDesktopModel: '',
+  externalVisionModel: '',
+  externalSearchModel: '',
+  externalImageModel: '',
   externalAutoRoute: true,
+  commandPacks: { ...DEFAULT_COMMAND_PACKS },
+  preferUiaFirst: true,
+  learnedSkillsEnabled: true,
   wakeWordEnabled: false,
   wakeWordPhrase: 'Hey Handy',
   wakeWordSensitivity: 0.84,
@@ -207,6 +241,21 @@ function sanitizeUrl(val: unknown, fallback: string): string {
   const s = String(val || '').trim();
   if (/^https?:\/\/[a-zA-Z0-9._:-]+(\/.*)?$/i.test(s)) return s.slice(0, 260);
   return fallback;
+}
+
+function sanitizeCommandPacks(raw: unknown, current?: CommandPackToggles): CommandPackToggles {
+  const base = current ? { ...DEFAULT_COMMAND_PACKS, ...current } : { ...DEFAULT_COMMAND_PACKS };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const o = raw as Record<string, unknown>;
+  return {
+    mediaAudio: typeof o.mediaAudio === 'boolean' ? o.mediaAudio : base.mediaAudio,
+    timersAlarms: typeof o.timersAlarms === 'boolean' ? o.timersAlarms : base.timersAlarms,
+    appsWindows: typeof o.appsWindows === 'boolean' ? o.appsWindows : base.appsWindows,
+    filesStorage: typeof o.filesStorage === 'boolean' ? o.filesStorage : base.filesStorage,
+    uiAutomation: typeof o.uiAutomation === 'boolean' ? o.uiAutomation : base.uiAutomation,
+    webSearch: typeof o.webSearch === 'boolean' ? o.webSearch : base.webSearch,
+    companionBridge: typeof o.companionBridge === 'boolean' ? o.companionBridge : base.companionBridge,
+  };
 }
 
 function sanitizeRoutines(raw: unknown): VoiceRoutine[] {
@@ -301,6 +350,7 @@ export class SettingsStore {
         if (!merged.customPersona) merged.customPersona = DEFAULT_PERSONA;
         merged.voiceRoutines = sanitizeRoutines(merged.voiceRoutines);
         merged.mcpServers = sanitizeMcpServers(merged.mcpServers);
+        merged.commandPacks = sanitizeCommandPacks(merged.commandPacks);
         return merged;
       }
     } catch {
@@ -471,7 +521,24 @@ export class SettingsStore {
     if (typeof patch.externalModel === 'string') {
       s.externalModel = patch.externalModel.trim().slice(0, 120) || 'anthropic/claude-sonnet-4';
     }
+    if (typeof patch.externalDesktopModel === 'string') {
+      s.externalDesktopModel = patch.externalDesktopModel.trim().slice(0, 120);
+    }
+    if (typeof patch.externalVisionModel === 'string') {
+      s.externalVisionModel = patch.externalVisionModel.trim().slice(0, 120);
+    }
+    if (typeof patch.externalSearchModel === 'string') {
+      s.externalSearchModel = patch.externalSearchModel.trim().slice(0, 120);
+    }
+    if (typeof patch.externalImageModel === 'string') {
+      s.externalImageModel = patch.externalImageModel.trim().slice(0, 120);
+    }
     if (typeof patch.externalAutoRoute === 'boolean') s.externalAutoRoute = patch.externalAutoRoute;
+    if (patch.commandPacks && typeof patch.commandPacks === 'object') {
+      s.commandPacks = sanitizeCommandPacks(patch.commandPacks, s.commandPacks);
+    }
+    if (typeof patch.preferUiaFirst === 'boolean') s.preferUiaFirst = patch.preferUiaFirst;
+    if (typeof patch.learnedSkillsEnabled === 'boolean') s.learnedSkillsEnabled = patch.learnedSkillsEnabled;
     if (typeof patch.wakeWordEnabled === 'boolean') s.wakeWordEnabled = patch.wakeWordEnabled;
     if (typeof patch.wakeWordPhrase === 'string') {
       s.wakeWordPhrase = patch.wakeWordPhrase.trim().slice(0, 60) || 'Hey Handy';

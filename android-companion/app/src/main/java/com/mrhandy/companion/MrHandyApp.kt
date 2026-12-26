@@ -75,6 +75,9 @@ class MrHandyApp : Application() {
   private val _chatDraft = MutableStateFlow("")
   val chatDraft: StateFlow<String> = _chatDraft
 
+  private val _streamingReply = MutableStateFlow<Pair<String, String>?>(null)
+  val streamingReply: StateFlow<Pair<String, String>?> = _streamingReply
+
   private val _openChatTabEvent = MutableStateFlow(0)
   val openChatTabEvent: StateFlow<Int> = _openChatTabEvent
 
@@ -154,6 +157,12 @@ class MrHandyApp : Application() {
       _messages.value = savedChat
     }
     voice.applyBestBritishVoice(_config.value.preferredTtsVoice)
+    voice.updateVoiceTuning(
+      speed = _config.value.voiceSpeed,
+      expressiveness = _config.value.voiceExpressiveness,
+      offlinePackId = _config.value.offlineVoicePackId,
+      kokoroSpeakerId = _config.value.kokoroSpeakerId
+    )
 
     router = AiProviderRouter(
       prefs = prefs,
@@ -314,8 +323,17 @@ class MrHandyApp : Application() {
     _statusLine.value = "Thinking…"
 
     appScope.launch {
+      _streamingReply.value = null
       try {
-        val result = router.processPrompt(clean, _target.value, _messages.value)
+        val result = router.processPrompt(
+          prompt = clean,
+          target = _target.value,
+          history = _messages.value,
+          onStreamText = { partial, src ->
+            _streamingReply.value = src to partial
+          }
+        )
+        _streamingReply.value = null
         appendMessageAndPersist(ChatMessage(role = "assistant", text = result.text, source = result.source))
         _statusLine.value = result.source
         // Push local phone chat turns to Windows PC in background so both histories stay unified
@@ -341,6 +359,7 @@ class MrHandyApp : Application() {
           _butlerState.value = ButlerState.IDLE
         }
       } catch (e: Exception) {
+        _streamingReply.value = null
         _butlerState.value = ButlerState.ERROR
         val err = e.message ?: "Request failed"
         _statusLine.value = err.take(60)
@@ -383,7 +402,15 @@ class MrHandyApp : Application() {
 
   fun listBritishVoices(): List<TtsVoiceChoice> = voice.listBritishVoices()
 
-  fun previewVoice(mode: VoiceOutputMode, preferredVoiceName: String) {
+  fun previewVoice(
+    mode: VoiceOutputMode,
+    preferredVoiceName: String,
+    speed: Float = _config.value.voiceSpeed,
+    expressiveness: Float = _config.value.voiceExpressiveness,
+    offlinePackId: String = _config.value.offlineVoicePackId,
+    kokoroSpeakerId: Int = _config.value.kokoroSpeakerId
+  ) {
+    voice.updateVoiceTuning(speed, expressiveness, offlinePackId, kokoroSpeakerId)
     voice.applyBestBritishVoice(preferredVoiceName)
     voice.speak(
       text = "Good day, sir! Mr. Handy reporting for duty on your Android device.",
@@ -436,6 +463,12 @@ class MrHandyApp : Application() {
     if (!newOpenRouterKey.isNullOrBlank()) prefs.setOpenRouterApiKey(newOpenRouterKey)
     prefs.saveConfig(updated)
     _config.value = prefs.loadConfig()
+    voice.updateVoiceTuning(
+      speed = _config.value.voiceSpeed,
+      expressiveness = _config.value.voiceExpressiveness,
+      offlinePackId = _config.value.offlineVoicePackId,
+      kokoroSpeakerId = _config.value.kokoroSpeakerId
+    )
     voice.applyBestBritishVoice(_config.value.preferredTtsVoice)
     bridge.invalidateRouteCache()
     reconnectBridgeWebSocket()
@@ -459,7 +492,11 @@ class MrHandyApp : Application() {
       cur.copy(
         openRouterBaseUrl = keys.externalBaseUrl.ifBlank { cur.openRouterBaseUrl },
         openRouterFastModel = keys.externalFastModel.ifBlank { cur.openRouterFastModel },
-        openRouterSmartModel = keys.externalModel.ifBlank { cur.openRouterSmartModel }
+        openRouterSmartModel = keys.externalModel.ifBlank { cur.openRouterSmartModel },
+        openRouterDesktopModel = keys.externalDesktopModel.ifBlank { cur.openRouterDesktopModel },
+        openRouterVisionModel = keys.externalVisionModel.ifBlank { cur.openRouterVisionModel },
+        openRouterSearchModel = keys.externalSearchModel.ifBlank { cur.openRouterSearchModel },
+        openRouterImageModel = keys.externalImageModel.ifBlank { cur.openRouterImageModel }
       )
     )
     _config.value = prefs.loadConfig()

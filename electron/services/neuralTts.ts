@@ -612,11 +612,18 @@ export function prewarmNeuralTts(): void {
 export async function synthesizeNeuralTts(
   text: string,
   voice?: string,
-  engine: 'auto' | 'edge' | 'piper' | 'sapi' = 'auto'
+  engine: 'auto' | 'edge' | 'piper' | 'sapi' = 'auto',
+  speed?: number
 ): Promise<{ ok: boolean; audioBase64?: string; mimeType?: string; engine?: string; error?: string }> {
   const cleanText = sanitizeSpeechText(text, 900);
   if (!cleanText) return { ok: false, error: 'Empty text' };
   if (engine === 'sapi') return { ok: false, error: 'SAPI explicitly selected' };
+
+  const clampedSpeed = typeof speed === 'number' && Number.isFinite(speed)
+    ? Math.max(0.8, Math.min(1.55, speed))
+    : 1.04;
+  const pctDelta = Math.round((clampedSpeed - 1) * 100);
+  const edgeRate = `${pctDelta >= 0 ? '+' : ''}${pctDelta}%`;
 
   // Explicit air-gapped Piper mode
   if (engine === 'piper' || voice === PIPER_VOICE_ID) {
@@ -626,7 +633,7 @@ export async function synthesizeNeuralTts(
   }
 
   // Primary Edge Neural ($0 natural British)
-  const edgeRes = await edgeWorker.synthesize(cleanText, voice);
+  const edgeRes = await edgeWorker.synthesize(cleanText, voice, edgeRate);
   if (edgeRes.ok) return edgeRes;
 
   // Automatic air-gapped fallback to Offline Piper British Neural if downloaded!

@@ -45,8 +45,21 @@ export interface SharedEcosystemConfig {
   externalBaseUrl: string;
   externalFastModel: string;
   externalModel: string;
+  externalDesktopModel?: string;
+  externalVisionModel?: string;
+  externalSearchModel?: string;
+  externalImageModel?: string;
   externalAutoRoute: boolean;
   deepThinkerModel: string;
+  commandPacks?: {
+    mediaAudio: boolean;
+    timersAlarms: boolean;
+    appsWindows: boolean;
+    filesStorage: boolean;
+    uiAutomation: boolean;
+    webSearch: boolean;
+    companionBridge: boolean;
+  };
   updatedAt: number;
 }
 

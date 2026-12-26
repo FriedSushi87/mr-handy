@@ -2,6 +2,7 @@ import { clipboard, desktopCapturer, screen } from 'electron';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ExternalMcpToolDef } from './mcpHub';
+import { CommandPackToggles } from './settingsStore';
 import { uiaWorker } from './uiaEngine';
 
 const execFileAsync = promisify(execFile);
@@ -969,31 +970,153 @@ export async function aiRecommendExternalModels(options: {
 }
 
 /**
- * Smart dual-tier router for External API (OpenRouter / OpenAI):
- * Routes everyday chat & simple questions to the Fast/Free model, and automatically escalates
- * coding, debugging, math, architecture, or deep analysis to the Smart model!
+ * Role-Based 6-Slot Model Router for External APIs (OpenRouter / OpenAI / Custom):
+ * Achieves full parity with Gemini's multi-model routing (Fast Chat, Smart Reasoning,
+ * Desktop/MCP Agent, Vision, Web Search, and Image Gen).
  */
+export type ExternalModelRole = 'Fast' | 'Smart' | 'Vision' | 'Desktop' | 'Search' | 'Image';
+
 export function selectExternalModelForPrompt(options: {
   prompt: string;
   fastModel?: string;
   smartModel?: string;
+  desktopModel?: string;
+  visionModel?: string;
+  searchModel?: string;
+  imageModel?: string;
   autoRoute?: boolean;
   includeScreen?: boolean;
-}): { model: string; tier: 'Fast' | 'Smart' } {
+  forceRole?: ExternalModelRole;
+}): { model: string; tier: ExternalModelRole } {
   const smart = (options.smartModel || 'anthropic/claude-sonnet-4').trim();
   const fast = (options.fastModel || 'openrouter/free').trim();
-  if (options.autoRoute === false || !fast || fast === smart) {
+  const desktop = (options.desktopModel || '').trim() || smart;
+  const vision = (options.visionModel || '').trim() || smart;
+  const search = (options.searchModel || '').trim() || fast || smart;
+  const image = (options.imageModel || '').trim() || smart;
+
+  if (options.forceRole === 'Desktop') return { model: desktop, tier: 'Desktop' };
+  if (options.forceRole === 'Vision') return { model: vision, tier: 'Vision' };
+  if (options.forceRole === 'Search') return { model: search, tier: 'Search' };
+  if (options.forceRole === 'Image') return { model: image, tier: 'Image' };
+  if (options.forceRole === 'Fast') return { model: fast || smart, tier: 'Fast' };
+  if (options.forceRole === 'Smart') return { model: smart, tier: 'Smart' };
+
+  if (options.autoRoute === false) {
     return { model: smart, tier: 'Smart' };
   }
+
   const p = String(options.prompt || '').trim();
   const lower = p.toLowerCase();
+
+  if (options.includeScreen || /\b(look at my screen|what'?s on my screen|read my screen|screenshot|see my screen)\b/i.test(lower)) {
+    return { model: vision, tier: 'Vision' };
+  }
+  if (/\b(click|press|type into|automate|control my pc|fill out|navigate to .* and|mcp)\b/i.test(lower)) {
+    return { model: desktop, tier: 'Desktop' };
+  }
+  if (options.searchModel?.trim() && /\b(latest|news|today|current|price|score|release date|search the web|look up|deals?)\b/i.test(lower)) {
+    return { model: search, tier: 'Search' };
+  }
   const needsSmart =
-    Boolean(options.includeScreen) ||
     p.length > 240 ||
     /\b(code|debug|refactor|architect|typescript|python|javascript|sql|regex|algorithm|prove|math|calculus|deep think|analyze|detailed|in detail|compare|pros and cons|strategy|plan|write an essay|write a script|review my|build a|create an app|use sonnet|use smart|best model)\b/i.test(
       lower
     );
-  return needsSmart ? { model: smart, tier: 'Smart' } : { model: fast, tier: 'Fast' };
+  return needsSmart ? { model: smart, tier: 'Smart' } : { model: fast || smart, tier: 'Fast' };
+}
+
+/**
+ * Smart tool gating: returns false for pure general-knowledge / chit-chat prompts so we don't
+ * waste thousands of input tokens & latency sending device/PC tool schemas when no tool is needed!
+ */
+export function promptMayNeedExternalTools(prompt: string, hasExtraMcp = false): boolean {
+  const low = String(prompt || '').trim().toLowerCase();
+  if (!low) return false;
+  if (hasExtraMcp && /\b(obsidian|github|notion|postgres|note|vault|repo|issue|pr|file|folder)\b/i.test(low)) {
+    return true;
+  }
+  return /\b(open|launch|close|quit|kill|play|pause|skip|next|previous|volume|mute|unmute|brightness|music|spotify|youtube|timer|alarm|remind|reminder|weather|forecast|time|date|search|look up|latest|news|today|price|deal|deals|score|rating|ratings|remember|memory|workshop|pin|board|widget|image|draw|paint|picture|photo|generate|click|tap|swipe|type|scroll|screen|screenshot|window|snap|minimize|maximize|lock|vitals|cpu|ram|battery|notification|notifications|discord|steam|agent|watch|monitor|file|folder|send to phone|phone|android)\b/i.test(
+    low
+  );
+}
+
+/**
+ * Image generation via OpenAI / OpenRouter compatible endpoints for External Provider parity.
+ */
+export async function generateExternalImage(options: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  prompt: string;
+  aspectRatio?: string;
+}): Promise<{ ok: boolean; base64?: string; mimeType?: string; modelUsed?: string; error?: string }> {
+  const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const model = options.model.trim();
+  if (!model || !options.apiKey) {
+    return { ok: false, error: 'External image model or API key not configured.' };
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${options.apiKey}`,
+  };
+  if (cleanUrl.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = 'https://github.com/FriedSushi87/mr-handy';
+    headers['X-Title'] = 'Mr. Handy Assistant';
+  }
+
+  // OpenRouter multimodal image models use /chat/completions with modalities: ["image", "text"]
+  if (cleanUrl.includes('openrouter.ai')) {
+    const res = await fetch(`${cleanUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        modalities: ['image', 'text'],
+        messages: [{ role: 'user', content: options.prompt }],
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `OpenRouter image HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 180)}` };
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{
+        message?: {
+          images?: Array<{ image_url?: { url?: string } }>;
+          content?: string;
+        };
+      }>;
+    };
+    const imgUrl = data.choices?.[0]?.message?.images?.[0]?.image_url?.url || '';
+    const dataMatch = imgUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+    if (dataMatch) {
+      return { ok: true, mimeType: dataMatch[1], base64: dataMatch[2], modelUsed: model };
+    }
+    return { ok: false, error: 'OpenRouter image model did not return image bytes.' };
+  }
+
+  // Standard OpenAI /images/generations endpoint
+  const size = options.aspectRatio === '9:16' ? '1024x1792' : options.aspectRatio === '16:9' ? '1792x1024' : '1024x1024';
+  const res = await fetch(`${cleanUrl}/images/generations`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model,
+      prompt: options.prompt,
+      n: 1,
+      size,
+      response_format: 'b64_json',
+    }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) {
+    return { ok: false, error: `External image HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 180)}` };
+  }
+  const data = (await res.json()) as { data?: Array<{ b64_json?: string }> };
+  const b64 = data.data?.[0]?.b64_json;
+  if (!b64) return { ok: false, error: 'No image data returned by external image endpoint.' };
+  return { ok: true, base64: b64, mimeType: 'image/png', modelUsed: model };
 }
 
 export interface ExternalToolCall {
@@ -1011,6 +1134,8 @@ export async function queryExternalMainAgent(options: {
   imageBase64?: string;
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   extraMcpTools?: ExternalMcpToolDef[];
+  enabledPacks?: CommandPackToggles;
+  onToken?: (delta: string, fullText: string) => void;
   toolExecutor?: (call: ExternalToolCall) => Promise<Record<string, unknown>>;
 }): Promise<{ text: string; model: string }> {
   const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
@@ -1175,7 +1300,15 @@ export async function queryExternalMainAgent(options: {
         parameters: mt.inputSchema || { type: 'object', properties: {} },
       },
     })),
-  ];
+  ].filter((t) => {
+    const p = options.enabledPacks;
+    if (!p) return true;
+    const name = t.function.name;
+    if (name === 'search_live_web' && p.webSearch === false) return false;
+    if (name === 'control_desktop' && p.uiAutomation === false) return false;
+    if (name === 'system_quick_action' && p.appsWindows === false && p.mediaAudio === false) return false;
+    return true;
+  });
 
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: options.systemPrompt },
@@ -1209,7 +1342,7 @@ export async function queryExternalMainAgent(options: {
     messages.push({ role: 'user', content: userContent });
   }
 
-  const callApi = async (withTools: boolean, overrideModel?: string) => {
+  const callApi = async (withTools: boolean, overrideModel?: string, useStream = false) => {
     const activeModel = overrideModel || model;
     const reqMessages =
       !withTools && messages.length > 0 && messages[0].role === 'system'
@@ -1227,9 +1360,13 @@ export async function queryExternalMainAgent(options: {
       temperature: 0.4,
       max_tokens: 1200,
     };
-    if (withTools && options.toolExecutor) {
+    if (withTools && options.toolExecutor && tools.length > 0) {
       body.tools = tools;
       body.tool_choice = 'auto';
+    }
+    const wantStream = Boolean(useStream && options.onToken);
+    if (wantStream) {
+      body.stream = true;
     }
     const res = await fetch(`${cleanUrl}/chat/completions`, {
       method: 'POST',
@@ -1241,6 +1378,91 @@ export async function queryExternalMainAgent(options: {
       const errText = await res.text().catch(() => '');
       throw new Error(`External Provider HTTP ${res.status}: ${errText.slice(0, 260)}`);
     }
+
+    const ct = res.headers.get('content-type') || '';
+    if (wantStream && res.body && /text\/event-stream/i.test(ct)) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let fullContent = '';
+      let fullReasoning = '';
+      let streamModel = activeModel;
+      const tcMap = new Map<number, { id: string; name: string; arguments: string }>();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nlIdx: number;
+        while ((nlIdx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nlIdx).trim();
+          buf = buf.slice(nlIdx + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const chunk = JSON.parse(payload) as {
+              model?: string;
+              choices?: Array<{
+                delta?: {
+                  content?: string;
+                  reasoning?: string;
+                  tool_calls?: Array<{
+                    index?: number;
+                    id?: string;
+                    function?: { name?: string; arguments?: string };
+                  }>;
+                };
+              }>;
+            };
+            if (chunk.model) streamModel = chunk.model;
+            const delta = chunk.choices?.[0]?.delta;
+            if (delta?.content) {
+              fullContent += delta.content;
+              options.onToken?.(delta.content, fullContent);
+            }
+            if (delta?.reasoning) {
+              fullReasoning += delta.reasoning;
+            }
+            if (Array.isArray(delta?.tool_calls)) {
+              for (const tc of delta.tool_calls) {
+                const idx = typeof tc.index === 'number' ? tc.index : 0;
+                const entry = tcMap.get(idx) || { id: '', name: '', arguments: '' };
+                if (tc.id) entry.id = tc.id;
+                if (tc.function?.name) entry.name += tc.function.name;
+                if (tc.function?.arguments) entry.arguments += tc.function.arguments;
+                tcMap.set(idx, entry);
+              }
+            }
+          } catch {
+            // ignore malformed SSE line
+          }
+        }
+      }
+
+      const assembledCalls = Array.from(tcMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .filter(([, v]) => Boolean(v.name))
+        .map(([, v], i) => ({
+          id: v.id || `${v.name}_${i}`,
+          type: 'function',
+          function: { name: v.name, arguments: v.arguments || '{}' },
+        }));
+
+      return {
+        model: streamModel,
+        choices: [
+          {
+            message: {
+              content: fullContent,
+              reasoning: fullReasoning,
+              tool_calls: assembledCalls.length ? assembledCalls : undefined,
+            },
+          },
+        ],
+      };
+    }
+
     return (await res.json()) as {
       model?: string;
       choices?: Array<{
@@ -1253,17 +1475,18 @@ export async function queryExternalMainAgent(options: {
     };
   };
 
-  // Free/cheap OpenRouter models often don't support OpenAI function calling (`tools`), so gracefully retry without tools!
-  const skipToolsInitially = model === 'openrouter/free' || model.endsWith(':free');
+  // Smart Tool Gating: skip uploading heavy tool schemas on pure chat/knowledge prompts AND on :free models!
+  const needsTools = Boolean(options.toolExecutor) && promptMayNeedExternalTools(options.prompt, Boolean(options.extraMcpTools?.length));
+  const skipToolsInitially = !needsTools || model === 'openrouter/free' || model.endsWith(':free');
   let data: Awaited<ReturnType<typeof callApi>>;
   try {
-    data = await callApi(!skipToolsInitially);
+    data = await callApi(!skipToolsInitially, undefined, skipToolsInitially);
   } catch (err) {
     const errMsg = String((err as Error)?.message || err);
     if (!skipToolsInitially && /HTTP (400|404|422)|tool|function|endpoint/i.test(errMsg)) {
-      data = await callApi(false);
+      data = await callApi(false, undefined, true);
     } else if (cleanUrl.includes('openrouter.ai') && model !== 'openrouter/auto' && /HTTP (404|429|502|503)/i.test(errMsg)) {
-      data = await callApi(false, 'openrouter/auto');
+      data = await callApi(false, 'openrouter/auto', true);
     } else {
       throw err;
     }
@@ -1306,7 +1529,7 @@ export async function queryExternalMainAgent(options: {
         content: JSON.stringify(toolOut),
       });
     }
-    data = await callApi(false);
+    data = await callApi(false, undefined, true);
   }
 
   const rawContent = data.choices?.[0]?.message?.content || '';

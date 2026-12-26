@@ -152,7 +152,11 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
       externalProvider = obj.optString("externalProvider", "none"),
       externalBaseUrl = obj.optString("externalBaseUrl", "https://openrouter.ai/api/v1"),
       externalFastModel = obj.optString("externalFastModel", "openrouter/free"),
-      externalModel = obj.optString("externalModel", "anthropic/claude-sonnet-4")
+      externalModel = obj.optString("externalModel", "anthropic/claude-sonnet-4"),
+      externalDesktopModel = obj.optString("externalDesktopModel", ""),
+      externalVisionModel = obj.optString("externalVisionModel", ""),
+      externalSearchModel = obj.optString("externalSearchModel", ""),
+      externalImageModel = obj.optString("externalImageModel", "")
     )
   }
 
@@ -455,7 +459,7 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     }
   }
 
-  suspend fun synthesizeWindowsTts(text: String): Pair<ByteArray?, String?> = withContext(Dispatchers.IO) {
+  suspend fun synthesizeWindowsTts(text: String, speed: Float = 1.15f): Pair<ByteArray?, String?> = withContext(Dispatchers.IO) {
     val url = resolveBestBaseUrl()
     val token = prefs.getBridgeToken()
     if (url.isBlank() || token.isBlank()) return@withContext null to "Not paired"
@@ -463,7 +467,7 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
     val req = Request.Builder()
       .url("$url/api/v1/voice/tts")
       .header("Authorization", "Bearer $token")
-      .post(JSONObject().put("text", text).toString().toRequestBody(jsonMedia))
+      .post(JSONObject().put("text", text).put("speed", speed.toDouble()).toString().toRequestBody(jsonMedia))
       .build()
 
     try {

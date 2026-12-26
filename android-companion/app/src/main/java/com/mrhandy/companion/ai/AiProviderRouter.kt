@@ -4,7 +4,9 @@ import com.mrhandy.companion.automation.DeviceExecutor
 import com.mrhandy.companion.automation.HandyAccessibilityService
 import com.mrhandy.companion.automation.HandyNotificationService
 import com.mrhandy.companion.data.ChatMessage
+import com.mrhandy.companion.data.CommandPackToggles
 import com.mrhandy.companion.data.CompanionBridgeClient
+import com.mrhandy.companion.data.CompanionConfig
 import com.mrhandy.companion.data.ExecutionTarget
 import com.mrhandy.companion.data.ProviderMode
 import com.mrhandy.companion.data.SecurePrefs
@@ -64,7 +66,8 @@ class AiProviderRouter(
   suspend fun processPrompt(
     prompt: String,
     target: ExecutionTarget,
-    history: List<ChatMessage>
+    history: List<ChatMessage>,
+    onStreamText: (partialText: String, sourceLabel: String) -> Unit = { _, _ -> }
   ): AiTurnResult {
     val clean = prompt.trim()
     val lower = clean.lowercase()
@@ -72,7 +75,7 @@ class AiProviderRouter(
 
     // ==================== TIER 0: DETERMINISTIC ON-DEVICE FAST-PATH ($0, <100ms) ====================
     if (target != ExecutionTarget.WINDOWS_PC) {
-      tryLocalFastPath(clean, lower)?.let { return it }
+      tryLocalFastPath(clean, lower, cfg.commandPacks)?.let { return it }
     }
 
     // Explicit Home PC target -> route directly to Windows Companion Bridge
@@ -108,31 +111,34 @@ class AiProviderRouter(
           val res = bridge.chatViaWindows(clean, provider = "local-qwen", history = history)
           if (res.ok) return AiTurnResult(res.text, res.source)
         }
-        if (gemKey.isNotBlank()) callGeminiWithTools(gemKey, cfg.geminiModel, systemPrompt, clean, history)
-        else if (orKey.isNotBlank()) callOpenRouterWithTools(cfg.openRouterBaseUrl, orKey, cfg.openRouterFastModel, systemPrompt, clean, history)
+        if (gemKey.isNotBlank()) callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, onStreamText)
+        else if (orKey.isNotBlank()) {
+          val (role, model) = selectOpenRouterRoleAndModel(clean, cfg)
+          callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onStreamText)
+        }
         else AiTurnResult("Home PC Local Qwen4 isn't reachable and no direct Gemini/OpenRouter key is saved yet. Add a key or pair your Home PC in Configuration.", "Setup Needed")
       }
       ProviderMode.OPENROUTER_DIRECT -> {
         if (orKey.isBlank()) {
           AiTurnResult("Paste your OpenRouter API key in Configuration (encrypted in Android Keystore) to use OpenRouter directly.", "Setup Needed")
         } else {
-          val model = selectOpenRouterModel(clean, cfg.openRouterFastModel, cfg.openRouterSmartModel)
-          callOpenRouterWithTools(cfg.openRouterBaseUrl, orKey, model, systemPrompt, clean, history)
+          val (role, model) = selectOpenRouterRoleAndModel(clean, cfg)
+          callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onStreamText)
         }
       }
       ProviderMode.GEMINI_DIRECT -> {
         if (gemKey.isBlank()) {
           AiTurnResult("Paste your Gemini API key in Configuration (encrypted in Android Keystore) to use Gemini directly.", "Setup Needed")
         } else {
-          callGeminiWithTools(gemKey, cfg.geminiModel, systemPrompt, clean, history)
+          callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, onStreamText)
         }
       }
       ProviderMode.AUTO -> {
         when {
-          gemKey.isNotBlank() -> callGeminiWithTools(gemKey, cfg.geminiModel, systemPrompt, clean, history)
+          gemKey.isNotBlank() -> callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, onStreamText)
           orKey.isNotBlank() -> {
-            val model = selectOpenRouterModel(clean, cfg.openRouterFastModel, cfg.openRouterSmartModel)
-            callOpenRouterWithTools(cfg.openRouterBaseUrl, orKey, model, systemPrompt, clean, history)
+            val (role, model) = selectOpenRouterRoleAndModel(clean, cfg)
+            callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onStreamText)
           }
           hasBridge -> {
             val res = bridge.chatViaWindows(clean, provider = "auto", history = history)
@@ -148,9 +154,9 @@ class AiProviderRouter(
     }
   }
 
-  private fun tryLocalFastPath(clean: String, lower: String): AiTurnResult? {
+  private fun tryLocalFastPath(clean: String, lower: String, packs: CommandPackToggles = CommandPackToggles()): AiTurnResult? {
     // Battery / Device health
-    if (Regex("\\b(battery|storage|ram|device health|phone status)\\b").containsMatchIn(lower) && clean.length < 48) {
+    if (packs.appsWindows && Regex("\\b(battery|storage|ram|device health|phone status)\\b").containsMatchIn(lower) && clean.length < 48) {
       val h = executor.getDeviceHealth()
       val msg = "${h.model} (${h.androidVersion}): Battery ${h.batteryPercent}%${if (h.isCharging) " (charging)" else ""}, " +
         "Storage ${String.format("%.1f", h.freeStorageGb)}/${String.format("%.1f", h.totalStorageGb)} GB free, " +
@@ -160,7 +166,7 @@ class AiProviderRouter(
     }
 
     // Launch app: "open <app>"
-    Regex("^(?:please\\s+)?(?:open|launch)\\s+([a-z0-9 ._-]{2,32})$").find(lower)?.let { m ->
+    if (packs.appsWindows) Regex("^(?:please\\s+)?(?:open|launch)\\s+([a-z0-9 ._-]{2,32})$").find(lower)?.let { m ->
       val appName = m.groupValues[1].trim()
       val (ok, msg) = executor.launchApp(appName)
       onToolActivity("Launch $appName", "Phone", if (ok) "ok" else "error", msg)
@@ -223,7 +229,7 @@ class AiProviderRouter(
     }
 
     // Weather fast-path (<300ms, $0 via Open-Meteo) — only for concise current/daily weather (hourly goes to LLM/weather tool)
-    if (Regex("\\b(weather|temperature|forecast)\\b").containsMatchIn(lower) &&
+    if (packs.webSearch && Regex("\\b(weather|temperature|forecast)\\b").containsMatchIn(lower) &&
       !Regex("\\bhourly|hour by hour|next \\d+ hours\\b").containsMatchIn(lower) &&
       clean.length < 64
     ) {
@@ -256,7 +262,7 @@ class AiProviderRouter(
     }
 
     // Media transport fast-path BEFORE "play <query>" so "play the next song" skips cleanly!
-    if (Regex("^(?:please\\s+)?(?:(?:play\\s+)?(?:the\\s+)?next\\s+(?:song|track)|skip(?:\\s+this)?(?:\\s+song|\\s+track)?)$").matches(lower)) {
+    if (packs.mediaAudio && Regex("^(?:please\\s+)?(?:(?:play\\s+)?(?:the\\s+)?next\\s+(?:song|track)|skip(?:\\s+this)?(?:\\s+song|\\s+track)?)$").matches(lower)) {
       val (ok, msg) = executor.controlMediaPlayback("next")
       onToolActivity("Media next", "Phone", if (ok) "ok" else "error", msg)
       return AiTurnResult("Skipped ahead, sir.", "Instant Phone • 0.0s ($0)")
@@ -280,7 +286,7 @@ class AiProviderRouter(
     }
 
     // Play artist/song directly on Spotify / YT Music: "play Ott", "play Pink Floyd on Spotify"
-    Regex("^(?:please\\s+)?play\\s+(.{2,60}?)(?:\\s+on\\s+(spotify|youtube music|youtube|apple music|amazon music))?$").find(lower)?.let { m ->
+    if (packs.mediaAudio) Regex("^(?:please\\s+)?play\\s+(.{2,60}?)(?:\\s+on\\s+(spotify|youtube music|youtube|apple music|amazon music))?$").find(lower)?.let { m ->
       val query = m.groupValues[1].trim()
       val prefApp = m.groupValues[2].trim().ifBlank { prefs.loadProfile().musicService }
       if (query !in setOf("music", "song", "track", "my music", "something", "the next song", "next song", "the previous song", "it again")) {
@@ -291,7 +297,7 @@ class AiProviderRouter(
     }
 
     // Dismiss / turn off alarm fast-path ("turn off my alarm", "dismiss my 7am alarm", "cancel alarm")
-    if (Regex("^(?:please\\s+)?(?:dismiss|turn off|disable|cancel)\\s+(?:my\\s+|the\\s+)?(?:all\\s+)?(?:(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s+)?alarms?$").containsMatchIn(lower)) {
+    if (packs.timersAlarms && Regex("^(?:please\\s+)?(?:dismiss|turn off|disable|cancel)\\s+(?:my\\s+|the\\s+)?(?:all\\s+)?(?:(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s+)?alarms?$").containsMatchIn(lower)) {
       val tm = Regex("\\b(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\b").find(lower)
       var hr = tm?.groupValues?.getOrNull(1)?.toIntOrNull()
       val min = tm?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
@@ -330,7 +336,7 @@ class AiProviderRouter(
     }
 
     // Countdown timer fast-path (supports "set a 12-minute pizza timer", "remind me in 10 minutes", "timer 5 min")
-    if (Regex("\\b(timer|countdown|remind me in)\\b").containsMatchIn(lower) && Regex("\\d").containsMatchIn(lower)) {
+    if (packs.timersAlarms && Regex("\\b(timer|countdown|remind me in)\\b").containsMatchIn(lower) && Regex("\\d").containsMatchIn(lower)) {
       val durRe = Regex("(\\d+(?:\\.\\d+)?)[\\s-]*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\\b", RegexOption.IGNORE_CASE)
       var totalSec = 0.0
       var hits = 0
@@ -388,9 +394,35 @@ class AiProviderRouter(
     return null
   }
 
-  private fun selectOpenRouterModel(prompt: String, fast: String, smart: String): String {
-    val complex = prompt.length > 220 || Regex("\\b(code|debug|architect|analyze|compare|write a|deep)\\b", RegexOption.IGNORE_CASE).containsMatchIn(prompt)
-    return if (complex) smart.ifBlank { fast } else fast.ifBlank { smart }
+  companion object {
+    /**
+     * Smart Tool Gating: distinguishes prompts that actually need Android/Windows device tools
+     * from pure general-knowledge / factual / live-web questions (which can run in ONE single
+     * streaming Gemini call with native Google Search — 5x faster!).
+     */
+    fun promptNeedsDeviceOrPcTools(prompt: String): Boolean {
+      val low = prompt.trim().lowercase()
+      if (low.isEmpty()) return false
+      return Regex(
+        "\\b(open|launch|close|quit|play|pause|skip|next|previous|volume|mute|unmute|brightness|flashlight|torch|ringer|vibrate|silent|camera|clipboard|alarm|alarms|timer|timers|countdown|calendar|event|schedule|appointment|contact|contacts|call|dial|text|sms|message|email|notification|notifications|battery|storage|ram|gps|location|where am i|navigate|directions|maps|screen|screenshot|look at my screen|what'?s on my screen|tap|click|swipe|scroll|type|press|go back|go home|app|apps|file|files|folder|sdcard|download|remember|save memory|my pc|home pc|computer|windows|desktop|discord|spotify|steam|routine|background agent|watcher|hourly|hour by hour|fetch url|http://|https://)\\b"
+      ).containsMatchIn(low)
+    }
+
+    fun selectOpenRouterRoleAndModel(prompt: String, cfg: CompanionConfig): Pair<String, String> {
+      val fast = cfg.openRouterFastModel.trim().ifBlank { "openrouter/free" }
+      val smart = cfg.openRouterSmartModel.trim().ifBlank { "anthropic/claude-sonnet-4" }
+      val desktop = cfg.openRouterDesktopModel.trim().ifBlank { smart }
+      val vision = cfg.openRouterVisionModel.trim().ifBlank { smart }
+      val search = cfg.openRouterSearchModel.trim().ifBlank { fast }
+      val low = prompt.lowercase()
+      return when {
+        Regex("\\b(look at my screen|what'?s on my screen|screenshot|see my screen)\\b").containsMatchIn(low) -> "Vision" to vision
+        Regex("\\b(tap|click|swipe|scroll|automate|control my pc|my pc|home pc|windows|mcp)\\b").containsMatchIn(low) -> "Desktop" to desktop
+        cfg.openRouterSearchModel.isNotBlank() && Regex("\\b(latest|news|today|current|price|deal|deals|score|rating|ratings|release|search)\\b").containsMatchIn(low) -> "Search" to search
+        prompt.length > 220 || Regex("\\b(code|debug|architect|analyze|compare|write a|deep|refactor|math|prove)\\b").containsMatchIn(low) -> "Smart" to smart
+        else -> "Fast" to fast
+      }
+    }
   }
 
   /**
@@ -550,7 +582,7 @@ class AiProviderRouter(
     return result
   }
 
-  private fun buildToolSpecs(): List<Triple<String, String, JSONObject>> {
+  private fun buildToolSpecs(packs: CommandPackToggles = CommandPackToggles()): List<Triple<String, String, JSONObject>> {
     fun obj(vararg props: Pair<String, String>, required: List<String> = emptyList()): JSONObject {
       val p = JSONObject()
       for ((k, desc) in props) {
@@ -561,7 +593,7 @@ class AiProviderRouter(
         .put("properties", p)
         .put("required", JSONArray(required))
     }
-    return listOf(
+    val all = listOf(
       Triple("android_web_search", "Search the live internet for up-to-date facts, TV show ratings, news, scores, prices, or releases. Always use this instead of saying 'let me fetch that'!", obj("query" to "Search query", required = listOf("query"))),
       Triple("android_fetch_url", "Fetch and extract clean readable text from a webpage URL to summarize or inspect it.", obj("url" to "Full http/https URL", required = listOf("url"))),
       Triple("android_weather", "Get instant live weather and 3-day forecast for a city (defaults to user's saved Profile location).", obj("location" to "Optional city name")),
@@ -582,6 +614,7 @@ class AiProviderRouter(
       Triple("android_calendar", "Create (action=create, silent if Calendar write permission is granted) or delete (action=delete) an event in Android Calendar.", obj("action" to "create|delete", "title" to "Event title", "startMillis" to "Optional epoch ms start time", "durationMin" to "Duration in minutes (default 60)", "location" to "Optional location", "notes" to "Optional description", required = listOf("title"))),
       Triple("android_hardware", "Control phone hardware & quick utilities: flashlight_on, flashlight_off, flashlight_toggle, ringer (value=normal|vibrate|silent), open_url (value=url), open_camera, clipboard_get, clipboard_set (value=text).", obj("action" to "flashlight_on|flashlight_off|flashlight_toggle|ringer|open_url|open_camera|clipboard_get|clipboard_set", "value" to "Optional value", required = listOf("action"))),
       Triple("android_ui_tree", "Inspect clickable UI elements (with labels) AND visibleText on the current Android screen.", obj("filter" to "Optional label filter")),
+      Triple("android_batch_actions", "Execute multiple UI steps in ONE fast turn (saves 3-5 AI calls!). Pass `steps` as JSON array string of objects like [{\"action\":\"tap_text\",\"text\":\"Settings\"},{\"action\":\"wait_ms\",\"ms\":300},{\"action\":\"swipe\",\"direction\":\"up\"}] (actions: tap_text, tap_xy, swipe, type, nav, wait_ms).", obj("steps" to "JSON array of up to 8 UI action steps", required = listOf("steps"))),
       Triple("android_tap", "Tap a UI element on screen by visible text or coordinates.", obj("text" to "Visible button/element text", "x" to "X pixel", "y" to "Y pixel")),
       Triple("android_swipe", "Swipe screen up, down, left, or right.", obj("direction" to "up|down|left|right", required = listOf("direction"))),
       Triple("android_type", "Type text into the focused Android input box.", obj("text" to "Text to enter", required = listOf("text"))),
@@ -597,6 +630,18 @@ class AiProviderRouter(
       Triple("windows_pc_action", "Run a quick action or routine on the user's paired Home Windows PC (actions include mute_app, unmute_app, set_app_volume e.g. 'Spotify|40', windows_notifications e.g. 'mute_app:Discord' or 'disable sounds', close_app, volume_mute_on, volume_mute_off, play_music, launch_app, system_vitals, lock_pc).", obj("kind" to "quick_action|routine|pin_workshop", "action" to "Action or routine name", "value" to "Optional value", required = listOf("action"))),
       Triple("windows_spawn_agent", "Spawn a background Researcher, Builder, Watcher, or Reminder agent on the user's paired Home Windows PC.", obj("kind" to "research|builder|watcher|reminder", "title" to "Short task title", "prompt" to "Detailed instructions", "delayMinutes" to "Optional delay for reminder", "intervalMinutes" to "Optional repeat interval for watcher", required = listOf("kind", "title", "prompt")))
     )
+    return all.filter { (name, _, _) ->
+      when {
+        name in setOf("android_web_search", "android_fetch_url", "android_weather") -> packs.webSearch
+        name in setOf("android_play_media", "android_media_control") -> packs.mediaAudio
+        name in setOf("android_alarms", "android_calendar", "android_calendar_read") -> packs.timersAlarms
+        name in setOf("android_list_apps", "android_launch_app", "android_settings", "android_device_info", "android_hardware") -> packs.appsWindows
+        name in setOf("android_list_files", "android_read_file", "android_write_file", "android_delete_file", "android_send_file_to_pc") -> packs.filesStorage
+        name in setOf("android_ui_tree", "android_batch_actions", "android_tap", "android_swipe", "android_type", "android_nav", "android_see_screen") -> packs.uiAutomation
+        name.startsWith("windows_") -> packs.companionBridge
+        else -> true
+      }
+    }
   }
 
   private fun analyzeScreenImage(
@@ -686,15 +731,91 @@ class AiProviderRouter(
     }
   }
 
+  private fun buildGeminiGenerationConfig(activeModel: String, tier: String, cfg: CompanionConfig): JSONObject {
+    val genCfg = JSONObject()
+    val desiredLevel = when {
+      activeModel.contains("flash", ignoreCase = true) -> cfg.geminiThinkingLevel.ifBlank { "minimal" }
+      tier == "Carbon" -> ""
+      else -> "low"
+    }
+    if (desiredLevel.isNotBlank()) {
+      genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", desiredLevel))
+    }
+    return genCfg
+  }
+
+  /**
+   * Streams Gemini SSE (`:streamGenerateContent?alt=sse`) and invokes onStreamText live as tokens arrive!
+   * Returns Pair(assembledText, errorOrNull).
+   */
+  private fun streamGeminiSse(
+    activeModel: String,
+    apiKey: String,
+    bodyObj: JSONObject,
+    sourceLabel: String,
+    onStreamText: (String, String) -> Unit
+  ): Pair<String, String?> {
+    val url = "https://generativelanguage.googleapis.com/v1beta/models/$activeModel:streamGenerateContent?alt=sse&key=$apiKey"
+    val req = Request.Builder().url(url).post(bodyObj.toString().toRequestBody(jsonMedia)).build()
+    return try {
+      http.newCall(req).execute().use { res ->
+        if (!res.isSuccessful) {
+          val raw = res.body?.string().orEmpty()
+          return "" to "$activeModel HTTP ${res.code}: ${raw.take(180)}"
+        }
+        val source = res.body?.source() ?: return "" to "$activeModel empty stream"
+        val sb = StringBuilder()
+        var lastEmitMs = 0L
+        while (!source.exhausted()) {
+          val line = source.readUtf8Line() ?: break
+          val trimmed = line.trim()
+          if (!trimmed.startsWith("data:")) continue
+          val payload = trimmed.removePrefix("data:").trim()
+          if (payload.isEmpty() || payload == "[DONE]") continue
+          try {
+            val j = JSONObject(payload)
+            val parts = j.optJSONArray("candidates")?.optJSONObject(0)
+              ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
+            var appended = false
+            for (i in 0 until parts.length()) {
+              val part = parts.optJSONObject(i) ?: continue
+              if (part.optBoolean("thought", false)) continue
+              val t = part.optString("text", "")
+              if (t.isNotEmpty()) {
+                sb.append(t)
+                appended = true
+              }
+            }
+            if (appended) {
+              val now = System.currentTimeMillis()
+              if (now - lastEmitMs >= 55L) {
+                lastEmitMs = now
+                onStreamText(sb.toString(), sourceLabel)
+              }
+            }
+          } catch (_: Exception) {
+            // ignore partial/keepalive SSE chunk
+          }
+        }
+        val out = sb.toString().trim()
+        if (out.isNotEmpty()) onStreamText(out, sourceLabel)
+        out to null
+      }
+    } catch (e: Exception) {
+      "" to "$activeModel stream error: ${e.message}"
+    }
+  }
+
   private suspend fun callGeminiWithTools(
     apiKey: String,
-    model: String,
+    cfg: CompanionConfig,
     systemPrompt: String,
     prompt: String,
-    history: List<ChatMessage>
+    history: List<ChatMessage>,
+    onStreamText: (String, String) -> Unit
   ): AiTurnResult = withContext(Dispatchers.IO) {
     val t0 = System.currentTimeMillis()
-    val (tier, candidates) = selectGeminiTierAndModels(prompt, model)
+    val (tier, candidates) = selectGeminiTierAndModels(prompt, cfg.geminiModel)
 
     val contents = JSONArray()
     for (m in history.takeLast(6)) {
@@ -712,14 +833,44 @@ class AiProviderRouter(
         .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
     )
 
+    val needsDeviceTools = promptNeedsDeviceOrPcTools(prompt)
+    val enabledSpecs = buildToolSpecs(cfg.commandPacks)
+    val useDirectStreamingPath = !needsDeviceTools || enabledSpecs.isEmpty()
+
+    var activeModel: String
+    var lastError = ""
+
+    // ==================== FAST PATH: 1-CALL STREAMING + NATIVE GOOGLE SEARCH (5x FASTER!) ====================
+    if (useDirectStreamingPath) {
+      val fastSysPrompt = "${cfg.persona}${buildMemoryBlock()}\nKeep answers crisp, accurate, and directly helpful."
+      for (candModel in candidates) {
+        activeModel = candModel
+        val tierLabel = if (activeModel.contains("flash")) "Flash" else tier
+        val streamLabel = "Gemini $tierLabel ($activeModel)"
+        val bodyObj = JSONObject()
+          .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", fastSysPrompt))))
+          .put("contents", contents)
+        val genCfg = buildGeminiGenerationConfig(activeModel, tier, cfg)
+        if (genCfg.length() > 0) bodyObj.put("generationConfig", genCfg)
+        if (cfg.commandPacks.webSearch) {
+          bodyObj.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+        }
+        val (streamed, err) = streamGeminiSse(activeModel, apiKey, bodyObj, streamLabel, onStreamText)
+        if (err == null && streamed.isNotBlank()) {
+          val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+          val tag = if (cfg.commandPacks.webSearch) " • Live" else ""
+          return@withContext AiTurnResult(streamed, "$streamLabel$tag • $sec")
+        }
+        if (err != null) lastError = err
+      }
+    }
+
+    // ==================== TOOL-ENABLED AGENT PATH (FILTERED BY COMMAND PACKS) ====================
     val fnDecls = JSONArray()
-    for ((n, d, schema) in buildToolSpecs()) {
+    for ((n, d, schema) in enabledSpecs) {
       fnDecls.put(JSONObject().put("name", n).put("description", d).put("parameters", schema))
     }
     val toolsArr = JSONArray().put(JSONObject().put("functionDeclarations", fnDecls))
-
-    var activeModel = candidates.first()
-    var lastError = ""
     var usedTools = false
 
     for (candModel in candidates) {
@@ -734,7 +885,9 @@ class AiProviderRouter(
         val bodyObj = JSONObject()
           .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
           .put("contents", workingContents)
-        if (allowTools) {
+        val genCfg = buildGeminiGenerationConfig(activeModel, tier, cfg)
+        if (genCfg.length() > 0) bodyObj.put("generationConfig", genCfg)
+        if (allowTools && fnDecls.length() > 0) {
           bodyObj.put("tools", toolsArr)
         }
 
@@ -766,6 +919,7 @@ class AiProviderRouter(
         val textParts = mutableListOf<String>()
         for (i in 0 until parts.length()) {
           val part = parts.optJSONObject(i) ?: continue
+          if (part.optBoolean("thought", false)) continue
           if (part.has("functionCall")) {
             val fc = part.getJSONObject("functionCall")
             toolCalls.add(fc.optString("name") to (fc.optJSONObject("args") ?: JSONObject()))
@@ -798,33 +952,19 @@ class AiProviderRouter(
         workingContents.put(JSONObject().put("role", "user").put("parts", responseParts))
       }
 
-      // Guaranteed final tool-free synthesis turn so we NEVER return a bare "Completed tool steps." dead-end!
+      // Guaranteed streamed final tool-free synthesis turn so we NEVER return a bare "Completed tool steps." dead-end!
       if (!modelFailed) {
-        try {
-          val synthBody = JSONObject()
-            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$systemPrompt\nProvide your final helpful summary to the user now based strictly on the tool results above. Do not call any more tools."))))
-            .put("contents", workingContents)
-          val req = Request.Builder().url(url).post(synthBody.toString().toRequestBody(jsonMedia)).build()
-          http.newCall(req).execute().use { res ->
-            if (res.isSuccessful) {
-              val j = JSONObject(res.body?.string().orEmpty().ifBlank { "{}" })
-              val parts = j.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
-              val sb = StringBuilder()
-              if (parts != null) {
-                for (i in 0 until parts.length()) {
-                  val t = parts.optJSONObject(i)?.optString("text").orEmpty()
-                  if (t.isNotBlank()) sb.append(t).append("\n")
-                }
-              }
-              val synthTxt = sb.toString().trim()
-              if (synthTxt.isNotBlank()) {
-                val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-                val tierLabel = if (activeModel.contains("flash")) "Flash" else tier
-                return@withContext AiTurnResult(synthTxt, "Gemini $tierLabel ($activeModel) • Tools • $sec")
-              }
-            }
-          }
-        } catch (_: Exception) {}
+        val tierLabel = if (activeModel.contains("flash")) "Flash" else tier
+        val synthBody = JSONObject()
+          .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$systemPrompt\nProvide your final helpful summary to the user now based strictly on the tool results above. Do not call any more tools."))))
+          .put("contents", workingContents)
+        val genCfg = buildGeminiGenerationConfig(activeModel, tier, cfg)
+        if (genCfg.length() > 0) synthBody.put("generationConfig", genCfg)
+        val (synthTxt, _) = streamGeminiSse(activeModel, apiKey, synthBody, "Gemini $tierLabel ($activeModel) • Tools", onStreamText)
+        if (synthTxt.isNotBlank()) {
+          val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+          return@withContext AiTurnResult(synthTxt, "Gemini $tierLabel ($activeModel) • Tools • $sec")
+        }
         val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
         return@withContext AiTurnResult("I finished checking those tools, sir, though no detailed answer came back—please try rephrasing or checking the Activity tab.", "Gemini $tier ($activeModel) • $sec")
       }
@@ -834,15 +974,17 @@ class AiProviderRouter(
   }
 
   private suspend fun callOpenRouterWithTools(
-    baseUrl: String,
+    cfg: CompanionConfig,
     apiKey: String,
+    role: String,
     model: String,
     systemPrompt: String,
     prompt: String,
-    history: List<ChatMessage>
+    history: List<ChatMessage>,
+    onStreamText: (String, String) -> Unit
   ): AiTurnResult = withContext(Dispatchers.IO) {
     val t0 = System.currentTimeMillis()
-    val cleanUrl = baseUrl.trim().trimEnd('/').ifBlank { "https://openrouter.ai/api/v1" }
+    val cleanUrl = cfg.openRouterBaseUrl.trim().trimEnd('/').ifBlank { "https://openrouter.ai/api/v1" }
     val messages = JSONArray().put(JSONObject().put("role", "system").put("content", systemPrompt))
     for (m in history.takeLast(6)) {
       if (m.role == "user" || m.role == "assistant") {
@@ -852,7 +994,7 @@ class AiProviderRouter(
     messages.put(JSONObject().put("role", "user").put("content", prompt))
 
     val toolsArr = JSONArray()
-    for ((n, d, schema) in buildToolSpecs()) {
+    for ((n, d, schema) in buildToolSpecs(cfg.commandPacks)) {
       toolsArr.put(
         JSONObject()
           .put("type", "function")
@@ -860,15 +1002,20 @@ class AiProviderRouter(
       )
     }
 
-    val skipTools = model == "openrouter/free" || model.endsWith(":free")
+    val needsTools = promptNeedsDeviceOrPcTools(prompt) && toolsArr.length() > 0
+    val skipTools = !needsTools || model == "openrouter/free" || model.endsWith(":free")
+    val sourceLabel = "OpenRouter $role ($model)"
 
-    suspend fun post(withTools: Boolean): JSONObject? {
+    fun post(withTools: Boolean, useStream: Boolean): JSONObject? {
       val body = JSONObject()
         .put("model", model)
         .put("messages", messages)
         .put("max_tokens", 900)
       if (withTools) {
         body.put("tools", toolsArr).put("tool_choice", "auto")
+      }
+      if (useStream) {
+        body.put("stream", true)
       }
       val req = Request.Builder()
         .url("$cleanUrl/chat/completions")
@@ -878,8 +1025,43 @@ class AiProviderRouter(
         .post(body.toString().toRequestBody(jsonMedia))
         .build()
       http.newCall(req).execute().use { res ->
+        if (!res.isSuccessful) {
+          val raw = res.body?.string().orEmpty()
+          throw RuntimeException("HTTP ${res.code}: ${raw.take(200)}")
+        }
+        val ct = res.header("Content-Type").orEmpty()
+        if (useStream && ct.contains("text/event-stream", ignoreCase = true)) {
+          val src = res.body?.source() ?: return null
+          val sb = StringBuilder()
+          var lastEmit = 0L
+          while (!src.exhausted()) {
+            val line = src.readUtf8Line() ?: break
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("data:")) continue
+            val dataStr = trimmed.removePrefix("data:").trim()
+            if (dataStr.isEmpty() || dataStr == "[DONE]") continue
+            try {
+              val chunk = JSONObject(dataStr)
+              val delta = chunk.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
+              val piece = delta?.optString("content", "").orEmpty()
+              if (piece.isNotEmpty()) {
+                sb.append(piece)
+                val now = System.currentTimeMillis()
+                if (now - lastEmit >= 55L) {
+                  lastEmit = now
+                  onStreamText(sb.toString(), sourceLabel)
+                }
+              }
+            } catch (_: Exception) {}
+          }
+          val out = sb.toString().trim()
+          if (out.isNotEmpty()) onStreamText(out, sourceLabel)
+          return JSONObject().put(
+            "choices",
+            JSONArray().put(JSONObject().put("message", JSONObject().put("content", out)))
+          )
+        }
         val raw = res.body?.string().orEmpty()
-        if (!res.isSuccessful) throw RuntimeException("HTTP ${res.code}: ${raw.take(200)}")
         return JSONObject(raw)
       }
     }
@@ -888,10 +1070,10 @@ class AiProviderRouter(
     for (step in 0 until 4) {
       val allowTools = !skipTools && step < 3
       val resp = try {
-        post(allowTools)
+        post(allowTools, useStream = !allowTools)
       } catch (e: Exception) {
         if (allowTools) {
-          try { post(false) } catch (e2: Exception) {
+          try { post(withTools = false, useStream = true) } catch (e2: Exception) {
             return@withContext AiTurnResult("OpenRouter error: ${e2.message}", "OpenRouter Error")
           }
         } else {
@@ -924,10 +1106,10 @@ class AiProviderRouter(
       val text = msg?.optString("content").orEmpty().trim().ifBlank { "(No response)" }
       val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
       val suffix = if (usedTools) " • Tools" else ""
-      return@withContext AiTurnResult(text, "OpenRouter ($model)$suffix • $sec")
+      return@withContext AiTurnResult(text, "$sourceLabel$suffix • $sec")
     }
 
     val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-    AiTurnResult("I completed those steps, sir — check the Activity tab for details.", "OpenRouter ($model) • Tools • $sec")
+    AiTurnResult("I completed those steps, sir — check the Activity tab for details.", "$sourceLabel • Tools • $sec")
   }
 }

@@ -265,18 +265,18 @@ class DeviceExecutor(private val context: Context) {
           "com.google.android.youtube" -> "YouTube"
           else -> "your music player"
         }
-        // Verify playback started ~1.8s later; if Spotify opened paused on the artist page, tap Play locally!
+        // Verify playback started cleanly (do NOT trust audio.isMusicActive alone since Mr. Handy's own TTS
+        // uses USAGE_MEDIA and would trick us into thinking Spotify already started playing!).
         Thread {
           try {
-            Thread.sleep(1850)
-            val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (!audio.isMusicActive) {
-              val tapped = HandyAccessibilityService.instance?.tapSpotifyPlayIfVisible() == true
-              if (!tapped) {
-                Thread.sleep(600)
-                if (!audio.isMusicActive) {
-                  controlMediaPlayback("play")
-                }
+            Thread.sleep(1100)
+            val svc = HandyAccessibilityService.instance
+            val tapped = svc?.tapSpotifyPlayIfVisible(cleanQuery) == true
+            if (!tapped) {
+              Thread.sleep(900)
+              val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+              if (!audio.isMusicActive) {
+                controlMediaPlayback("play")
               }
             }
           } catch (_: Exception) {}
@@ -1239,6 +1239,68 @@ class DeviceExecutor(private val context: Context) {
         val act = args.optString("action", "home")
         val ok = svc.performSystemNav(act)
         JSONObject().put("ok", ok).put("message", "Navigation: $act")
+      }
+      "android_batch_actions" -> {
+        val svc = HandyAccessibilityService.instance
+          ?: return JSONObject().put("ok", false).put("error", "Enable Mr. Handy Accessibility Service first.")
+        val stepsArr = args.optJSONArray("steps")
+          ?: run {
+            val raw = args.optString("steps", "").trim()
+            if (raw.startsWith("[")) try { JSONArray(raw) } catch (_: Exception) { null } else null
+          }
+          ?: return JSONObject().put("ok", false).put("error", "steps array is required.")
+        val log = mutableListOf<String>()
+        val count = minOf(stepsArr.length(), 8)
+        for (i in 0 until count) {
+          val st = stepsArr.optJSONObject(i) ?: continue
+          val action = st.optString("action", "").lowercase()
+          when (action) {
+            "tap_text", "tap" -> {
+              val t = st.optString("text", "")
+              if (t.isNotBlank()) {
+                val (ok, msg) = svc.tapByText(t)
+                log.add("${i + 1}. tap \"$t\": ${if (ok) "OK" else msg}")
+                if (!ok) break
+              } else {
+                val ok = svc.tapCoords(st.optDouble("x").toFloat(), st.optDouble("y").toFloat())
+                log.add("${i + 1}. tap(${st.optInt("x")},${st.optInt("y")}): ${if (ok) "OK" else "FAIL"}")
+              }
+            }
+            "tap_xy" -> {
+              val ok = svc.tapCoords(st.optDouble("x").toFloat(), st.optDouble("y").toFloat())
+              log.add("${i + 1}. tap(${st.optInt("x")},${st.optInt("y")}): ${if (ok) "OK" else "FAIL"}")
+            }
+            "swipe" -> {
+              val dir = st.optString("direction", "up")
+              val ok = svc.swipeDirection(dir)
+              log.add("${i + 1}. swipe $dir: ${if (ok) "OK" else "FAIL"}")
+            }
+            "type" -> {
+              val txt = st.optString("text", "")
+              val ok = svc.typeIntoFocused(txt)
+              log.add("${i + 1}. type: ${if (ok) "OK" else "No focused input"}")
+            }
+            "nav" -> {
+              val navAct = st.optString("value", st.optString("nav", "back"))
+              val ok = svc.performSystemNav(navAct)
+              log.add("${i + 1}. nav $navAct: ${if (ok) "OK" else "FAIL"}")
+            }
+            "wait_ms" -> {
+              val ms = st.optLong("ms", 350L).coerceIn(100L, 1200L)
+              try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+              log.add("${i + 1}. wait ${ms}ms")
+            }
+          }
+          if (i < count - 1) {
+            try { Thread.sleep(240L) } catch (_: InterruptedException) {}
+          }
+        }
+        val tree = svc.dumpCompactUiTree(maxNodes = 25)
+        JSONObject()
+          .put("ok", true)
+          .put("executed", log.size)
+          .put("log", log.joinToString("\n"))
+          .put("afterScreen", tree)
       }
       "android_list_apps" -> {
         val apps = listLaunchableApps(args.optString("filter", "")).take(60)

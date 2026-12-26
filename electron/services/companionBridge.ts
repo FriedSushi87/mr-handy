@@ -766,8 +766,13 @@ export class CompanionBridgeServer extends EventEmitter {
       externalBaseUrl: s.externalBaseUrl,
       externalFastModel: s.externalFastModel,
       externalModel: s.externalModel,
+      externalDesktopModel: s.externalDesktopModel || '',
+      externalVisionModel: s.externalVisionModel || '',
+      externalSearchModel: s.externalSearchModel || '',
+      externalImageModel: s.externalImageModel || '',
       externalAutoRoute: s.externalAutoRoute,
       deepThinkerModel: s.deepThinkerModel,
+      commandPacks: s.commandPacks,
       updatedAt: Date.now(),
     };
   }
@@ -814,6 +819,10 @@ export class CompanionBridgeServer extends EventEmitter {
     externalBaseUrl: string;
     externalFastModel: string;
     externalModel: string;
+    externalDesktopModel: string;
+    externalVisionModel: string;
+    externalSearchModel: string;
+    externalImageModel: string;
   } {
     const s = this.settingsStore.getRaw();
     return {
@@ -823,6 +832,10 @@ export class CompanionBridgeServer extends EventEmitter {
       externalBaseUrl: s.externalBaseUrl || 'https://openrouter.ai/api/v1',
       externalFastModel: s.externalFastModel || 'openrouter/free',
       externalModel: s.externalModel || 'anthropic/claude-sonnet-4',
+      externalDesktopModel: s.externalDesktopModel || '',
+      externalVisionModel: s.externalVisionModel || '',
+      externalSearchModel: s.externalSearchModel || '',
+      externalImageModel: s.externalImageModel || '',
     };
   }
 
@@ -1219,7 +1232,8 @@ export class CompanionBridgeServer extends EventEmitter {
           body.engine === 'edge' || body.engine === 'piper' || body.engine === 'sapi' || body.engine === 'auto'
             ? body.engine
             : raw.offlineTtsEngine || 'auto';
-        const tts = await synthesizeNeuralTts(text, typeof body.voice === 'string' ? body.voice : raw.offlineVoiceName, engine);
+        const speed = typeof body.speed === 'number' && Number.isFinite(body.speed) ? body.speed : undefined;
+        const tts = await synthesizeNeuralTts(text, typeof body.voice === 'string' ? body.voice : raw.offlineVoiceName, engine, speed);
         sendJson(res, 200, tts);
         return;
       }
@@ -1757,6 +1771,10 @@ export class CompanionBridgeServer extends EventEmitter {
         prompt,
         fastModel: s.externalFastModel,
         smartModel: s.externalModel,
+        desktopModel: s.externalDesktopModel,
+        visionModel: s.externalVisionModel,
+        searchModel: s.externalSearchModel,
+        imageModel: s.externalImageModel,
         autoRoute: s.externalAutoRoute !== false,
         includeScreen: Boolean(req.imageBase64),
       });
@@ -1768,6 +1786,7 @@ export class CompanionBridgeServer extends EventEmitter {
         prompt,
         imageBase64: req.imageBase64,
         history: cleanHistory,
+        enabledPacks: s.commandPacks,
       });
       return {
         ok: true,

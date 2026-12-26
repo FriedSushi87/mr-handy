@@ -7,6 +7,7 @@ const api = {
   // Window layout, dragging & frameless custom resize
   setViewMode: (mode: WindowViewMode) => ipcRenderer.invoke('window:set-view-mode', mode),
   setOrbExtraHeight: (extraPx: number) => ipcRenderer.send('window:set-orb-extra-height', extraPx),
+  setIgnoreMouseEvents: (ignore: boolean) => ipcRenderer.send('window:set-ignore-mouse', Boolean(ignore)),
   moveWindowBy: (dx: number, dy: number) => ipcRenderer.send('window:move-by', { dx, dy }),
   resizeWindowBy: (dw: number, dh: number) => ipcRenderer.send('window:resize-by', { dw, dh }),
   commitWindowSize: () => ipcRenderer.send('window:commit-size'),
@@ -59,7 +60,7 @@ const api = {
   // Offline local voice & Qwen4 + Piper Offline Neural TTS + MCP Hub + File Drop
   offlineTranscribePcm: (base64Pcm16k: string) =>
     ipcRenderer.invoke('offline:transcribe-pcm', base64Pcm16k),
-  synthesizeNeuralTts: (payload: { text: string; voice?: string; engine?: string }) =>
+  synthesizeNeuralTts: (payload: { text: string; voice?: string; engine?: string; speed?: number }) =>
     ipcRenderer.invoke('tts:synthesize', payload),
   getPiperVoiceStatus: () => ipcRenderer.invoke('tts:piper-status'),
   downloadPiperVoice: () => ipcRenderer.invoke('tts:piper-download'),
@@ -197,6 +198,23 @@ const api = {
     includeScreen?: boolean;
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   }) => ipcRenderer.invoke('external:ask', payload),
+
+  // Local Learned Skills Library (Opt-in Playbooks)
+  listLearnedSkills: () => ipcRenderer.invoke('skills:list'),
+  saveLearnedSkill: (payload: { id?: string; title: string; triggers: string[]; instructions: string; source?: string }) =>
+    ipcRenderer.invoke('skills:save', payload),
+  deleteLearnedSkill: (id: string) => ipcRenderer.invoke('skills:delete', id),
+  researchAndDraftSkill: (topic: string) => ipcRenderer.invoke('skills:research-draft', topic),
+  onSkillProposal: (cb: (proposal: Record<string, unknown>) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, p: Record<string, unknown>) => cb(p);
+    ipcRenderer.on('aura:skill-proposal', handler);
+    return () => ipcRenderer.removeListener('aura:skill-proposal', handler);
+  },
+  onStreamDelta: (cb: (ev: { delta: string; fullText: string; source?: string }) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, ev: { delta: string; fullText: string; source?: string }) => cb(ev);
+    ipcRenderer.on('aura:stream-delta', handler);
+    return () => ipcRenderer.removeListener('aura:stream-delta', handler);
+  },
 
   // Timers & Custom Voice Routines
   listTimers: () => ipcRenderer.invoke('timers:list'),
