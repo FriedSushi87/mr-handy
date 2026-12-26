@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import com.mrhandy.companion.ai.AiProviderRouter
+import com.mrhandy.companion.ai.ExternalModelChoice
 import com.mrhandy.companion.automation.DeviceExecutor
 import com.mrhandy.companion.automation.HandyAccessibilityService
 import com.mrhandy.companion.automation.HandyNotificationService
@@ -402,6 +403,64 @@ class MrHandyApp : Application() {
 
   fun listBritishVoices(): List<TtsVoiceChoice> = voice.listBritishVoices()
 
+  fun speakMessageText(text: String) {
+    val clean = text.trim()
+    if (clean.isEmpty()) return
+    voice.speak(
+      text = clean,
+      mode = _config.value.voiceMode,
+      onStart = {
+        _butlerState.value = ButlerState.SPEAKING
+        _audioLevel.value = 0.45f
+      },
+      onDone = {
+        _butlerState.value = ButlerState.IDLE
+        _audioLevel.value = 0f
+      }
+    )
+  }
+
+  fun fetchOpenRouterModels(
+    baseUrl: String,
+    apiKeyOverride: String? = null,
+    onDone: (Boolean, List<ExternalModelChoice>, String) -> Unit
+  ) {
+    appScope.launch {
+      val key = apiKeyOverride?.takeIf { it.isNotBlank() } ?: prefs.getOpenRouterApiKey()
+      val (ok, list, msg) = router.fetchExternalModels(baseUrl, key)
+      onDone(ok, list, msg)
+    }
+  }
+
+  fun testRemoteMcp(
+    url: String,
+    tokenOverride: String? = null,
+    onDone: (Boolean, String) -> Unit
+  ) {
+    appScope.launch {
+      val tok = tokenOverride?.takeIf { it.isNotBlank() } ?: prefs.getRemoteMcpToken()
+      val (ok, msg) = router.testRemoteMcp(url, tok)
+      onDone(ok, msg)
+    }
+  }
+
+  fun quickSaveConfig(updated: CompanionConfig) {
+    val prev = _config.value
+    prefs.saveConfig(updated)
+    _config.value = prefs.loadConfig()
+    voice.updateVoiceTuning(
+      speed = _config.value.voiceSpeed,
+      expressiveness = _config.value.voiceExpressiveness,
+      offlinePackId = _config.value.offlineVoicePackId,
+      kokoroSpeakerId = _config.value.kokoroSpeakerId
+    )
+    voice.applyBestBritishVoice(_config.value.preferredTtsVoice)
+    if (prev.bridgeUrl != updated.bridgeUrl || prev.bridgeLanUrl != updated.bridgeLanUrl) {
+      bridge.invalidateRouteCache()
+      reconnectBridgeWebSocket()
+    }
+  }
+
   fun previewVoice(
     mode: VoiceOutputMode,
     preferredVoiceName: String,
@@ -457,10 +516,12 @@ class MrHandyApp : Application() {
   fun updateConfiguration(
     updated: CompanionConfig,
     newGeminiKey: String? = null,
-    newOpenRouterKey: String? = null
+    newOpenRouterKey: String? = null,
+    newRemoteMcpToken: String? = null
   ) {
     if (!newGeminiKey.isNullOrBlank()) prefs.setGeminiApiKey(newGeminiKey)
     if (!newOpenRouterKey.isNullOrBlank()) prefs.setOpenRouterApiKey(newOpenRouterKey)
+    if (!newRemoteMcpToken.isNullOrBlank()) prefs.setRemoteMcpToken(newRemoteMcpToken)
     prefs.saveConfig(updated)
     _config.value = prefs.loadConfig()
     voice.updateVoiceTuning(

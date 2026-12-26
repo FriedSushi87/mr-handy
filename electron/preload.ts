@@ -71,6 +71,7 @@ const api = {
     return () => ipcRenderer.removeListener('tts:piper-progress', handler);
   },
   listMcpServers: () => ipcRenderer.invoke('mcp:list-status'),
+  listMcpPresets: () => ipcRenderer.invoke('mcp:presets'),
   reconnectMcpServers: () => ipcRenderer.invoke('mcp:reconnect'),
   getAndroidStatus: () => ipcRenderer.invoke('android:status'),
   connectAndroidWireless: (payload: { address: string; pairingCode?: string; pairAddress?: string }) =>

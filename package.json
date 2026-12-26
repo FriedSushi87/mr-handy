@@ -1,6 +1,6 @@
 {
   "name": "mr-handy-assistant",
-  "version": "0.9.0-alpha.7",
+  "version": "0.9.0-alpha.8",
   "description": "Mr. Handy — Open-source floating 3-armed AI desktop & Android butler with glowing screen highlights, per-app WASAPI audio control, live voice steering, persistent background agents, Gemini 4 Live + OpenRouter, 100% offline Piper British neural voice, and $0 offline LM Studio Qwen4.",
   "main": "dist/electron/main.js",
   "author": "Corey",
@@ -8,7 +8,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.main.json",
     "pretest": "npm run build",
-    "test": "node tests/verifyCoreFixes.test.mjs && node tests/auditFixes.test.mjs && node tests/alpha7Features.test.mjs",
+    "test": "node tests/verifyCoreFixes.test.mjs && node tests/auditFixes.test.mjs && node tests/alpha7Features.test.mjs && node tests/alpha8Features.test.mjs",
     "start": "npm run build && electron .",
     "dev": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win",

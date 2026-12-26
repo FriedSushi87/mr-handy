@@ -237,12 +237,14 @@ class HandyAccessibilityService : AccessibilityService() {
     val maxY = (dm.heightPixels * 0.80f).toInt()
     val cleanHint = queryHint.trim().lowercase()
 
-    fun findPlayNode(root: AccessibilityNodeInfo): Pair<AccessibilityNodeInfo?, Boolean> {
+    fun findPlayNode(root: AccessibilityNodeInfo, allowFirstPopularTrack: Boolean): Pair<AccessibilityNodeInfo?, Boolean> {
       val queue = ArrayDeque<AccessibilityNodeInfo>()
       queue.add(root)
       var alreadyPlaying = false
       var bestPlay: AccessibilityNodeInfo? = null
       var bestPriority = -1
+      var popularHeaderBottom = -1
+      val popularCandidates = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
       val rect = Rect()
 
       while (queue.isNotEmpty()) {
@@ -261,14 +263,25 @@ class HandyAccessibilityService : AccessibilityService() {
         if (w < 24 || h < 24 || cy < minY || cy > maxY) continue
 
         val lowLabel = label.lowercase()
-        // If the primary header play/pause button ALREADY says Pause, Spotify is already playing!
+        if (lowLabel == "popular" || lowLabel == "top songs") {
+          popularHeaderBottom = rect.bottom
+        }
+
+        // Track clickable song rows below "Popular" as a guaranteed artist-specific fallback
+        if (allowFirstPopularTrack && node.isClickable && w > dm.widthPixels * 0.55f && h in 80..240) {
+          if (!Regex("follow|following|shuffle|share|more options|search|home|library|premium|create").containsMatchIn(lowLabel)) {
+            popularCandidates.add(rect.top to node)
+          }
+        }
+
+        // If the primary header play/pause button ALREADY says Pause for this artist, Spotify is already playing!
         if (Regex("^pause(\\b|\\s|$)").containsMatchIn(lowLabel) &&
-          (cleanHint.isBlank() || lowLabel.contains(cleanHint) || resId.contains("play") || w >= 90)
+          ((cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) || (resId.contains("play") && cy < dm.heightPixels * 0.65f))
         ) {
           alreadyPlaying = true
         }
 
-        if (Regex("queue|playlist|player|next|previous|device|connect|video|podcast").containsMatchIn(lowLabel)) {
+        if (Regex("queue|playlist|player|next|previous|device|connect|video|podcast|autoplay|currently playing").containsMatchIn(lowLabel)) {
           continue
         }
 
@@ -276,7 +289,8 @@ class HandyAccessibilityService : AccessibilityService() {
           resId.contains("header_play") ||
           resId.contains("play_button") ||
           resId.endsWith("/play")
-        val isPlayLabel = Regex("^(?:shuffle\\s+)?play(\\b|\\s|$)").containsMatchIn(lowLabel)
+        val isPlayLabel = Regex("^(?:shuffle\\s+)?play(\\b|\\s|$)").containsMatchIn(lowLabel) ||
+          (cleanHint.isNotBlank() && lowLabel.contains("play") && lowLabel.contains(cleanHint))
 
         if (!isPlayId && !isPlayLabel) continue
         if (isPlayId && lowLabel.startsWith("pause")) {
@@ -293,14 +307,21 @@ class HandyAccessibilityService : AccessibilityService() {
         val target = if (clickableNode != null && clickableNode.isClickable) clickableNode else node
         var priority = 1
         if (isPlayId) priority += 4
-        if (cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) priority += 5
+        if (cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) priority += 6
         if (lowLabel == "play" || lowLabel == "shuffle play") priority += 3
-        if (w >= 90 && h >= 90) priority += 2 // Big green circular artist Play button
+        if (w >= 90 && h >= 90 && w <= 260) priority += 3 // Big green circular artist Play button
 
         if (priority > bestPriority) {
           bestPriority = priority
           bestPlay = target
         }
+      }
+
+      if (bestPlay == null && !alreadyPlaying && allowFirstPopularTrack && popularHeaderBottom > 0) {
+        bestPlay = popularCandidates
+          .filter { (top, _) -> top >= popularHeaderBottom - 10 }
+          .minByOrNull { it.first }
+          ?.second
       }
       return bestPlay to alreadyPlaying
     }
@@ -310,7 +331,7 @@ class HandyAccessibilityService : AccessibilityService() {
       if (root != null) {
         val pkg = root.packageName?.toString().orEmpty()
         if (pkg.contains("spotify", ignoreCase = true) || pkg.contains("youtube", ignoreCase = true)) {
-          val (playNode, alreadyPlaying) = findPlayNode(root)
+          val (playNode, alreadyPlaying) = findPlayNode(root, allowFirstPopularTrack = attempt >= 4)
           if (alreadyPlaying) return true
           if (playNode != null) {
             val clicked = playNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)

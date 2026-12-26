@@ -265,20 +265,12 @@ class DeviceExecutor(private val context: Context) {
           "com.google.android.youtube" -> "YouTube"
           else -> "your music player"
         }
-        // Verify playback started cleanly (do NOT trust audio.isMusicActive alone since Mr. Handy's own TTS
-        // uses USAGE_MEDIA and would trick us into thinking Spotify already started playing!).
+        // Tap the requested artist/track's Play button (or #1 Popular track) directly in Spotify's UI.
+        // NEVER fall back to KEYCODE_MEDIA_PLAY here — that resumes whatever unrelated song was previously paused!
         Thread {
           try {
-            Thread.sleep(1100)
-            val svc = HandyAccessibilityService.instance
-            val tapped = svc?.tapSpotifyPlayIfVisible(cleanQuery) == true
-            if (!tapped) {
-              Thread.sleep(900)
-              val audio = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-              if (!audio.isMusicActive) {
-                controlMediaPlayback("play")
-              }
-            }
+            Thread.sleep(1150)
+            HandyAccessibilityService.instance?.tapSpotifyPlayIfVisible(cleanQuery)
           } catch (_: Exception) {}
         }.start()
         return true to "Playing \"$cleanQuery\" on $appLabel."

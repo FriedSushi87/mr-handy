@@ -63,6 +63,24 @@
       this.emote = null; // { kind: 'spin'|'bow'|'wave', startMs, durationMs }
       this.lastEmoteIdx = -1;
       this.workerSprites = [];
+      // Alive eye-tracking, natural blinking, spring drag tilt, idle habits & plasma sparks
+      this.lookTargetX = 0;
+      this.lookTargetY = 0;
+      this.lookX = 0;
+      this.lookY = 0;
+      this.dragTiltTarget = 0;
+      this.dragTilt = 0;
+      this.dragBoost = 0;
+      this.blinkTimers = [2600, 4100, 5300]; // staggered next blink timestamps (ms)
+      this.blinkStarts = [0, 0, 0];
+      this.nextIdleHabitAt = performance.now() + 26000;
+      this.idleHabit = null; // { kind: 'glance'|'polish'|'hiccup', startMs, durationMs }
+      this.sparks = Array.from({ length: 6 }, (_, i) => ({
+        x: (i - 2.5) * 4,
+        y: 56 + i * 8,
+        vy: 0.7 + (i % 3) * 0.35,
+        life: i / 6,
+      }));
       this.cur = {
         c1: [...PALETTES.idle.c1],
         c2: [...PALETTES.idle.c2],
@@ -99,6 +117,19 @@
 
     setAudioLevel(level) {
       this.targetAudio = Math.max(0, Math.min(1, Number(level) || 0));
+    }
+
+    setLookTarget(nx, ny) {
+      this.lookTargetX = Math.max(-1, Math.min(1, Number(nx) || 0));
+      this.lookTargetY = Math.max(-1, Math.min(1, Number(ny) || 0));
+    }
+
+    setDragVelocity(vx, vy) {
+      const clampedVx = Math.max(-28, Math.min(28, Number(vx) || 0));
+      const clampedVy = Math.max(-28, Math.min(28, Number(vy) || 0));
+      this.dragTiltTarget = Math.max(-0.28, Math.min(0.28, clampedVx * 0.015));
+      const mag = Math.hypot(clampedVx, clampedVy);
+      if (mag > 1) this.dragBoost = Math.min(1, mag / 16);
     }
 
     /**
@@ -215,6 +246,9 @@
           this.smoothAudio < 0.02 &&
           this.targetAudio < 0.02 &&
           !this.emote &&
+          !this.idleHabit &&
+          Math.abs(this.dragTilt) < 0.008 &&
+          this.dragBoost < 0.02 &&
           (!this.workerSprites || this.workerSprites.length === 0);
 
         // Throttle calm idle to ~30fps to reduce desktop GPU usage
@@ -239,6 +273,49 @@
 
       const rate = Math.min(1, (this.targetAudio > this.smoothAudio ? 0.34 : 0.14) * dtFrames);
       this.smoothAudio = lerp(this.smoothAudio, this.targetAudio, rate);
+
+      // Smooth cursor eye-tracking & spring drag-tilt recovery
+      const lookStep = Math.min(1, 0.16 * dtFrames);
+      this.lookX = lerp(this.lookX, this.lookTargetX, lookStep);
+      this.lookY = lerp(this.lookY, this.lookTargetY, lookStep);
+      this.dragTilt = lerp(this.dragTilt, this.dragTiltTarget, Math.min(1, 0.22 * dtFrames));
+      this.dragTiltTarget = lerp(this.dragTiltTarget, 0, Math.min(1, 0.14 * dtFrames));
+      this.dragBoost = lerp(this.dragBoost, 0, Math.min(1, 0.12 * dtFrames));
+
+      // Natural asynchronous eye blinks + occasional polite idle butler habits
+      const nowMs = performance.now();
+      for (let i = 0; i < 3; i++) {
+        if (nowMs >= this.blinkTimers[i]) {
+          this.blinkStarts[i] = nowMs;
+          this.blinkTimers[i] = nowMs + 2800 + Math.random() * 4400;
+        }
+      }
+      if (this.idleHabit && nowMs - this.idleHabit.startMs >= this.idleHabit.durationMs) {
+        this.idleHabit = null;
+      }
+      if (
+        !this.idleHabit &&
+        !this.emote &&
+        (this.state === 'idle' || this.state === 'offline') &&
+        nowMs >= this.nextIdleHabitAt
+      ) {
+        const habits = ['glance', 'polish', 'hiccup'];
+        const chosen = habits[Math.floor(Math.random() * habits.length)];
+        this.idleHabit = { kind: chosen, startMs: nowMs, durationMs: chosen === 'hiccup' ? 950 : 1850 };
+        this.nextIdleHabitAt = nowMs + 26000 + Math.random() * 22000;
+      }
+
+      // Advance plasma thruster spark particles
+      for (const sp of this.sparks) {
+        sp.life += (0.025 + this.smoothAudio * 0.03 + this.dragBoost * 0.03) * dtFrames;
+        sp.y += (sp.vy + this.smoothAudio * 1.4 + this.dragBoost * 1.5) * dtFrames;
+        if (sp.life >= 1) {
+          sp.life = 0;
+          sp.x = (Math.random() - 0.5) * 16;
+          sp.y = 54 + Math.random() * 8;
+          sp.vy = 0.65 + Math.random() * 0.85;
+        }
+      }
 
       const speed =
         this.state === 'thinking' ||
@@ -294,8 +371,25 @@
         }
       }
 
-      const bob = Math.sin(this.time * 1.45) * 4.5 + this.smoothAudio * -4 + emoteOffsetY;
-      const sway = Math.sin(this.time * 0.9) * 0.03 + emoteRot;
+      let habitOffsetY = 0;
+      let habitRot = 0;
+      let habitLookX = 0;
+      let habitPolish = 0;
+      if (this.idleHabit && !emote) {
+        const ht = Math.min(1, (performance.now() - this.idleHabit.startMs) / this.idleHabit.durationMs);
+        if (this.idleHabit.kind === 'glance') {
+          habitLookX = Math.sin(ht * Math.PI * 2) * 0.85;
+        } else if (this.idleHabit.kind === 'polish') {
+          habitPolish = Math.sin(ht * Math.PI);
+          habitRot = -habitPolish * 0.06;
+        } else if (this.idleHabit.kind === 'hiccup') {
+          habitOffsetY = ht < 0.35 ? Math.sin((ht / 0.35) * Math.PI) * 7 : -Math.sin(((ht - 0.35) / 0.65) * Math.PI) * 9;
+          habitRot = Math.sin(ht * Math.PI * 3) * 0.07;
+        }
+      }
+
+      const bob = Math.sin(this.time * 1.45) * 4.5 + this.smoothAudio * -4 + emoteOffsetY + habitOffsetY;
+      const sway = Math.sin(this.time * 0.9) * 0.03 + emoteRot + this.dragTilt + habitRot;
 
       ctx.save();
       ctx.scale(scale, scale);
@@ -381,9 +475,9 @@
         ctx.restore();
       }
 
-      // 2. Animated Plasma Hover Thruster Flame
+      // 2. Animated Plasma Hover Thruster Flame + Rising Ember Sparks
       const flicker = Math.sin(this.time * 9.5) * 4 + Math.cos(this.time * 15) * 2.5;
-      const emoteJet = emote ? 16 : 0;
+      const emoteJet = (emote ? 16 : 0) + this.dragBoost * 18;
       const flameLen = 36 + energy * 24 + busy * 10 + emoteJet + flicker;
       const flameGrad = ctx.createLinearGradient(0, 52, 0, 52 + flameLen);
       flameGrad.addColorStop(0, '#ffffff');
@@ -405,6 +499,15 @@
       ctx.quadraticCurveTo(0, 52 + flameLen * 0.65, 5.5, 52);
       ctx.closePath();
       ctx.fill();
+
+      // Subtle thruster plasma sparks
+      for (const sp of this.sparks) {
+        const a = Math.max(0, (1 - sp.life) * (0.45 + energy * 0.4 + this.dragBoost * 0.4));
+        ctx.fillStyle = this.state === 'listening' ? `rgba(88, 255, 200, ${a})` : `rgba(255, 212, 118, ${a})`;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y + flameLen * 0.25, Math.max(0.8, 2.2 * (1 - sp.life)), 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       // Thruster Nozzle
       ctx.fillStyle = '#334154';
@@ -488,10 +591,11 @@
       ctx.arc(lx3 - 7, ly3 - 2, 5.4, 0, Math.PI * 2);
       ctx.fill();
 
-      // Right Arm (Precision Articulated Pincer Claw)
+      // Right Arm (Precision Articulated Pincer Claw — raises to polish dome during idle habit!)
       const rx1 = 32, ry1 = 28;
-      const rx2 = 58, ry2 = 50 - armWave2 * 0.4;
-      const rx3 = 72, ry3 = 22 + armWave2 * 0.8 - emoteArmBoost;
+      const polishSweep = habitPolish > 0 ? Math.sin(this.time * 8) * 9 * habitPolish : 0;
+      const rx2 = 58 - habitPolish * 14, ry2 = 50 - armWave2 * 0.4 - habitPolish * 36;
+      const rx3 = 72 - habitPolish * 58 + polishSweep, ry3 = 22 + armWave2 * 0.8 - emoteArmBoost - habitPolish * 54;
       drawSegment(rx1, ry1, rx2, ry2, 6.5);
       drawSegment(rx2, ry2, rx3, ry3, 5.5);
       drawJoint(rx1, ry1, 6);
@@ -542,6 +646,19 @@
       ctx.fill();
       ctx.stroke();
 
+      // Subtle brushed-chrome theme rim light + 5 collar rivets
+      ctx.strokeStyle = rgba(this.cur.c3, 0.34 + energy * 0.25);
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, 2, bodyR - 2, -Math.PI * 0.82, -Math.PI * 0.12);
+      ctx.stroke();
+      ctx.fillStyle = '#a8bdd0';
+      for (const rvx of [-31, -16, 0, 16, 31]) {
+        ctx.beginPath();
+        ctx.arc(rvx, 26.5, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
       // Glowing Chest Voice Equalizer
       ctx.save();
       ctx.fillStyle = '#111926';
@@ -572,8 +689,9 @@
       ctx.ellipse(-16, -21, 14, 7, -0.45, 0, Math.PI * 2);
       ctx.fill();
 
-      // 5. Three Optical Camera Eye Stalks
-      const drawEyeStalk = (baseX, baseY, headX, headY, headR, isCenter) => {
+      // 5. Three Optical Camera Eye Stalks (with cursor-tracking iris + natural async blinking)
+      const nowBlinkMs = performance.now();
+      const drawEyeStalk = (baseX, baseY, headX, headY, headR, isCenter, eyeIdx) => {
         ctx.strokeStyle = '#121a26';
         ctx.lineWidth = 8;
         ctx.lineCap = 'round';
@@ -602,35 +720,52 @@
         ctx.arc(headX, headY, headR * 0.68, 0, Math.PI * 2);
         ctx.fill();
 
-        if (isCenter && winkCenter) {
+        const blinkAge = nowBlinkMs - (this.blinkStarts[eyeIdx] || 0);
+        const isBlinking = blinkAge >= 0 && blinkAge < 135;
+        if ((isCenter && winkCenter) || isBlinking) {
           ctx.strokeStyle = rgba(this.cur.c3, 0.98);
-          ctx.lineWidth = 2.8;
+          ctx.lineWidth = 2.6;
           ctx.beginPath();
-          ctx.arc(headX, headY + 2, headR * 0.42, Math.PI * 1.15, Math.PI * 1.85);
+          if (isCenter && winkCenter) {
+            ctx.arc(headX, headY + 2, headR * 0.42, Math.PI * 1.15, Math.PI * 1.85);
+          } else {
+            ctx.moveTo(headX - headR * 0.42, headY);
+            ctx.lineTo(headX + headR * 0.42, headY);
+          }
           ctx.stroke();
           return;
         }
 
-        const irisR = headR * (0.46 + energy * 0.14);
-        const irisGrad = ctx.createRadialGradient(headX, headY, 1, headX, headY, irisR);
+        const scanOffset = this.state === 'searching' || this.state === 'thinking'
+          ? Math.sin(this.time * 2.6) * headR * 0.24
+          : 0;
+        const maxShift = headR * 0.22;
+        const gx = Math.max(-maxShift, Math.min(maxShift, (this.lookX + habitLookX) * maxShift + scanOffset));
+        const gy = Math.max(-maxShift, Math.min(maxShift, this.lookY * maxShift));
+        const ix = headX + gx;
+        const iy = headY + gy;
+
+        const stateScale = this.state === 'thinking' ? 0.86 : this.state === 'listening' || this.state === 'error' ? 1.12 : 1.0;
+        const irisR = headR * (0.44 + energy * 0.13) * stateScale;
+        const irisGrad = ctx.createRadialGradient(ix, iy, 1, ix, iy, irisR);
         irisGrad.addColorStop(0, '#ffffff');
         irisGrad.addColorStop(0.45, rgba(this.cur.c3, 0.98));
         irisGrad.addColorStop(1, rgba(this.cur.c1, 0.9));
         ctx.fillStyle = irisGrad;
         ctx.beginPath();
-        ctx.arc(headX, headY, irisR, 0, Math.PI * 2);
+        ctx.arc(ix, iy, irisR, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = 'rgba(255,255,255,0.9)';
+        ctx.fillStyle = 'rgba(255,255,255,0.92)';
         ctx.beginPath();
-        ctx.arc(headX - irisR * 0.32, headY - irisR * 0.32, isCenter ? 2.5 : 1.9, 0, Math.PI * 2);
+        ctx.arc(ix - irisR * 0.32, iy - irisR * 0.32, isCenter ? 2.5 : 1.9, 0, Math.PI * 2);
         ctx.fill();
       };
 
       const eyeBob = Math.sin(this.time * 1.8) * 1.5;
-      drawEyeStalk(-24, -34, -44, -56 + eyeBob, 14, false);
-      drawEyeStalk(24, -34, 44, -56 - eyeBob, 14, false);
-      drawEyeStalk(0, -40, 0, -68 + eyeBob * 0.6, 17, true);
+      drawEyeStalk(-24, -34, -44, -56 + eyeBob, 14, false, 0);
+      drawEyeStalk(24, -34, 44, -56 - eyeBob, 14, false, 1);
+      drawEyeStalk(0, -40, 0, -68 + eyeBob * 0.6, 17, true, 2);
 
       if (emote && (emote.kind === 'spin' || emote.kind === 'wave')) {
         const alpha = Math.sin(emote.t * Math.PI);

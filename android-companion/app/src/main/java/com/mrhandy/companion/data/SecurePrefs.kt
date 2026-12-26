@@ -83,6 +83,11 @@ class SecurePrefs(context: Context) {
     prefs.edit().putString("sec_bridge_token", encryptSecret(token.trim())).apply()
   }
 
+  fun getRemoteMcpToken(): String = decryptSecret(prefs.getString("sec_remote_mcp_token", ""))
+  fun setRemoteMcpToken(token: String) {
+    prefs.edit().putString("sec_remote_mcp_token", encryptSecret(token.trim())).apply()
+  }
+
   fun loadConfig(): CompanionConfig {
     val rawGemModel = prefs.getString("gemini_model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
     // Auto-migrate deprecated gemini-2.5-flash to gemini-3.5-flash-lite
@@ -104,6 +109,7 @@ class SecurePrefs(context: Context) {
       bridgeUrl = prefs.getString("bridge_url", "") ?: "",
       bridgeLanUrl = prefs.getString("bridge_lan_url", "") ?: "",
       bridgeDeviceId = prefs.getString("bridge_device_id", "") ?: "",
+      remoteMcpUrl = prefs.getString("remote_mcp_url", "") ?: "",
       voiceMode = VoiceOutputMode.fromId(prefs.getString("voice_mode", "native")),
       preferredTtsVoice = prefs.getString("preferred_tts_voice", "") ?: "",
       offlineVoicePackId = prefs.getString("offline_voice_pack_id", "piper-alan") ?: "piper-alan",
@@ -128,7 +134,8 @@ class SecurePrefs(context: Context) {
       onboardingDismissed = prefs.getBoolean("onboarding_dismissed", false),
       hasGeminiKey = getGeminiApiKey().isNotBlank(),
       hasOpenRouterKey = getOpenRouterApiKey().isNotBlank(),
-      hasBridgeToken = getBridgeToken().isNotBlank()
+      hasBridgeToken = getBridgeToken().isNotBlank(),
+      hasRemoteMcpToken = getRemoteMcpToken().isNotBlank()
     )
   }
 
@@ -147,6 +154,7 @@ class SecurePrefs(context: Context) {
       .putString("bridge_url", cfg.bridgeUrl.trim().trimEnd('/'))
       .putString("bridge_lan_url", cfg.bridgeLanUrl.trim().trimEnd('/'))
       .putString("bridge_device_id", cfg.bridgeDeviceId.trim())
+      .putString("remote_mcp_url", cfg.remoteMcpUrl.trim())
       .putString("voice_mode", cfg.voiceMode.id)
       .putString("preferred_tts_voice", cfg.preferredTtsVoice.trim())
       .putString("offline_voice_pack_id", cfg.offlineVoicePackId.trim().ifBlank { "piper-alan" })

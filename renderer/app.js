@@ -189,11 +189,27 @@
   const piperProgressWrap = document.getElementById('piper-progress-wrap');
   const piperProgressFill = document.getElementById('piper-progress-fill');
   const mcpServersList = document.getElementById('mcp-servers-list');
+  const mcpPresetGallery = document.getElementById('mcp-preset-gallery');
+  const mcpGalleryCats = document.getElementById('mcp-gallery-cats');
+  const mcpDetectedSummary = document.getElementById('mcp-detected-summary');
+  const mcpSetupGuideBox = document.getElementById('mcp-setup-guide-box');
   const inputMcpName = document.getElementById('input-mcp-name');
+  const selectMcpTransport = document.getElementById('select-mcp-transport');
+  const mcpStdioCmdWrap = document.getElementById('mcp-stdio-cmd-wrap');
+  const mcpStdioArgsWrap = document.getElementById('mcp-stdio-args-wrap');
+  const mcpHttpUrlWrap = document.getElementById('mcp-http-url-wrap');
+  const mcpHttpTokenWrap = document.getElementById('mcp-http-token-wrap');
   const inputMcpCmd = document.getElementById('input-mcp-cmd');
   const inputMcpArgs = document.getElementById('input-mcp-args');
+  const inputMcpUrl = document.getElementById('input-mcp-url');
+  const inputMcpBearer = document.getElementById('input-mcp-bearer');
+  const mcpEnvFieldsWrap = document.getElementById('mcp-env-fields');
+  const inputMcpEnv = document.getElementById('input-mcp-env');
+  const checkMcpReadOnly = document.getElementById('check-mcp-readonly');
   const btnAddMcp = document.getElementById('btn-add-mcp');
+  const btnMcpScan = document.getElementById('btn-mcp-scan');
   const btnMcpReconnect = document.getElementById('btn-mcp-reconnect');
+  const btnGuideOpenMcp = document.getElementById('btn-guide-open-mcp');
   const mcpFeedback = document.getElementById('mcp-feedback');
   const statusAndroid = document.getElementById('status-android');
   const detailAndroid = document.getElementById('detail-android');
@@ -657,6 +673,9 @@
       const dy = e.screenY - lastY;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
       if (moved) {
+        if (el === orbWrapper && typeof orb.setDragVelocity === 'function') {
+          orb.setDragVelocity(dx, dy);
+        }
         accumDx += dx;
         accumDy += dy;
         lastX = e.screenX;
@@ -766,6 +785,8 @@
       if (dx * dx + dy * dy <= radius * radius) return true;
     }
     const controls = orbStage?.querySelector('.orb-controls');
+    const quickMenu = document.getElementById('orb-quick-menu');
+    if (hitRect(quickMenu, 6)) return true;
     if (hitRect(controls, 6)) return true;
     if (hitRect(orbBadge, 4)) return true;
     if (hitRect(orbStatusPill, 3)) return true;
@@ -776,9 +797,17 @@
 
   window.addEventListener('mousemove', (e) => {
     if (currentView !== 'orb') return;
+    // Track mouse cursor subtly with Mr. Handy's 3 optical eyes!
+    if (orbWrapper && typeof orb.setLookTarget === 'function') {
+      const r = orbWrapper.getBoundingClientRect();
+      const nx = (e.clientX - (r.left + r.width / 2)) / Math.max(60, r.width * 0.75);
+      const ny = (e.clientY - (r.top + r.height / 2)) / Math.max(60, r.height * 0.75);
+      orb.setLookTarget(nx, ny);
+    }
     setOrbClickThrough(!isPointOverVisibleOrbUi(e.clientX, e.clientY));
   });
   document.addEventListener('mouseleave', () => {
+    if (typeof orb.setLookTarget === 'function') orb.setLookTarget(0, 0);
     if (currentView === 'orb' && !orbWindowDragging) setOrbClickThrough(true);
   });
   window.addEventListener('dragenter', () => {
@@ -802,11 +831,63 @@
     },
   });
 
-  // Right-click Mr. Handy anywhere to trigger one of 3 fun interactive butler animations right in place!
+  // Right-click Mr. Handy opens the 1-Click Quick-Switcher popover (includes Mode, Voice, Eye, Spotlight & Butler Emote!)
+  const orbQuickMenu = document.getElementById('orb-quick-menu');
+  const qmModeVal = document.getElementById('qm-mode-val');
+  const qmVoiceVal = document.getElementById('qm-voice-val');
+  const qmEyeVal = document.getElementById('qm-eye-val');
+
+  function closeOrbQuickMenu() {
+    if (!orbQuickMenu) return;
+    orbQuickMenu.classList.add('hidden');
+    orbStage?.classList.remove('controls-pinned');
+  }
+
+  function openOrbQuickMenu() {
+    if (!orbQuickMenu) return;
+    if (qmModeVal) {
+      qmModeVal.textContent = settings.mode === 'gemini-live' ? 'Gemini' : settings.mode === 'external-api' ? 'External' : 'Local $0';
+    }
+    if (qmVoiceVal) {
+      qmVoiceVal.textContent = settings.voiceInputMode === 'handsfree' ? 'AUTO' : 'PTT';
+    }
+    if (qmEyeVal) {
+      qmEyeVal.textContent = continuousEye ? 'On' : 'Off';
+    }
+    orbQuickMenu.classList.remove('hidden');
+    orbStage?.classList.add('controls-pinned');
+    setOrbClickThrough(false);
+  }
+
+  orbQuickMenu?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-qm]');
+    if (!btn) return;
+    e.stopPropagation();
+    const act = btn.getAttribute('data-qm');
+    closeOrbQuickMenu();
+    if (act === 'mode') void toggleMode();
+    else if (act === 'voice') void toggleVoiceInputMode();
+    else if (act === 'eye') void toggleContinuousEye();
+    else if (act === 'spotlight') openCommandPalette();
+    else if (act === 'workshop') void aura.warRoomOpen();
+    else if (act === 'emote') playFunButlerEmote({ withChime: true, showQuip: true });
+    else if (act === 'settings') void openWizard('connections');
+  });
+
+  window.addEventListener('mousedown', (e) => {
+    if (orbQuickMenu && !orbQuickMenu.classList.contains('hidden') && !orbQuickMenu.contains(e.target)) {
+      closeOrbQuickMenu();
+    }
+  });
+
   orbWrapper.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    playFunButlerEmote({ withChime: true, showQuip: true });
+    if (orbQuickMenu && !orbQuickMenu.classList.contains('hidden')) {
+      closeOrbQuickMenu();
+    } else {
+      openOrbQuickMenu();
+    }
   });
 
   document.querySelectorAll('.drag-handle').forEach((handle) => attachWindowDrag(handle));
@@ -1138,13 +1219,33 @@
       meta.textContent = source || (role === 'assistant' ? 'Mr. Handy' : '');
       headRow.appendChild(meta);
       if (role === 'assistant' && text) {
+        const actWrap = document.createElement('div');
+        actWrap.className = 'msg-actions-row';
+        const speakBtn = document.createElement('button');
+        speakBtn.type = 'button';
+        speakBtn.className = 'msg-speak-btn';
+        speakBtn.textContent = 'Speak';
+        speakBtn.title = 'Read this reply aloud';
+        speakBtn.addEventListener('click', () => {
+          if (audio.isSpeakingOutput()) {
+            stopSpeechNow();
+          } else {
+            orb.setState('speaking');
+            setSpeakingButtons(true);
+            speakOfflineWithUi(text, () => {
+              orb.setState('idle');
+              setSpeakingButtons(false);
+            });
+          }
+        });
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'msg-copy-btn';
-        copyBtn.textContent = '📋 Copy';
+        copyBtn.textContent = 'Copy';
         copyBtn.title = 'Copy reply';
         copyBtn.dataset.copyText = text;
-        headRow.appendChild(copyBtn);
+        actWrap.append(speakBtn, copyBtn);
+        headRow.appendChild(actWrap);
       }
       el.appendChild(headRow);
     }
@@ -3538,8 +3639,97 @@
       opt.textContent = m.label || m.id;
       selectExtFetchedModel.appendChild(opt);
     }
+    populateRoleModelDatalists(cachedExternalModels);
     return filtered.length;
   }
+
+  const CURATED_ROLE_MODELS = {
+    fast: [
+      'openrouter/free',
+      'google/gemini-3.5-flash-lite',
+      'google/gemini-3.8-flash',
+      'openai/gpt-4o-mini',
+      'anthropic/claude-3.5-haiku',
+      'deepseek/deepseek-chat-v3-0324',
+      'openrouter/auto',
+    ],
+    smart: [
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-4.1',
+      'openai/gpt-5',
+      'google/gemini-2.5-pro',
+      'deepseek/deepseek-r1',
+      'openrouter/auto',
+    ],
+    desktop: [
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-5',
+      'openai/gpt-4.1',
+      'google/gemini-3.8-flash',
+    ],
+    vision: [
+      'google/gemini-3.8-flash',
+      'openai/gpt-4o-mini',
+      'openai/gpt-4.1',
+      'anthropic/claude-sonnet-4',
+    ],
+    search: [
+      'perplexity/sonar',
+      'perplexity/sonar-pro',
+      'google/gemini-3.8-flash:online',
+      'openai/gpt-4o-mini:online',
+      'openrouter/auto',
+    ],
+    image: [
+      'openai/gpt-image-1',
+      'google/gemini-3.5-flash-image',
+      'black-forest-labs/flux-1.1-pro',
+      'dall-e-3',
+    ],
+  };
+
+  function populateRoleModelDatalists(fetched = []) {
+    const fill = (id, list) => {
+      const dl = document.getElementById(id);
+      if (!dl) return;
+      dl.innerHTML = '';
+      const seen = new Set();
+      for (const item of list) {
+        const val = typeof item === 'string' ? item : item?.id;
+        if (!val || seen.has(val)) continue;
+        seen.add(val);
+        const opt = document.createElement('option');
+        opt.value = val;
+        if (typeof item === 'object' && item?.label) opt.label = item.label;
+        dl.appendChild(opt);
+      }
+    };
+    const arr = Array.isArray(fetched) ? fetched : [];
+    fill('dl-ext-fast', [...CURATED_ROLE_MODELS.fast, ...arr.filter((m) => m.isFree || (m.promptPerM !== null && m.promptPerM <= 1)).slice(0, 40)]);
+    fill('dl-ext-smart', [...CURATED_ROLE_MODELS.smart, ...arr.slice(0, 50)]);
+    fill('dl-ext-desktop', [...CURATED_ROLE_MODELS.desktop, ...arr.filter((m) => m.supportsTools && m.supportsVision).slice(0, 35)]);
+    fill('dl-ext-vision', [...CURATED_ROLE_MODELS.vision, ...arr.filter((m) => m.supportsVision).slice(0, 35)]);
+    fill('dl-ext-search', [...CURATED_ROLE_MODELS.search, ...arr.filter((m) => /sonar|perplexity|search|online/i.test(m.id || '')).slice(0, 25)]);
+    fill('dl-ext-image', [...CURATED_ROLE_MODELS.image, ...arr.filter((m) => /image|flux|dall-e|imagen|banana/i.test(m.id || '')).slice(0, 25)]);
+  }
+  populateRoleModelDatalists([]);
+
+  [
+    ['btn-set-ext-desktop', inputExtDesktopModel, 'Desktop / MCP'],
+    ['btn-set-ext-vision', inputExtVisionModel, 'Vision'],
+    ['btn-set-ext-search', inputExtSearchModel, 'Web Search'],
+    ['btn-set-ext-image', inputExtImageModel, 'Image Gen'],
+  ].forEach(([btnId, targetInput, label]) => {
+    document.getElementById(btnId)?.addEventListener('click', () => {
+      const val = selectExtFetchedModel?.value;
+      if (!val || !targetInput) return;
+      targetInput.value = val;
+      if (extFetchFeedback) {
+        extFetchFeedback.className = 'feedback-line ok';
+        extFetchFeedback.textContent = `${label} model set to: ${val}`;
+      }
+    });
+  });
 
   btnAiRecommendModels?.addEventListener('click', async () => {
     btnAiRecommendModels.textContent = 'Analyzing…';
@@ -3946,6 +4136,133 @@
 
   // ==================== EXTERNAL MCP SERVER HUB UI ====================
   let cachedMcpStatuses = [];
+  let cachedMcpPresets = [];
+  let activeMcpCat = 'all';
+  let selectedMcpPreset = null;
+
+  function syncMcpTransportVisibility() {
+    const isHttp = (selectMcpTransport?.value || 'stdio') === 'http';
+    mcpStdioCmdWrap?.classList.toggle('hidden', isHttp);
+    mcpStdioArgsWrap?.classList.toggle('hidden', isHttp);
+    mcpHttpUrlWrap?.classList.toggle('hidden', !isHttp);
+    mcpHttpTokenWrap?.classList.toggle('hidden', !isHttp);
+  }
+  selectMcpTransport?.addEventListener('change', syncMcpTransportVisibility);
+
+  function showMcpSetupGuide(title, text) {
+    if (!mcpSetupGuideBox) return;
+    if (!text) {
+      mcpSetupGuideBox.classList.add('hidden');
+      mcpSetupGuideBox.innerHTML = '';
+      return;
+    }
+    mcpSetupGuideBox.classList.remove('hidden');
+    mcpSetupGuideBox.textContent = '';
+    const strong = document.createElement('strong');
+    strong.textContent = `How to enable MCP in ${title}: `;
+    const span = document.createElement('span');
+    span.textContent = text;
+    mcpSetupGuideBox.append(strong, span);
+  }
+
+  function applyMcpPresetToForm(preset) {
+    selectedMcpPreset = preset;
+    if (inputMcpName) inputMcpName.value = preset.name || '';
+    if (selectMcpTransport) selectMcpTransport.value = preset.transport || 'stdio';
+    syncMcpTransportVisibility();
+    if (inputMcpCmd) inputMcpCmd.value = preset.command || '';
+    if (inputMcpArgs) {
+      inputMcpArgs.value = (preset.args || [])
+        .map((a) => (/\s/.test(a) ? `"${a}"` : a))
+        .join(' ');
+    }
+    if (inputMcpUrl) inputMcpUrl.value = preset.url || '';
+    if (inputMcpBearer) {
+      inputMcpBearer.value = '';
+      inputMcpBearer.placeholder = preset.bearerPlaceholder || 'Bearer / Access Token';
+    }
+    if (mcpEnvFieldsWrap) {
+      mcpEnvFieldsWrap.innerHTML = '';
+      for (const f of preset.envFields || []) {
+        const lbl = document.createElement('label');
+        const sp = document.createElement('span');
+        sp.textContent = `${f.label} (${f.key})`;
+        const inp = document.createElement('input');
+        inp.type = f.secret ? 'password' : 'text';
+        inp.dataset.mcpEnvKey = f.key;
+        inp.placeholder = f.placeholder || '';
+        inp.value = f.defaultValue || '';
+        lbl.append(sp, inp);
+        mcpEnvFieldsWrap.appendChild(lbl);
+      }
+    }
+    showMcpSetupGuide(preset.name, preset.setupSteps || '');
+    renderMcpPresetGallery();
+    inputMcpName?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function renderMcpPresetGallery() {
+    if (!mcpPresetGallery) return;
+    const configured = Array.isArray(settings.mcpServers) ? settings.mcpServers : [];
+    const addedPresetIds = new Set(configured.map((s) => s.presetId).filter(Boolean));
+    const filtered = (cachedMcpPresets || []).filter(
+      (p) => activeMcpCat === 'all' || p.category === activeMcpCat
+    );
+    mcpPresetGallery.innerHTML = '';
+    for (const preset of filtered) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'mcp-preset-card' + (selectedMcpPreset?.id === preset.id ? ' selected' : '');
+
+      const head = document.createElement('div');
+      head.className = 'mcp-preset-head';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'mcp-preset-name';
+      nameEl.textContent = preset.name;
+      const tag = document.createElement('span');
+      if (addedPresetIds.has(preset.id)) {
+        tag.className = 'mcp-preset-tag added';
+        tag.textContent = 'Added ✓';
+      } else if (preset.detectedInstalled) {
+        tag.className = 'mcp-preset-tag detected';
+        tag.textContent = 'Detected ✓';
+      } else {
+        tag.className = 'mcp-preset-tag';
+        tag.textContent = preset.transport === 'http' ? 'HTTP' : 'Stdio';
+      }
+      head.append(nameEl, tag);
+
+      const desc = document.createElement('div');
+      desc.className = 'mcp-preset-desc';
+      desc.textContent = preset.tagline;
+
+      card.append(head, desc);
+      card.addEventListener('click', () => applyMcpPresetToForm(preset));
+      mcpPresetGallery.appendChild(card);
+    }
+
+    if (mcpDetectedSummary) {
+      const detected = (cachedMcpPresets || []).filter((p) => p.detectedInstalled);
+      if (detected.length) {
+        mcpDetectedSummary.textContent = `Detected on this PC: ${detected.map((p) => p.name).join(', ')} — click any card below to enable swift MCP control!`;
+      } else {
+        mcpDetectedSummary.textContent = 'Click any app preset below for 1-click setup + exact in-app MCP toggle instructions.';
+      }
+    }
+  }
+
+  mcpGalleryCats?.querySelectorAll('[data-mcp-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeMcpCat = btn.getAttribute('data-mcp-cat') || 'all';
+      mcpGalleryCats.querySelectorAll('[data-mcp-cat]').forEach((b) => b.classList.toggle('active', b === btn));
+      renderMcpPresetGallery();
+    });
+  });
+
+  btnGuideOpenMcp?.addEventListener('click', () => {
+    setWizardTab('connections');
+    mcpPresetGallery?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
 
   function renderMcpServersList() {
     if (!mcpServersList) return;
@@ -3955,7 +4272,7 @@
 
     if (!configured.length) {
       mcpServersList.innerHTML =
-        '<div class="helper-text">No external MCP servers attached yet — add Obsidian, GitHub, Filesystem, or any Stdio MCP server below.</div>';
+        '<div class="helper-text">No MCP app servers attached yet — pick a preset above (Spotify, PhotoCraft, VectorCraft, Blender, Figma, etc.) or enter a custom Stdio/HTTP server below.</div>';
       return;
     }
 
@@ -3968,13 +4285,16 @@
       meta.className = 'routine-meta';
       const nameEl = document.createElement('div');
       nameEl.className = 'routine-name';
-      nameEl.textContent = `${srv.name} (${srv.command})`;
+      const modeTag = srv.transport === 'http' ? 'HTTP' : srv.command || 'Stdio';
+      nameEl.textContent = `${srv.name} (${modeTag})${srv.readOnly ? ' • Read-Only' : ''}`;
       const detailEl = document.createElement('div');
       detailEl.className = 'routine-steps';
       if (st?.connected) {
-        detailEl.textContent = `✓ Connected • ${st.toolCount || 0} tools exposed`;
-      } else if (st?.error) {
-        detailEl.textContent = `⚠ ${st.error}`;
+        detailEl.textContent = `✓ Connected • ${st.toolCount || 0} tools ready`;
+      } else if (st?.lastError || st?.error) {
+        detailEl.textContent = `⚠ ${st.lastError || st.error}`;
+      } else if (srv.transport === 'http') {
+        detailEl.textContent = srv.url || 'Remote HTTP MCP';
       } else {
         detailEl.textContent = `${srv.command} ${(srv.args || []).join(' ')}`.trim();
       }
@@ -3985,6 +4305,30 @@
       const badge = document.createElement('span');
       badge.className = st?.connected ? 'badge ok' : srv.enabled === false ? 'badge pending' : 'badge warn';
       badge.textContent = st?.connected ? `${st.toolCount || 0} tools` : srv.enabled === false ? 'Paused' : 'Offline';
+
+      const presetMatch = (cachedMcpPresets || []).find((p) => p.id === srv.presetId);
+      const hintText = srv.setupHint || presetMatch?.setupSteps;
+      if (hintText) {
+        const btnHint = document.createElement('button');
+        btnHint.type = 'button';
+        btnHint.className = 'btn-ghost tiny';
+        btnHint.textContent = '?';
+        btnHint.title = 'How to enable MCP inside this app';
+        btnHint.addEventListener('click', () => showMcpSetupGuide(srv.name, hintText));
+        actions.appendChild(btnHint);
+      }
+
+      const btnToggle = document.createElement('button');
+      btnToggle.type = 'button';
+      btnToggle.className = 'btn-ghost tiny';
+      btnToggle.textContent = srv.enabled === false ? 'Resume' : 'Pause';
+      btnToggle.addEventListener('click', async () => {
+        const next = (settings.mcpServers || []).map((x) =>
+          x.id === srv.id ? { ...x, enabled: x.enabled === false } : x
+        );
+        settings = await aura.updateSettings({ mcpServers: next });
+        await refreshMcpServersUi();
+      });
 
       const btnDel = document.createElement('button');
       btnDel.type = 'button';
@@ -3997,13 +4341,13 @@
         await refreshMcpServersUi();
       });
 
-      actions.append(badge, btnDel);
+      actions.append(badge, btnToggle, btnDel);
       row.append(meta, actions);
       mcpServersList.appendChild(row);
     }
   }
 
-  async function refreshMcpServersUi() {
+  async function refreshMcpServersUi(rescanPresets = false) {
     if (typeof aura.listMcpServers === 'function') {
       try {
         cachedMcpStatuses = (await aura.listMcpServers()) || [];
@@ -4011,42 +4355,103 @@
         cachedMcpStatuses = [];
       }
     }
+    if ((rescanPresets || !cachedMcpPresets.length) && typeof aura.listMcpPresets === 'function') {
+      try {
+        cachedMcpPresets = (await aura.listMcpPresets()) || [];
+      } catch {
+        cachedMcpPresets = [];
+      }
+    }
+    renderMcpPresetGallery();
     renderMcpServersList();
   }
 
+  btnMcpScan?.addEventListener('click', async () => {
+    if (btnMcpScan) btnMcpScan.textContent = 'Scanning…';
+    try {
+      await refreshMcpServersUi(true);
+    } finally {
+      if (btnMcpScan) btnMcpScan.textContent = 'Detect Installed Apps';
+    }
+  });
+
   btnAddMcp?.addEventListener('click', async () => {
     const name = (inputMcpName?.value || '').trim();
+    const transport = selectMcpTransport?.value === 'http' ? 'http' : 'stdio';
     const command = (inputMcpCmd?.value || '').trim();
     const rawArgs = (inputMcpArgs?.value || '').trim();
-    if (!name || !command) {
+    const url = (inputMcpUrl?.value || '').trim();
+    const bearerToken = (inputMcpBearer?.value || '').trim();
+    const readOnly = Boolean(checkMcpReadOnly?.checked);
+
+    if (!name || (transport === 'stdio' && !command) || (transport === 'http' && !/^https?:\/\//i.test(url))) {
       if (mcpFeedback) {
         mcpFeedback.className = 'feedback-line err';
-        mcpFeedback.textContent = 'Enter both a Server Name and Command (e.g. npx or uvx).';
+        mcpFeedback.textContent =
+          transport === 'http'
+            ? 'Enter a Server Name and a valid http(s):// MCP Endpoint URL.'
+            : 'Enter both a Server Name and Command (e.g. npx, uvx, or photocraft-cli).';
       }
       return;
     }
-    // Parse args respecting simple quoted paths
+
     const args = [];
     const re = /"([^"]+)"|'([^']+)'|(\S+)/g;
     let m;
     while ((m = re.exec(rawArgs)) !== null) {
       args.push(m[1] || m[2] || m[3]);
     }
-    const next = [
-      ...(Array.isArray(settings.mcpServers) ? settings.mcpServers : []),
-      { id: `mcp-${Date.now()}`, name, command, args, enabled: true },
-    ];
+
+    // Collect dynamic preset env fields + manual KEY=value textarea (encrypted by settingsStore)
+    const env = {};
+    mcpEnvFieldsWrap?.querySelectorAll('input[data-mcp-env-key]').forEach((inp) => {
+      const k = inp.getAttribute('data-mcp-env-key');
+      const v = (inp.value || '').trim();
+      if (k && v) env[k] = v;
+    });
+    for (const line of String(inputMcpEnv?.value || '').split(/\r?\n/)) {
+      const eq = line.indexOf('=');
+      if (eq > 0) {
+        const k = line.slice(0, eq).trim();
+        const v = line.slice(eq + 1).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v) env[k] = v;
+      }
+    }
+
+    const newEntry = {
+      id: selectedMcpPreset?.id ? `mcp-${selectedMcpPreset.id}-${Date.now().toString(36).slice(-4)}` : `mcp-${Date.now()}`,
+      name,
+      transport,
+      command: transport === 'stdio' ? command : '',
+      args: transport === 'stdio' ? args : [],
+      url: transport === 'http' ? url : undefined,
+      bearerToken: transport === 'http' && bearerToken ? bearerToken : undefined,
+      env: Object.keys(env).length ? env : undefined,
+      readOnly,
+      presetId: selectedMcpPreset?.id,
+      setupHint: selectedMcpPreset?.setupSteps,
+      enabled: true,
+    };
+
+    const next = [...(Array.isArray(settings.mcpServers) ? settings.mcpServers : []), newEntry];
     settings = await aura.updateSettings({ mcpServers: next });
     if (inputMcpName) inputMcpName.value = '';
     if (inputMcpCmd) inputMcpCmd.value = '';
     if (inputMcpArgs) inputMcpArgs.value = '';
+    if (inputMcpUrl) inputMcpUrl.value = '';
+    if (inputMcpBearer) inputMcpBearer.value = '';
+    if (inputMcpEnv) inputMcpEnv.value = '';
+    if (mcpEnvFieldsWrap) mcpEnvFieldsWrap.innerHTML = '';
+    if (checkMcpReadOnly) checkMcpReadOnly.checked = false;
+    selectedMcpPreset = null;
     if (mcpFeedback) {
       mcpFeedback.className = 'feedback-line ok';
-      mcpFeedback.textContent = `Added MCP server "${name}" — connecting…`;
+      mcpFeedback.textContent = `Saved "${name}" (secrets encrypted) — connecting…`;
     }
     if (typeof aura.reconnectMcpServers === 'function') {
       cachedMcpStatuses = (await aura.reconnectMcpServers()) || [];
     }
+    renderMcpPresetGallery();
     renderMcpServersList();
   });
 
@@ -5097,8 +5502,21 @@
     cmdSelectedIdx = Math.max(0, Math.min(cmdSelectedIdx, Math.max(0, cmdItems.length - 1)));
     cmdPaletteList.innerHTML = '';
 
+    if (!cmdItems.length && q) {
+      cmdItems.push({
+        label: `Ask Mr. Handy: "${cmdPaletteInput.value.trim()}"`,
+        tag: 'Prompt',
+        run: () => void handleTextSubmit(cmdPaletteInput.value.trim()),
+      });
+    } else if (q && q.length >= 3) {
+      cmdItems.push({
+        label: `Ask Mr. Handy: "${cmdPaletteInput.value.trim()}"`,
+        tag: 'Prompt',
+        run: () => void handleTextSubmit(cmdPaletteInput.value.trim()),
+      });
+    }
     if (!cmdItems.length) {
-      cmdPaletteList.innerHTML = '<div class="helper-text" style="padding:12px">No matching commands.</div>';
+      cmdPaletteList.innerHTML = '<div class="helper-text" style="padding:12px">Type a command or any question for Mr. Handy…</div>';
       return;
     }
     cmdItems.forEach((it, idx) => {
@@ -5176,11 +5594,118 @@
   });
 
   window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !recordingHotkey) {
+    if ((((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.altKey && e.code === 'Space')) && !recordingHotkey) {
       e.preventDefault();
       if (cmdPalette?.classList.contains('hidden')) openCommandPalette();
       else closeCommandPalette();
     }
+  });
+
+  // Up/Down arrow last-prompt recall inside Chat input
+  const sentPromptHistory = [];
+  let promptRecallIdx = -1;
+  chatForm?.addEventListener('submit', () => {
+    const val = (chatInput?.value || '').trim();
+    if (val && sentPromptHistory[sentPromptHistory.length - 1] !== val) {
+      sentPromptHistory.push(val);
+      if (sentPromptHistory.length > 40) sentPromptHistory.shift();
+    }
+    promptRecallIdx = sentPromptHistory.length;
+  }, true);
+  chatInput?.addEventListener('keydown', (e) => {
+    if (!sentPromptHistory.length) return;
+    if (e.key === 'ArrowUp' && (chatInput.selectionStart === 0 || !chatInput.value)) {
+      e.preventDefault();
+      promptRecallIdx = Math.max(0, (promptRecallIdx < 0 ? sentPromptHistory.length : promptRecallIdx) - 1);
+      chatInput.value = sentPromptHistory[promptRecallIdx] || '';
+    } else if (e.key === 'ArrowDown' && promptRecallIdx >= 0) {
+      e.preventDefault();
+      promptRecallIdx = Math.min(sentPromptHistory.length, promptRecallIdx + 1);
+      chatInput.value = promptRecallIdx < sentPromptHistory.length ? sentPromptHistory[promptRecallIdx] : '';
+    }
+  });
+
+  // Live Settings Search across all sidebar tabs
+  const inputSettingsSearch = document.getElementById('input-settings-search');
+  inputSettingsSearch?.addEventListener('input', () => {
+    const q = inputSettingsSearch.value.trim().toLowerCase();
+    const panes = wizardPanel?.querySelectorAll('.wtab-pane') || [];
+    if (!q) {
+      panes.forEach((p) => {
+        p.classList.toggle('active', p.id === `wtab-${currentWizardTab}`);
+        p.querySelectorAll('.wizard-section').forEach((sec) => { sec.style.display = ''; });
+      });
+      return;
+    }
+    panes.forEach((p) => {
+      let anyMatch = false;
+      p.querySelectorAll('.wizard-section').forEach((sec) => {
+        const hit = sec.textContent.toLowerCase().includes(q);
+        sec.style.display = hit ? '' : 'none';
+        if (hit) anyMatch = true;
+      });
+      p.classList.toggle('active', anyMatch);
+    });
+  });
+
+  // Instant debounced auto-save for toggles/selects/sliders inside Settings with "Saved ✓" badge
+  const autosavePill = document.getElementById('settings-autosave-pill');
+  let autosaveTimer = null;
+  let autosaveHideTimer = null;
+  wizardPanel?.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!t || t.type === 'password' || t.id === 'input-settings-search' || t.id === 'select-ext-fetched-model' || t.id === 'select-ext-price-filter') return;
+    if (t.tagName !== 'INPUT' && t.tagName !== 'SELECT') return;
+    if (t.type === 'text' || t.type === 'search') return;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(async () => {
+      try {
+        const patch = {
+          mode: selectMode.value,
+          voiceInputMode: selectVoiceMode.value,
+          pauseTolerance: selectPauseTolerance.value,
+          voiceBrevity: selectVoiceBrevity.value,
+          memoryAutoInject: checkMemoryInject.checked,
+          avatarStyle: selectAvatarStyle.value,
+          avatarSize: selectAvatarSize.value,
+          panelOpacity: Number(rangeOpacity.value),
+          mediaAutoCollapseSec: Number(rangeCollapse.value),
+          launchAtStartup: checkStartup.checked,
+          autoCheckUpdates: checkAutoUpdate ? checkAutoUpdate.checked : true,
+          autoDownloadUpdates: checkAutoDownload ? checkAutoDownload.checked : false,
+          saveChatHistory: checkSaveHistory.checked,
+          mouseGrabAbort: checkMouseAbort.checked,
+          localQwenWebSearch: checkQwenWeb.checked,
+          smartEyeDiff: checkSmartEye.checked,
+          activeAppContext: checkActiveApp.checked,
+          focusSafePopups: checkFocusSafe ? checkFocusSafe.checked : true,
+          preferUiaFirst: checkUiaFirst ? checkUiaFirst.checked : true,
+          learnedSkillsEnabled: checkLearnedSkills ? checkLearnedSkills.checked : true,
+          commandPacks: {
+            mediaAudio: packMediaAudio ? packMediaAudio.checked : true,
+            timersAlarms: packTimersAlarms ? packTimersAlarms.checked : true,
+            appsWindows: packAppsWindows ? packAppsWindows.checked : true,
+            filesStorage: packFilesStorage ? packFilesStorage.checked : true,
+            uiAutomation: packUiAutomation ? packUiAutomation.checked : true,
+            webSearch: packWebSearch ? packWebSearch.checked : true,
+            companionBridge: packCompanionBridge ? packCompanionBridge.checked : true,
+          },
+          wakeWordEnabled: checkWakeWord.checked,
+          externalAutoRoute: checkExtAutoRoute ? checkExtAutoRoute.checked : true,
+          autoSpeakTypedReplies: checkAutoSpeakTyped ? checkAutoSpeakTyped.checked : true,
+        };
+        settings = await aura.updateSettings(patch);
+        applyVisualPreferences();
+        refreshModeBadges();
+        if (autosavePill) {
+          autosavePill.classList.remove('hidden');
+          clearTimeout(autosaveHideTimer);
+          autosaveHideTimer = setTimeout(() => autosavePill.classList.add('hidden'), 1800);
+        }
+      } catch {
+        // non-fatal
+      }
+    }, 350);
   });
 
   async function refreshLearnedSkillsList() {

@@ -13,11 +13,23 @@
     <div id="orb-ticker" class="orb-ticker hidden"></div>
     <button id="orb-timer-chip" class="orb-timer-chip hidden" title="Click to cancel active timer">⏱ 00:00 ✕</button>
 
-    <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Open Chat History • Right-click: Fun emote • Drag to move • Drop any file to analyze">
+    <div id="orb-wrapper" class="orb-wrapper" title="Left-click: Chat • Right-click: Quick Switcher • Drag to move • Drop any file">
       <canvas id="orb-canvas" width="240" height="240"></canvas>
       <button id="orb-badge" class="orb-badge" title="Click to toggle Push-to-Talk (PTT) vs Hands-Free (AUTO)">PTT</button>
     </div>
-    <div id="orb-drop-ring" class="orb-drop-ring hidden">📄 Drop file to analyze</div>
+    <div id="orb-drop-ring" class="orb-drop-ring hidden">Drop file to analyze</div>
+
+    <!-- Right-Click 1-Click Quick Switcher Popover -->
+    <div id="orb-quick-menu" class="orb-quick-menu hidden" role="menu" aria-label="Mr. Handy Quick Switcher">
+      <button type="button" class="qm-item" data-qm="mode"><span>Switch Engine</span><span id="qm-mode-val" class="qm-val">Gemini</span></button>
+      <button type="button" class="qm-item" data-qm="voice"><span>Voice Input</span><span id="qm-voice-val" class="qm-val">PTT</span></button>
+      <button type="button" class="qm-item" data-qm="eye"><span>Continuous Eye</span><span id="qm-eye-val" class="qm-val">Off</span></button>
+      <div class="qm-sep"></div>
+      <button type="button" class="qm-item" data-qm="spotlight"><span>Quick Command Bar</span><span class="qm-val">Ctrl+K</span></button>
+      <button type="button" class="qm-item" data-qm="workshop"><span>The Workshop</span><span class="qm-val">Board</span></button>
+      <button type="button" class="qm-item" data-qm="emote"><span>Do Butler Emote</span><span class="qm-val">Spin</span></button>
+      <button type="button" class="qm-item" data-qm="settings"><span>Settings</span><span class="qm-val">Config</span></button>
+    </div>
 
     <!-- Hover Quick Control Bar -->
     <div id="orb-controls" class="orb-controls">
@@ -224,25 +236,34 @@
   <div id="wizard-panel" class="glass-card wizard-panel hidden">
     <div class="panel-header drag-handle">
       <div class="panel-brand">
-        <div class="wizard-logo">🤖</div>
+        <div class="wizard-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </div>
         <div>
-          <div class="brand-name">Mr. Handy — Settings &amp; Setup</div>
-          <div class="brand-sub"><span id="wizard-version">v0.8.0</span> • The Workshop • Persistent Memory • Multi-Provider • MCP Hub</div>
+          <div class="brand-name">Mr. Handy — Settings</div>
+          <div class="brand-sub"><span id="wizard-version">v0.9.0-alpha.8</span> • Workshop • Memory • Multi-Provider • MCP Hub</div>
         </div>
       </div>
       <div class="panel-header-btns">
-        <button id="btn-wizard-close" class="icon-btn" title="Back to Mr. Handy">✕</button>
+        <span id="settings-autosave-pill" class="autosave-pill hidden">Saved ✓</span>
+        <button id="btn-wizard-close" class="icon-btn" title="Back to Mr. Handy" aria-label="Close Settings">✕</button>
       </div>
     </div>
 
-    <div class="wizard-tabs">
-      <button class="wtab-btn active" data-wtab="connections">Connections &amp; API</button>
-      <button class="wtab-btn" data-wtab="voice">Voice, Mic &amp; Persona</button>
-      <button class="wtab-btn" data-wtab="memory">Memory <span id="mem-pending-pill" class="mem-pending-badge hidden" style="margin-left:4px">0</span></button>
-      <button class="wtab-btn" data-wtab="appearance">Appearance, Paths &amp; AI</button>
-      <button class="wtab-btn" data-wtab="logs">Logs &amp; Debug <span id="logs-error-pill" class="log-error-badge hidden" style="margin-left:4px">0</span></button>
-      <button class="wtab-btn" data-wtab="guide">How to Use (Guide)</button>
-    </div>
+    <div class="wizard-body">
+      <aside class="wizard-sidebar">
+        <input id="input-settings-search" class="settings-search" type="search" placeholder="Search settings…" autocomplete="off" aria-label="Search settings" />
+        <div class="wizard-tabs">
+          <button class="wtab-btn active" data-wtab="connections">Connections &amp; AI</button>
+          <button class="wtab-btn" data-wtab="voice">Voice &amp; Persona</button>
+          <button class="wtab-btn" data-wtab="memory">Memory <span id="mem-pending-pill" class="mem-pending-badge hidden" style="margin-left:4px">0</span></button>
+          <button class="wtab-btn" data-wtab="appearance">System &amp; Packs</button>
+          <button class="wtab-btn" data-wtab="logs">Logs <span id="logs-error-pill" class="log-error-badge hidden" style="margin-left:4px">0</span></button>
+          <button class="wtab-btn" data-wtab="guide">Guide</button>
+        </div>
+      </aside>
 
     <div class="wizard-scroll">
       <!-- TAB 1: CONNECTIONS & API -->
@@ -401,11 +422,11 @@
             </label>
             <label>
               <span>Fast / Everyday Model (Free or Cheap)</span>
-              <input id="input-ext-fast-model" type="text" value="openrouter/free" placeholder="e.g. openrouter/free or google/gemini-2.5-flash" />
+              <input id="input-ext-fast-model" type="text" list="dl-ext-fast" value="openrouter/free" placeholder="Pick from dropdown or type model ID" />
             </label>
             <div class="field-group">
               <span class="field-label">Smart / Deep Thinking Model (Code, Vision &amp; Analysis)</span>
-              <input id="input-ext-model" type="text" value="anthropic/claude-sonnet-4" placeholder="e.g. anthropic/claude-sonnet-4 or deepseek/deepseek-r1" />
+              <input id="input-ext-model" type="text" list="dl-ext-smart" value="anthropic/claude-sonnet-4" placeholder="Pick from dropdown or type model ID" />
               <div class="preset-chip-row">
                 <button type="button" class="preset-chip" data-smart-preset="anthropic/claude-sonnet-4">Claude Sonnet 4</button>
                 <button type="button" class="preset-chip" data-smart-preset="openai/gpt-4.1">GPT-4.1</button>
@@ -414,46 +435,56 @@
                 <button type="button" class="preset-chip" data-smart-preset="openrouter/auto">OpenRouter Auto</button>
               </div>
             </div>
-            <div class="field-group" style="grid-column: 1 / -1;">
-              <span class="field-label">Role-Based Provider Parity (Optional Per-Role Overrides — leave blank to reuse Fast/Smart)</span>
-              <div class="form-grid" style="margin-top:4px;">
+            <details class="clean-accordion" style="grid-column: 1 / -1;">
+              <summary>Advanced Role Overrides — Desktop, Vision, Search &amp; Image (Optional)</summary>
+              <div class="form-grid" style="margin-top:8px;">
                 <label>
                   <span>Desktop / MCP Agent Model</span>
-                  <input id="input-ext-desktop-model" type="text" placeholder="Blank = Smart (e.g. anthropic/claude-sonnet-4)" />
+                  <input id="input-ext-desktop-model" type="text" list="dl-ext-desktop" placeholder="Blank = Smart (click for dropdown)" />
                 </label>
                 <label>
                   <span>Screen Vision Model</span>
-                  <input id="input-ext-vision-model" type="text" placeholder="Blank = Smart (e.g. google/gemini-3.8-flash)" />
+                  <input id="input-ext-vision-model" type="text" list="dl-ext-vision" placeholder="Blank = Smart (click for dropdown)" />
                 </label>
                 <label>
                   <span>Web Search Model</span>
-                  <input id="input-ext-search-model" type="text" placeholder="Blank = Fast (e.g. perplexity/sonar)" />
+                  <input id="input-ext-search-model" type="text" list="dl-ext-search" placeholder="Blank = Fast (click for dropdown)" />
                 </label>
                 <label>
                   <span>Image Generation Model</span>
-                  <input id="input-ext-image-model" type="text" placeholder="Optional (e.g. openai/gpt-image-1)" />
+                  <input id="input-ext-image-model" type="text" list="dl-ext-image" placeholder="Optional (click for dropdown)" />
                 </label>
               </div>
-            </div>
+              <datalist id="dl-ext-fast"></datalist>
+              <datalist id="dl-ext-smart"></datalist>
+              <datalist id="dl-ext-desktop"></datalist>
+              <datalist id="dl-ext-vision"></datalist>
+              <datalist id="dl-ext-search"></datalist>
+              <datalist id="dl-ext-image"></datalist>
+            </details>
             <div class="field-group" style="grid-column: 1 / -1;">
-              <span class="field-label">Browse Live Models, Capabilities &amp; Pricing (👁 Vision • 🔧 Tools • 🧠 Reasoning)</span>
+              <span class="field-label">Browse Live Models, Capabilities &amp; Pricing (Vision • Tools • Reasoning)</span>
               <div class="input-with-btn" style="flex-wrap:wrap;gap:6px;">
                 <select id="select-ext-price-filter" style="flex:0 0 142px;width:142px;" title="Sort & filter fetched models by capability or price">
-                  <option value="recommended">⭐ Recommended</option>
-                  <option value="fast">⚡ Best Fast</option>
-                  <option value="smart">🧠 Best Smart</option>
-                  <option value="vision-tools">👁+🔧 Vision &amp; Tools</option>
+                  <option value="recommended">Recommended</option>
+                  <option value="fast">Best Fast</option>
+                  <option value="smart">Best Smart</option>
+                  <option value="vision-tools">Vision &amp; Tools</option>
                   <option value="free">Free ($0)</option>
                   <option value="budget">&lt;$1/M</option>
                   <option value="all">All Models</option>
                 </select>
-                <button id="btn-fetch-ext-models" type="button" class="btn-accent tiny" title="Fetch live model catalog with pricing & capability badges">Fetch Models</button>
-                <button id="btn-ai-recommend-models" type="button" class="btn-ghost tiny" title="Have a free/fast AI analyze the fetched models and recommend the best Fast, Free & Smart picks">✨ AI Recommend</button>
-                <select id="select-ext-fetched-model" style="flex:1 1 240px;min-width:190px;">
-                  <option value="">Click “Fetch Models” to browse ranked models &amp; prices…</option>
+                <button id="btn-fetch-ext-models" type="button" class="btn-accent tiny" title="Fetch live model catalog and populate all 6 role dropdowns">Fetch Models</button>
+                <button id="btn-ai-recommend-models" type="button" class="btn-ghost tiny" title="Have a free/fast AI recommend the best Fast, Free & Smart picks">AI Recommend</button>
+                <select id="select-ext-fetched-model" style="flex:1 1 220px;min-width:170px;">
+                  <option value="">Click “Fetch Models” to populate all 6 role dropdowns…</option>
                 </select>
-                <button id="btn-set-ext-fast" type="button" class="btn-ghost tiny" title="Assign selected model to Fast / Everyday slot">Use as Fast</button>
-                <button id="btn-set-ext-smart" type="button" class="btn-ghost tiny" title="Assign selected model to Smart / Deep Thinking slot">Use as Smart</button>
+                <button id="btn-set-ext-fast" type="button" class="btn-ghost tiny" title="Assign selected model to Fast slot">→ Fast</button>
+                <button id="btn-set-ext-smart" type="button" class="btn-ghost tiny" title="Assign selected model to Smart slot">→ Smart</button>
+                <button id="btn-set-ext-desktop" type="button" class="btn-ghost tiny" title="Assign selected model to Desktop/MCP slot">→ Desktop</button>
+                <button id="btn-set-ext-vision" type="button" class="btn-ghost tiny" title="Assign selected model to Vision slot">→ Vision</button>
+                <button id="btn-set-ext-search" type="button" class="btn-ghost tiny" title="Assign selected model to Web Search slot">→ Search</button>
+                <button id="btn-set-ext-image" type="button" class="btn-ghost tiny" title="Assign selected model to Image Gen slot">→ Image</button>
               </div>
               <div id="ext-fetch-feedback" class="feedback-line" style="margin-top:4px;"></div>
               <div id="ext-recommend-box" class="ext-recommend-box hidden">
@@ -477,28 +508,79 @@
 
         <section class="wizard-section">
           <div class="section-head">
-            <h3>🔌 External MCP Server Hub (Stdio Tools)</h3>
-            <button id="btn-mcp-reconnect" type="button" class="btn-ghost tiny">↻ Reconnect Servers</button>
+            <h3>MCP App Hub — Instant Direct Control (Stdio &amp; Remote HTTP)</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="btn-mcp-scan" type="button" class="btn-ghost tiny">Detect Installed Apps</button>
+              <button id="btn-mcp-reconnect" type="button" class="btn-ghost tiny">↻ Reconnect Servers</button>
+            </div>
           </div>
-          <p class="helper-text">
-            Attach any local Stdio <strong>Model Context Protocol (MCP)</strong> server (Obsidian, GitHub, Filesystem, Notion, Postgres, etc.). Connected tools become instantly callable by voice in Online Gemini Live &amp; External Provider modes!
-          </p>
-          <div id="mcp-servers-list" class="routines-list"></div>
-          <div class="form-grid" style="margin-top:8px;">
+          <div class="mcp-enable-banner">
+            <div class="mcp-enable-title">Tip for Swift, Instant App Control — Enable MCP Inside Your Apps!</div>
+            <p class="mcp-enable-copy">
+              Instead of slow screenshot clicking, enable <strong>MCP / Agent Control</strong> inside apps like
+              <strong>ArtCraft (PhotoCraft / VectorCraft / Studio)</strong>, <strong>Spotify Web API</strong>,
+              <strong>Blender</strong>, <strong>Figma</strong>, <strong>Canva</strong>, <strong>GIMP</strong>, or
+              <strong>Home Assistant</strong>. Click any preset below to see the exact 1-step toggle for that app!
+            </p>
+            <div id="mcp-detected-summary" class="mcp-detected-summary"></div>
+          </div>
+
+          <!-- 1-Click MCP App Gallery -->
+          <div class="mcp-gallery-cats" id="mcp-gallery-cats">
+            <button type="button" class="btn-ghost tiny active" data-mcp-cat="all">All Apps</button>
+            <button type="button" class="btn-ghost tiny" data-mcp-cat="creative">Creative &amp; Graphics</button>
+            <button type="button" class="btn-ghost tiny" data-mcp-cat="media">Music &amp; Media</button>
+            <button type="button" class="btn-ghost tiny" data-mcp-cat="productivity">Browser &amp; Dev</button>
+            <button type="button" class="btn-ghost tiny" data-mcp-cat="smarthome">Smart Home</button>
+          </div>
+          <div id="mcp-preset-gallery" class="mcp-preset-gallery"></div>
+
+          <!-- Active Connected Servers -->
+          <div id="mcp-servers-list" class="routines-list" style="margin-top:10px;"></div>
+
+          <!-- Setup Guidance Box (appears when picking a preset or clicking ? on a server) -->
+          <div id="mcp-setup-guide-box" class="mcp-setup-guide hidden"></div>
+
+          <!-- Add / Configure MCP Server Form -->
+          <div class="form-grid" style="margin-top:10px;">
             <label>
               <span>Server Name</span>
-              <input id="input-mcp-name" type="text" placeholder="e.g. filesystem, obsidian, github" />
+              <input id="input-mcp-name" type="text" placeholder="e.g. Spotify, PhotoCraft, Blender, Figma" />
             </label>
             <label>
-              <span>Command</span>
-              <input id="input-mcp-cmd" type="text" placeholder="e.g. npx, uvx, node, python" />
+              <span>Transport Mode</span>
+              <select id="select-mcp-transport">
+                <option value="stdio">Local Stdio CLI (npx / uvx / app-cli)</option>
+                <option value="http">Remote / Local HTTP MCP (URL + Token)</option>
+              </select>
             </label>
-            <div class="field-group" style="grid-column: 1 / -1;">
-              <span class="field-label">Arguments (space-separated)</span>
-              <div class="input-with-btn">
-                <input id="input-mcp-args" type="text" placeholder="e.g. -y @modelcontextprotocol/server-filesystem C:\Users\You\Notes" />
-                <button id="btn-add-mcp" type="button" class="btn-accent tiny">+ Add Server</button>
-              </div>
+            <label id="mcp-stdio-cmd-wrap">
+              <span>Command</span>
+              <input id="input-mcp-cmd" type="text" placeholder="e.g. npx, uvx, photocraft-cli, node" />
+            </label>
+            <label id="mcp-stdio-args-wrap">
+              <span>Arguments (space-separated)</span>
+              <input id="input-mcp-args" type="text" placeholder="e.g. mcp --bridge 127.0.0.1:7878" />
+            </label>
+            <label id="mcp-http-url-wrap" class="hidden" style="grid-column: 1 / -1;">
+              <span>Remote / Local MCP Endpoint URL</span>
+              <input id="input-mcp-url" type="url" placeholder="e.g. https://mcp.figma.com/mcp or http://homeassistant.local:8123/mcp_server/sse" />
+            </label>
+            <label id="mcp-http-token-wrap" class="hidden" style="grid-column: 1 / -1;">
+              <span>Bearer / Access Token (Encrypted via Windows DPAPI)</span>
+              <input id="input-mcp-bearer" type="password" placeholder="Optional Bearer token (leave blank for local unauthenticated servers)" />
+            </label>
+            <div id="mcp-env-fields" style="grid-column: 1 / -1; display:grid; gap:8px;"></div>
+            <label style="grid-column: 1 / -1;">
+              <span>Extra Env Variables (Optional — KEY=value, one per line, encrypted)</span>
+              <textarea id="input-mcp-env" rows="2" placeholder="SPOTIFY_CLIENT_ID=...&#10;SPOTIFY_CLIENT_SECRET=..."></textarea>
+            </label>
+            <div style="grid-column: 1 / -1; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+              <label class="checkbox-row" style="flex-direction:row;font-size:12px;color:var(--text-main);">
+                <input id="check-mcp-readonly" type="checkbox" />
+                <span>Read-Only Safe Mode (blocks destructive / delete / send actions on this server)</span>
+              </label>
+              <button id="btn-add-mcp" type="button" class="btn-accent tiny">+ Save &amp; Connect Server</button>
             </div>
           </div>
           <div id="mcp-feedback" class="feedback-line"></div>
@@ -873,9 +955,9 @@
               <span>Opt-In Learned Skill Library (always confirms before saving)</span>
             </label>
           </div>
-          <div class="field-group" style="margin-top:10px;">
-            <span class="field-label">Optional Command Packs (Turn off any category you don't need for extra speed &amp; privacy)</span>
-            <div style="display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:4px;font-size:12px;">
+          <details class="clean-accordion" style="margin-top:10px;">
+            <summary>Optional Command Packs (7 categories — speed &amp; privacy)</summary>
+            <div style="display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:8px;font-size:12px;">
               <label class="checkbox-row"><input id="pack-media-audio" type="checkbox" checked /><span>Media &amp; Audio</span></label>
               <label class="checkbox-row"><input id="pack-timers-alarms" type="checkbox" checked /><span>Timers &amp; Alarms</span></label>
               <label class="checkbox-row"><input id="pack-apps-windows" type="checkbox" checked /><span>Apps &amp; Windows</span></label>
@@ -884,15 +966,15 @@
               <label class="checkbox-row"><input id="pack-web-search" type="checkbox" checked /><span>Web Search</span></label>
               <label class="checkbox-row"><input id="pack-companion-bridge" type="checkbox" checked /><span>Android Bridge</span></label>
             </div>
-          </div>
-          <div class="field-group" style="margin-top:10px;">
-            <span class="field-label">Local Learned Skills (1–3 KB Markdown Playbooks)</span>
-            <div class="input-with-btn" style="margin-top:4px;">
+          </details>
+          <details class="clean-accordion" style="margin-top:8px;">
+            <summary>Local Learned Skills (1–3 KB Markdown Playbooks)</summary>
+            <div class="input-with-btn" style="margin-top:8px;">
               <input id="input-skill-research-topic" type="text" placeholder="Teach Mr. Handy an app/workflow (e.g. OBS scene switching)…" />
               <button id="btn-skill-research" type="button" class="btn-ghost small">Research &amp; Draft</button>
             </div>
             <div id="learned-skills-list" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;font-size:11.5px;"></div>
-          </div>
+          </details>
           <div class="input-with-btn">
             <input id="input-save-dir" type="text" placeholder="C:\Users\...\Pictures\MrHandy" />
             <button id="btn-browse-folder" class="btn-ghost small">Browse…</button>
@@ -976,7 +1058,7 @@
             <div><strong>Hold Global Hotkey (default Ctrl+Space):</strong> True Hold-to-Talk from <em>any</em> Windows app. In PTT mode, Mr. Handy waits 100% until you release the key—even if you pause mid-sentence.</div>
             <div><strong>Click PTT / AUTO Badge:</strong> Toggles Push-to-Talk vs. Hands-Free AUTO. In AUTO mode, toggling the Mic button off cleanly mutes your mic <em>without</em> cutting off Mr. Handy while he finishes speaking!</div>
             <div><strong>Click Mode Badge (Online / External / Local):</strong> Cycles between <strong>Online Gemini 4 Live</strong>, optional <strong>External Provider</strong> (OpenRouter / OpenAI once keyed), and <strong>100% Local Qwen4 ($0)</strong>.</div>
-            <div><strong>Left-Click Mr. Handy:</strong> Opens/closes Chat History, Visuals, &amp; Agents (even while speaking). <strong>Right-Click</strong> for 3 fun butler animations!</div>
+            <div><strong>Left-Click Mr. Handy:</strong> Opens/closes Chat History, Visuals, &amp; Agents (even while speaking). <strong>Right-Click</strong> opens the 1-click Quick-Switcher (Engine Mode, Voice Mode, Eye toggle, Spotlight Bar &amp; Butler Emotes)!</div>
             <div><strong>Stop Speech (■ Button or Esc):</strong> Immediately silences Mr. Handy’s current reply.</div>
             <div><strong>Rapid / Terse Voice Mode:</strong> Toggle between <em>Classic British Butler</em> and snappy <em>Rapid / Terse</em> confirmations under <em>Voice, Mic &amp; Persona</em>.</div>
             <div><strong>TV-Proof Local Wake Word (“Hey Handy” — $0 CPU):</strong> Enable under <em>Voice, Mic &amp; Persona</em> and tune the <strong>TV / Background Rejection Strictness</strong> slider (default 84% TV-Proof) so room audio doesn’t trigger him by mistake.</div>
@@ -1003,6 +1085,19 @@
             <div><strong>The Workshop (🛠 Workshop):</strong> Infinite pan-and-zoom visual board with <strong>Named Project Boards</strong>, drag-to-resize cards, inline note editing (<strong>✎</strong>), <strong>+ Note</strong>, <strong>📁 Builds</strong>, and one-click <strong>📤 Export</strong> to standalone HTML. Say <em>“Open my PC Upgrade workshop”</em> or click <strong>🛠 Pin</strong> on any pop-up card!</div>
             <div><strong>Persistent Memory &amp; User Profile (🧠 Memory):</strong> Store your Location, Browser, Music Service, and Units in one compact <strong>User Profile &amp; Defaults</strong> table, plus expandable Project &amp; Note cards (searchable &amp; filterable). Explicit <em>“Remember that…”</em> saves immediately; inferred facts queue as amber <strong>PENDING</strong> suggestions with one-click <strong>✓ Keep / ✕ Dismiss</strong>!</div>
             <div><strong>Talker / Builder Split &amp; Orbiting Workers (Agents Tab):</strong> Ask Mr. Handy to build interactive HTML widgets (saved to <code>Documents\MrHandy-Builds</code> &amp; auto-pinned to The Workshop), run async research, or schedule recurring Slickdeals/news watchers—mini-drones orbit him while they run! Click <strong>⚡ Retry Smarter</strong> anytime to escalate a worker to <strong>Gemini 4 Carbon</strong>.</div>
+          </div>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
+            <h3>Swift App Control — Enable MCP in Your Apps</h3>
+            <button id="btn-guide-open-mcp" type="button" class="btn-accent tiny">Open MCP App Hub →</button>
+          </div>
+          <div class="guide-list">
+            <div><strong>Why Enable MCP?</strong> Turning on MCP inside supported apps gives Mr. Handy direct, millisecond native API access instead of slower screenshot clicking—and automatically works from your Android Companion too!</div>
+            <div><strong>Spotify (Web API):</strong> Add the Spotify preset in <em>Connections → MCP App Hub</em> for instant Play, Queue, Playlists, and PC ↔ Phone playback transfer.</div>
+            <div><strong>ArtCraft Suite (PhotoCraft / VectorCraft / Studio):</strong> Open the app → <em>Settings → AI Integrations → Enable "Allow agent control"</em>, then click the preset in Mr. Handy for live layer, vector, filter &amp; 3D control.</div>
+            <div><strong>Blender / Figma / Canva / GIMP / FFmpeg / Home Assistant:</strong> Toggle MCP inside Blender (BlenderMCP addon), Figma Desktop (<em>Preferences → Local MCP Server</em>), GIMP (<em>Filters → Start MCP Server</em>), or Home Assistant (<em>Add Integration → MCP Server</em>).</div>
           </div>
         </section>
 
@@ -1056,6 +1151,7 @@
           <div id="logs-list" class="log-list"></div>
         </section>
       </div>
+    </div>
     </div>
 
     <div class="wizard-footer">

@@ -601,15 +601,10 @@ async function playMusicFast(rawValue: string): Promise<{ ok: boolean; message: 
       isSpotifyRunning(),
     ]);
 
-    const spotifyExe = path.join(process.env.APPDATA || '', 'Spotify', 'Spotify.exe');
-    if (!running && fs.existsSync(spotifyExe)) {
-      spawn(spotifyExe, ['--force-renderer-accessibility'], { detached: true, stdio: 'ignore' }).unref();
-      await new Promise((r) => setTimeout(r, 3200));
-    }
-
-    // Use Windows protocol handler (spotify:artist:... / spotify:track:...) which Spotify desktop reliably navigates to!
+    // Launch/navigate cleanly via the Windows spotify: protocol handler (never pass Chromium flags to Spotify.exe,
+    // which causes Spotify's launcher to exit before rendering!).
     await shell.openExternal(targetUri);
-    await new Promise((r) => setTimeout(r, 1400));
+    await new Promise((r) => setTimeout(r, running ? 1400 : 3800));
     const started = await clickSpotifyPlayButton(isLikedSongs ? 'Liked Songs' : query);
 
     return {

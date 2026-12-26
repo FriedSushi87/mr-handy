@@ -782,11 +782,12 @@ export class GeminiLiveManager extends EventEmitter {
       systemInstruction: {
         parts: [
           {
-            text: buildSystemInstruction(settings.customPersona, {
-              voiceBrevity: settings.voiceBrevity,
-              memoryDigest:
-                settings.memoryAutoInject !== false ? this.memoryStore.buildCompactInjection(900) : '',
-            }),
+            text:
+              buildSystemInstruction(settings.customPersona, {
+                voiceBrevity: settings.voiceBrevity,
+                memoryDigest:
+                  settings.memoryAutoInject !== false ? this.memoryStore.buildCompactInjection(900) : '',
+              }) + this.mcpHub.buildConnectedSummary(),
           },
         ],
       },
@@ -794,7 +795,31 @@ export class GeminiLiveManager extends EventEmitter {
         {
           functionDeclarations: [
             ...TOOL_DECLARATIONS,
-            ...this.mcpHub.listTools().slice(0, 12).map((t) => ({
+            ...(this.mcpHub.listTools().length > 16
+              ? [
+                  {
+                    name: 'invoke_mcp_hub_tool',
+                    description:
+                      'Invoke any connected MCP Hub tool by exact server tool name or qualified name (useful when large suites like ArtCraft Studio or Spotify have >16 tools).',
+                    behavior: 'NON_BLOCKING',
+                    parameters: {
+                      type: 'OBJECT',
+                      properties: {
+                        tool_name: {
+                          type: 'STRING',
+                          description: 'Exact MCP tool name or qualified mcp_* name',
+                        },
+                        arguments_json: {
+                          type: 'STRING',
+                          description: 'JSON object string of arguments to pass to the MCP tool',
+                        },
+                      },
+                      required: ['tool_name'],
+                    },
+                  },
+                ]
+              : []),
+            ...this.mcpHub.listTools().slice(0, 16).map((t) => ({
               name: t.qualifiedName,
               description: t.description,
               behavior: 'NON_BLOCKING',
@@ -1874,56 +1899,81 @@ export class GeminiLiveManager extends EventEmitter {
             error: `No routine matched "${trig}". Available routines: ${(settings.voiceRoutines || []).map((r) => r.name).join(', ') || 'none'}.`,
           };
         }
-      } else if (this.mcpHub.hasTool(name)) {
-        const toolDef = this.mcpHub.getTool(name);
-        const label = toolDef ? `${toolDef.serverName} → ${toolDef.name}` : name;
-        if (toolDef?.requiresConfirmation && this.settingsStore.getRaw().antigravityApproval === 'ask') {
-          const summaryTask = `Allow ${label} with ${JSON.stringify(args || {}).slice(0, 180)}?`;
-          const decision = await this.requestUserApproval(summaryTask, 'fast');
-          if (decision === 'cancel') {
-            this.emit('chat', {
-              role: 'system',
-              text: `Cancelled MCP action: ${label}`,
-              source: 'Safety Gate',
-            });
-            resultPayload = { ok: false, cancelledByUser: true, note: 'User declined this action.' };
-          }
-        }
-        if (!resultPayload.cancelledByUser) {
-          this.emit('status', `Running ${label}…`);
-          const mcpRes = await this.mcpHub.callTool(name, args);
-          const firstImg = mcpRes.images?.[0];
-          const imageDataUrl = firstImg ? `data:${firstImg.mimeType};base64,${firstImg.data}` : undefined;
-          if (firstImg && imageDataUrl) {
-            this.emit('visual', {
-              kind: 'image',
-              title: label,
-              caption: mcpRes.output.slice(0, 180),
-              src: imageDataUrl,
-              durationSec: settings.mediaAutoCollapseSec,
-            } as VisualCardPayload);
-            // Stream image directly into active Gemini Live session so Mr. Handy can inspect the phone screen!
-            if (this.session && this.connected) {
-              try {
-                this.session.sendRealtimeInput({
-                  video: { data: firstImg.data, mimeType: firstImg.mimeType },
-                });
-              } catch {
-                // ignore
-              }
+      } else if (name === 'invoke_mcp_hub_tool' || this.mcpHub.hasTool(name)) {
+        let resolvedName = name;
+        let resolvedArgs = args || {};
+        if (name === 'invoke_mcp_hub_tool') {
+          const reqName = String(args?.tool_name || '').trim();
+          const allTools = this.mcpHub.listTools();
+          const found =
+            this.mcpHub.getTool(reqName) ||
+            allTools.find((t) => t.name === reqName || t.name.toLowerCase() === reqName.toLowerCase());
+          if (!found) {
+            resultPayload = {
+              ok: false,
+              error: `MCP tool "${reqName}" not found. Connected tools: ${allTools.slice(0, 24).map((t) => t.name).join(', ')}`,
+            };
+          } else {
+            resolvedName = found.qualifiedName;
+            try {
+              const rawJson = String(args?.arguments_json || '{}').trim();
+              resolvedArgs = rawJson ? JSON.parse(rawJson) : {};
+            } catch {
+              resolvedArgs = {};
             }
           }
-          this.emit('chat', {
-            role: 'system',
-            text: `${label}: ${mcpRes.output.slice(0, 260)}`,
-            source: toolDef?.serverName || 'MCP Hub',
-            imageDataUrl,
-          });
-          resultPayload = {
-            ok: mcpRes.ok,
-            output: mcpRes.output,
-            imageAttached: Boolean(firstImg),
-          };
+        }
+        if (resultPayload.ok !== false && this.mcpHub.hasTool(resolvedName)) {
+          const toolDef = this.mcpHub.getTool(resolvedName);
+          const label = toolDef ? `${toolDef.serverName} → ${toolDef.name}` : resolvedName;
+          if (toolDef?.requiresConfirmation && this.settingsStore.getRaw().antigravityApproval === 'ask') {
+            const summaryTask = `Allow ${label} with ${JSON.stringify(resolvedArgs || {}).slice(0, 180)}?`;
+            const decision = await this.requestUserApproval(summaryTask, 'fast');
+            if (decision === 'cancel') {
+              this.emit('chat', {
+                role: 'system',
+                text: `Cancelled MCP action: ${label}`,
+                source: 'Safety Gate',
+              });
+              resultPayload = { ok: false, cancelledByUser: true, note: 'User declined this action.' };
+            }
+          }
+          if (!resultPayload.cancelledByUser) {
+            this.emit('status', `Running ${label}…`);
+            const mcpRes = await this.mcpHub.callTool(resolvedName, resolvedArgs);
+            const firstImg = mcpRes.images?.[0];
+            const imageDataUrl = firstImg ? `data:${firstImg.mimeType};base64,${firstImg.data}` : undefined;
+            if (firstImg && imageDataUrl) {
+              this.emit('visual', {
+                kind: 'image',
+                title: label,
+                caption: mcpRes.output.slice(0, 180),
+                src: imageDataUrl,
+                durationSec: settings.mediaAutoCollapseSec,
+              } as VisualCardPayload);
+              // Stream image directly into active Gemini Live session so Mr. Handy can inspect the result!
+              if (this.session && this.connected) {
+                try {
+                  this.session.sendRealtimeInput({
+                    video: { data: firstImg.data, mimeType: firstImg.mimeType },
+                  });
+                } catch {
+                  // ignore
+                }
+              }
+            }
+            this.emit('chat', {
+              role: 'system',
+              text: `${label}: ${mcpRes.output.slice(0, 260)}`,
+              source: toolDef?.serverName || 'MCP Hub',
+              imageDataUrl,
+            });
+            resultPayload = {
+              ok: mcpRes.ok,
+              output: mcpRes.output,
+              imageAttached: Boolean(firstImg),
+            };
+          }
         }
       }
     } catch (err) {

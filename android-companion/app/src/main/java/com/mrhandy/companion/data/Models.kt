@@ -245,6 +245,7 @@ data class CompanionConfig(
   val bridgeUrl: String = "",
   val bridgeLanUrl: String = "",
   val bridgeDeviceId: String = "",
+  val remoteMcpUrl: String = "",
   val voiceMode: VoiceOutputMode = VoiceOutputMode.ANDROID_NATIVE,
   val preferredTtsVoice: String = "",
   val offlineVoicePackId: String = "piper-alan",
@@ -261,5 +262,6 @@ data class CompanionConfig(
   val onboardingDismissed: Boolean = false,
   val hasGeminiKey: Boolean = false,
   val hasOpenRouterKey: Boolean = false,
-  val hasBridgeToken: Boolean = false
+  val hasBridgeToken: Boolean = false,
+  val hasRemoteMcpToken: Boolean = false
 )

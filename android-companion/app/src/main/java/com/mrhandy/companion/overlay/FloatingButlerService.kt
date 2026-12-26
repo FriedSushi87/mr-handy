@@ -51,6 +51,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
@@ -144,6 +145,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
   private val showVoiceCaptionPill = mutableStateOf(false)
 
   private val draggingState = mutableStateOf(false)
+  private val dragTiltDegState = mutableStateOf(0f)
   private val hoveringTuckZone = mutableStateOf(false)
   private var tuckedInNotif = false
   private var pausedForFullApp = false
@@ -364,6 +366,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
         val pending by handyApp.pendingApproval.collectAsState()
         val transcript by handyApp.liveTranscript.collectAsState()
         val isDragging by draggingState
+        val dragTilt by dragTiltDegState
         val captionActive by showVoiceCaptionPill
 
         Column(
@@ -376,6 +379,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
               state = state,
               audioLevel = audio,
               theme = cfg.theme,
+              dragTiltDeg = dragTilt,
               modifier = Modifier.size(sizeDp.dp)
             )
             if (pending != null && !isDragging) {
@@ -422,6 +426,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
     // AND zero-expand voice via double-tap OR quick hold (320ms) so underlying screen stays visible!
     var startRawX = 0f
     var startRawY = 0f
+    var lastRawX = 0f
     var startWinX = 0
     var startWinY = 0
     var downTime = 0L
@@ -456,11 +461,13 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
         MotionEvent.ACTION_DOWN -> {
           startRawX = ev.rawX
           startRawY = ev.rawY
+          lastRawX = ev.rawX
           startWinX = params.x
           startWinY = params.y
           downTime = System.currentTimeMillis()
           moved = false
           longPressFired = false
+          dragTiltDegState.value = 0f
           v.removeCallbacks(singleTapRunnable)
           v.postDelayed(longPressRunnable, 320L)
           true
@@ -468,6 +475,8 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
         MotionEvent.ACTION_MOVE -> {
           val dx = ev.rawX - startRawX
           val dy = ev.rawY - startRawY
+          val stepDx = ev.rawX - lastRawX
+          lastRawX = ev.rawX
           if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
             moved = true
             v.removeCallbacks(longPressRunnable)
@@ -478,6 +487,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
           if (moved) {
             params.x = (startWinX + dx.toInt()).coerceIn(0, dm.widthPixels - params.width)
             params.y = (startWinY + dy.toInt()).coerceIn(0, dm.heightPixels - params.height)
+            dragTiltDegState.value = (dragTiltDegState.value * 0.55f + (stepDx / density) * 0.85f).coerceIn(-15f, 15f)
             hoveringTuckZone.value = ev.rawY < tuckThresholdY
             try { wm.updateViewLayout(v, params) } catch (_: Exception) {}
           }
@@ -486,6 +496,7 @@ class FloatingButlerService : Service(), LifecycleOwner, SavedStateRegistryOwner
         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
           v.removeCallbacks(longPressRunnable)
           draggingState.value = false
+          dragTiltDegState.value = 0f
           val shouldTuck = moved && ev.rawY < tuckThresholdY
           hoveringTuckZone.value = false
           removeTuckZone()
@@ -738,9 +749,9 @@ private fun FloatingChatCard(
   Surface(
     modifier = Modifier
       .fillMaxSize()
-      .border(1.dp, Color(0x4438BDF8), RoundedCornerShape(22.dp)),
+      .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(22.dp)),
     shape = RoundedCornerShape(22.dp),
-    color = Color(0xF50B101D)
+    color = Color(0xF60F172A)
   ) {
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
       // Top header: tap mini Mr. Handy to collapse right back into floating micro-robot!
@@ -848,11 +859,37 @@ private fun FloatingChatCard(
               modifier = Modifier
                 .fillMaxWidth(0.88f)
                 .clip(RoundedCornerShape(14.dp))
-                .background(if (isUser) Color(0xFF2563EB) else Color(0xFF151E32))
+                .background(if (isUser) Color(0xFF2563EB) else Color(0xFF1B2336))
+                .border(1.dp, if (isUser) Color(0x38FFFFFF) else Color(0x26FFFFFF), RoundedCornerShape(14.dp))
                 .padding(horizontal = 11.dp, vertical = 8.dp)
             ) {
-              if (msg.source.isNotBlank()) {
-                Text(msg.source, color = Color(0xFF93C5FD), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  msg.source.ifBlank { if (isUser) "You" else "Mr. Handy" },
+                  color = if (isUser) Color(0xFFDBEAFE) else Color(0xFF93C5FD),
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.Bold
+                )
+                if (!isUser) {
+                  IconButton(
+                    onClick = {
+                      if (state == ButlerState.SPEAKING) app.stopVoiceNow()
+                      else app.speakMessageText(msg.text)
+                    },
+                    modifier = Modifier.size(20.dp)
+                  ) {
+                    Icon(
+                      if (state == ButlerState.SPEAKING) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                      contentDescription = "Speak reply",
+                      tint = Color(0xFF94A3B8),
+                      modifier = Modifier.size(13.dp)
+                    )
+                  }
+                }
               }
               MarkdownText(msg.text, color = Color.White, fontSize = 13.sp, lineHeight = 18.sp)
             }

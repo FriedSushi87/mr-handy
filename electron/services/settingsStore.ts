@@ -274,32 +274,93 @@ function sanitizeRoutines(raw: unknown): VoiceRoutine[] {
     .filter((r) => r.trigger && r.steps.length > 0);
 }
 
-function sanitizeMcpServers(raw: unknown): McpServerConfig[] {
+function encryptInlineSecret(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('enc:') || trimmed.startsWith('plain:')) return trimmed;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return `enc:${safeStorage.encryptString(trimmed).toString('base64')}`;
+    }
+  } catch {
+    // fallback below
+  }
+  return `plain:${trimmed}`;
+}
+
+function decryptInlineSecret(stored: string): string {
+  const s = String(stored || '').trim();
+  if (!s) return '';
+  try {
+    if (s.startsWith('enc:')) {
+      if (!safeStorage.isEncryptionAvailable()) return '';
+      return safeStorage.decryptString(Buffer.from(s.slice(4), 'base64')).trim();
+    }
+    if (s.startsWith('plain:')) return s.slice(6).trim();
+    return s;
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeMcpServers(raw: unknown, existingServers: McpServerConfig[] = []): McpServerConfig[] {
   if (!Array.isArray(raw)) return [];
+  const existingMap = new Map((existingServers || []).map((s) => [s.id, s]));
   return raw
-    .slice(0, 12)
+    .slice(0, 16)
     .filter((s) => s && typeof s === 'object')
     .map((s: Record<string, unknown>, idx) => {
+      const id =
+        String(s.id || `mcp-${Date.now()}-${idx}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || `mcp-${idx}`;
+      const prev = existingMap.get(id);
+      const transport = s.transport === 'http' ? 'http' : 'stdio';
+      const url = typeof s.url === 'string' && /^https?:\/\//i.test(s.url.trim()) ? s.url.trim().slice(0, 320) : undefined;
+      const command = String(s.command || '').trim().slice(0, 260);
+
+      let bearerToken: string | undefined = prev?.bearerToken;
+      if (typeof s.bearerToken === 'string') {
+        const t = s.bearerToken.trim();
+        if (t === '') {
+          bearerToken = undefined;
+        } else if (t !== '__KEEP_SECRET__') {
+          bearerToken = encryptInlineSecret(t.slice(0, 600));
+        }
+      }
+
       const envObj: Record<string, string> = {};
       if (s.env && typeof s.env === 'object' && !Array.isArray(s.env)) {
         for (const [k, v] of Object.entries(s.env as Record<string, unknown>).slice(0, 20)) {
           if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-            envObj[k] = String(v ?? '').slice(0, 500);
+            const valStr = String(v ?? '').trim();
+            if (valStr === '__KEEP_SECRET__' && prev?.env?.[k]) {
+              envObj[k] = prev.env[k];
+            } else if (valStr) {
+              envObj[k] = encryptInlineSecret(valStr.slice(0, 600));
+            }
           }
         }
+      } else if (prev?.env && s.env === undefined) {
+        Object.assign(envObj, prev.env);
       }
+
       return {
-        id: String(s.id || `mcp-${Date.now()}-${idx}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || `mcp-${idx}`,
+        id,
         name: String(s.name || 'MCP Server').trim().slice(0, 60) || 'MCP Server',
-        command: String(s.command || '').trim().slice(0, 260),
+        transport: (transport === 'http' || (!command && Boolean(url)) ? 'http' : 'stdio') as 'stdio' | 'http',
+        command,
         args: Array.isArray(s.args)
           ? s.args.map((a) => String(a ?? '').slice(0, 260)).slice(0, 24)
           : [],
+        url,
+        bearerToken,
         env: Object.keys(envObj).length ? envObj : undefined,
+        readOnly: Boolean(s.readOnly),
+        presetId: typeof s.presetId === 'string' ? s.presetId.trim().slice(0, 40) || undefined : undefined,
+        setupHint: typeof s.setupHint === 'string' ? s.setupHint.trim().slice(0, 340) || undefined : undefined,
         enabled: s.enabled !== false,
       };
     })
-    .filter((s) => Boolean(s.command));
+    .filter((s) => Boolean(s.command || s.url));
 }
 
 export class SettingsStore {
@@ -620,7 +681,7 @@ export class SettingsStore {
       s.vadSensitivity = Math.max(0.004, Math.min(0.15, patch.vadSensitivity));
     }
     if (Array.isArray(patch.voiceRoutines)) s.voiceRoutines = sanitizeRoutines(patch.voiceRoutines);
-    if (Array.isArray(patch.mcpServers)) s.mcpServers = sanitizeMcpServers(patch.mcpServers);
+    if (Array.isArray(patch.mcpServers)) s.mcpServers = sanitizeMcpServers(patch.mcpServers, s.mcpServers);
     if (typeof patch.orbX === 'number' && Number.isFinite(patch.orbX)) s.orbX = Math.round(patch.orbX);
     if (typeof patch.orbY === 'number' && Number.isFinite(patch.orbY)) s.orbY = Math.round(patch.orbY);
     if (typeof patch.panelWidth === 'number' && Number.isFinite(patch.panelWidth)) {
@@ -632,6 +693,27 @@ export class SettingsStore {
 
     this.save(false);
     return this.getPublic();
+  }
+
+  /**
+   * Returns MCP server configurations with decrypted secrets for McpHubManager runtime use.
+   * Never pass this to the renderer!
+   */
+  getDecryptedMcpServers(): McpServerConfig[] {
+    return (this.settings.mcpServers || []).map((srv) => {
+      let decEnv: Record<string, string> | undefined;
+      if (srv.env) {
+        decEnv = {};
+        for (const [k, v] of Object.entries(srv.env)) {
+          decEnv[k] = decryptInlineSecret(v);
+        }
+      }
+      return {
+        ...srv,
+        bearerToken: srv.bearerToken ? decryptInlineSecret(srv.bearerToken) : undefined,
+        env: decEnv,
+      };
+    });
   }
 
   getPublic(): PublicSettings {
@@ -646,8 +728,17 @@ export class SettingsStore {
       externalApiKeyEncrypted: _ignoredExt,
       ...rest
     } = this.settings;
+    // Mask MCP bearer tokens & env values so secrets never leak to renderer IPC
+    const safeMcpServers = (rest.mcpServers || []).map((srv) => ({
+      ...srv,
+      bearerToken: srv.bearerToken ? '__KEEP_SECRET__' : undefined,
+      env: srv.env
+        ? Object.fromEntries(Object.keys(srv.env).map((k) => [k, '__KEEP_SECRET__']))
+        : undefined,
+    }));
     return {
       ...rest,
+      mcpServers: safeMcpServers,
       hasGeminiApiKey: Boolean(key),
       geminiApiKeyMasked: masked,
       hasExternalApiKey: Boolean(extKey),

@@ -29,7 +29,7 @@ import {
 import { ApprovalDecision, GeminiLiveManager } from './services/geminiLiveManager';
 import { GlobalWindowsPtt } from './services/globalPtt';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './services/mediaAndSearch';
-import { McpHubManager } from './services/mcpHub';
+import { detectInstalledMcpApps, McpHubManager } from './services/mcpHub';
 import {
   prewarmOfflineSpeech,
   stopOfflineSpeech,
@@ -598,7 +598,7 @@ function registerIpc() {
       syncWakeWordSetting();
     }
     if (Array.isArray(patch.mcpServers)) {
-      mcpHub.syncServers(settingsStore.getRaw().mcpServers);
+      mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
     }
     return updated;
   });
@@ -826,8 +826,9 @@ function registerIpc() {
 
   // External MCP Server Hub IPC
   ipcMain.handle('mcp:list-status', () => mcpHub.listStatus());
+  ipcMain.handle('mcp:presets', () => detectInstalledMcpApps());
   ipcMain.handle('mcp:reconnect', async () => {
-    mcpHub.syncServers(settingsStore.getRaw().mcpServers);
+    mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
     await mcpHub.connectEnabled();
     return mcpHub.listStatus();
   });
@@ -1005,8 +1006,8 @@ function registerIpc() {
         enabled: true,
       });
     }
-    const updated = settingsStore.update({ mcpServers: filtered });
-    mcpHub.syncServers(updated.mcpServers);
+    settingsStore.update({ mcpServers: filtered });
+    mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
     await mcpHub.connectEnabled();
     sendToRenderer('aura:settings-updated', settingsStore.getPublic());
     const st = mcpHub.listStatus().find((s) => s.id === 'builtin-android');
@@ -1606,15 +1607,16 @@ function registerIpc() {
         includeScreen: autoLook,
       });
 
+      const mcpSummary = mcpHub.buildConnectedSummary();
       const reply = await queryExternalMainAgent({
         baseUrl: settings.externalBaseUrl,
         apiKey: extKey,
         model: routed.model,
-        systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), run instant Windows quick actions, and call user-connected MCP Hub servers.`,
+        systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}${mcpSummary}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), run instant Windows quick actions, and call user-connected MCP Hub servers.`,
         prompt: effectivePrompt,
         imageBase64,
         history: payload.history,
-        extraMcpTools: mcpHub.listTools(),
+        extraMcpTools: mcpHub.selectToolsForPrompt(effectivePrompt, 18),
         enabledPacks: settings.commandPacks,
         onToken: (delta, fullText) => {
           sendToRenderer('aura:stream-delta', {
@@ -2207,7 +2209,7 @@ app.whenReady().then(() => {
   warRoom = new WarRoomManager();
   timerManager = new TimerManager();
   mcpHub = new McpHubManager();
-  mcpHub.syncServers(settingsStore.getRaw().mcpServers);
+  mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
   companionBridge = new CompanionBridgeServer(
     settingsStore,
     memoryStore,

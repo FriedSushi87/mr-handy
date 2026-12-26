@@ -25,6 +25,13 @@ data class AiTurnResult(
   val source: String
 )
 
+data class ExternalModelChoice(
+  val id: String,
+  val name: String,
+  val supportsVision: Boolean = false,
+  val supportsImage: Boolean = false
+)
+
 /**
  * Unified Multi-Provider AI Router for Android:
  * - Tier 0: Deterministic on-device fast-path ($0, <80ms)
@@ -404,7 +411,7 @@ class AiProviderRouter(
       val low = prompt.trim().lowercase()
       if (low.isEmpty()) return false
       return Regex(
-        "\\b(open|launch|close|quit|play|pause|skip|next|previous|volume|mute|unmute|brightness|flashlight|torch|ringer|vibrate|silent|camera|clipboard|alarm|alarms|timer|timers|countdown|calendar|event|schedule|appointment|contact|contacts|call|dial|text|sms|message|email|notification|notifications|battery|storage|ram|gps|location|where am i|navigate|directions|maps|screen|screenshot|look at my screen|what'?s on my screen|tap|click|swipe|scroll|type|press|go back|go home|app|apps|file|files|folder|sdcard|download|remember|save memory|my pc|home pc|computer|windows|desktop|discord|spotify|steam|routine|background agent|watcher|hourly|hour by hour|fetch url|http://|https://)\\b"
+        "\\b(open|launch|close|quit|play|pause|skip|next|previous|volume|mute|unmute|brightness|flashlight|torch|ringer|vibrate|silent|camera|clipboard|alarm|alarms|timer|timers|countdown|calendar|event|schedule|appointment|contact|contacts|call|dial|text|sms|message|email|notification|notifications|battery|storage|ram|gps|location|where am i|navigate|directions|maps|screen|screenshot|look at my screen|what'?s on my screen|tap|click|swipe|scroll|type|press|go back|go home|app|apps|file|files|folder|sdcard|download|remember|save memory|my pc|home pc|computer|windows|desktop|discord|spotify|steam|routine|background agent|watcher|hourly|hour by hour|fetch url|http://|https://|mcp|figma|canva|photocraft|vectorcraft|artcraft|blender|gimp|inkscape|ffmpeg|light|lights|lamp|thermostat|smart home|home assistant|notion|github)\\b"
       ).containsMatchIn(low)
     }
 
@@ -575,6 +582,26 @@ class AiProviderRouter(
           }
         }
       }
+      "remote_mcp_call" -> {
+        val mcpUrl = cfg.remoteMcpUrl.trim()
+        if (mcpUrl.isBlank()) {
+          JSONObject().put("ok", false).put("error", "No Remote HTTP MCP URL configured in Config -> MCP App Control.")
+        } else {
+          val action = args.optString("action", "list_tools").trim().lowercase()
+          val tok = prefs.getRemoteMcpToken()
+          if (action == "call_tool") {
+            val toolName = args.optString("tool_name", "").trim()
+            val toolArgs = try {
+              JSONObject(args.optString("arguments_json", "{}").ifBlank { "{}" })
+            } catch (_: Exception) {
+              JSONObject()
+            }
+            callRemoteHttpMcp(mcpUrl, tok, "tools/call", JSONObject().put("name", toolName).put("arguments", toolArgs))
+          } else {
+            callRemoteHttpMcp(mcpUrl, tok, "tools/list", JSONObject())
+          }
+        }
+      }
       else -> executor.executeLocalTool(name, args)
     }
     val ok = result.optBoolean("ok", false)
@@ -628,10 +655,13 @@ class AiProviderRouter(
       Triple("android_settings", "Adjust brightness (10-255), volume_media (0-15), or open wifi/bluetooth/display/battery panels.", obj("setting" to "brightness|volume_media|wifi|bluetooth|display|battery", "value" to "Optional numeric value", required = listOf("setting"))),
       Triple("android_notifications", "Read active notifications on the phone.", obj()),
       Triple("windows_pc_action", "Run a quick action or routine on the user's paired Home Windows PC (actions include mute_app, unmute_app, set_app_volume e.g. 'Spotify|40', windows_notifications e.g. 'mute_app:Discord' or 'disable sounds', close_app, volume_mute_on, volume_mute_off, play_music, launch_app, system_vitals, lock_pc).", obj("kind" to "quick_action|routine|pin_workshop", "action" to "Action or routine name", "value" to "Optional value", required = listOf("action"))),
-      Triple("windows_spawn_agent", "Spawn a background Researcher, Builder, Watcher, or Reminder agent on the user's paired Home Windows PC.", obj("kind" to "research|builder|watcher|reminder", "title" to "Short task title", "prompt" to "Detailed instructions", "delayMinutes" to "Optional delay for reminder", "intervalMinutes" to "Optional repeat interval for watcher", required = listOf("kind", "title", "prompt")))
+      Triple("windows_spawn_agent", "Spawn a background Researcher, Builder, Watcher, or Reminder agent on the user's paired Home Windows PC.", obj("kind" to "research|builder|watcher|reminder", "title" to "Short task title", "prompt" to "Detailed instructions", "delayMinutes" to "Optional delay for reminder", "intervalMinutes" to "Optional repeat interval for watcher", required = listOf("kind", "title", "prompt"))),
+      Triple("remote_mcp_call", "Call the user's configured standalone Remote HTTP MCP server (e.g. Home Assistant, Figma, Canva, Notion) directly from Android: action=list_tools or action=call_tool with tool_name and arguments_json.", obj("action" to "list_tools|call_tool", "tool_name" to "Exact tool name when calling", "arguments_json" to "JSON object string of arguments", required = listOf("action")))
     )
+    val hasRemoteMcp = prefs.loadConfig().remoteMcpUrl.isNotBlank()
     return all.filter { (name, _, _) ->
       when {
+        name == "remote_mcp_call" -> hasRemoteMcp
         name in setOf("android_web_search", "android_fetch_url", "android_weather") -> packs.webSearch
         name in setOf("android_play_media", "android_media_control") -> packs.mediaAudio
         name in setOf("android_alarms", "android_calendar", "android_calendar_read") -> packs.timersAlarms
@@ -1111,5 +1141,136 @@ class AiProviderRouter(
 
     val sec = String.format(java.util.Locale.US, "%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
     AiTurnResult("I completed those steps, sir — check the Activity tab for details.", "$sourceLabel • Tools • $sec")
+  }
+
+  /**
+   * Fetches available model IDs from OpenRouter or any OpenAI-compatible /models endpoint
+   * directly from Android so all 6 role dropdowns populate with live provider models.
+   */
+  suspend fun fetchExternalModels(
+    baseUrl: String,
+    apiKey: String
+  ): Triple<Boolean, List<ExternalModelChoice>, String> = withContext(Dispatchers.IO) {
+    val cleanUrl = baseUrl.ifBlank { "https://openrouter.ai/api/v1" }.trimEnd('/')
+    val reqBuilder = Request.Builder()
+      .url("$cleanUrl/models")
+      .header("HTTP-Referer", "https://github.com/FriedSushi87/mr-handy")
+      .header("X-Title", "Mr. Handy Android")
+      .get()
+    if (apiKey.isNotBlank()) {
+      reqBuilder.header("Authorization", "Bearer $apiKey")
+    }
+    try {
+      http.newCall(reqBuilder.build()).execute().use { res ->
+        if (!res.isSuccessful) {
+          return@withContext Triple(false, emptyList(), "HTTP ${res.code} loading models")
+        }
+        val raw = res.body?.string().orEmpty()
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("data") ?: JSONArray()
+        val out = mutableListOf<ExternalModelChoice>()
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val id = obj.optString("id").trim()
+          if (id.isBlank()) continue
+          val name = obj.optString("name", id).ifBlank { id }
+          val arch = obj.optJSONObject("architecture")
+          val modality = arch?.optString("modality", "").orEmpty().lowercase()
+          val inputMods = arch?.optJSONArray("input_modalities")?.toString().orEmpty().lowercase()
+          val outputMods = arch?.optJSONArray("output_modalities")?.toString().orEmpty().lowercase()
+          val idLower = id.lowercase()
+          val hasVision = modality.contains("image->") || inputMods.contains("image") ||
+            idLower.contains("vision") || idLower.contains("gpt-4o") || idLower.contains("gpt-5") ||
+            idLower.contains("claude-3") || idLower.contains("claude-4") || idLower.contains("claude-sonnet") ||
+            idLower.contains("gemini") || idLower.contains("qwen2.5-vl") || idLower.contains("qwen-vl")
+          val hasImageOut = modality.contains("->image") || outputMods.contains("image") ||
+            idLower.contains("flux") || idLower.contains("dall-e") || idLower.contains("imagen") ||
+            idLower.contains("image-preview") || idLower.contains("gpt-image")
+          out.add(ExternalModelChoice(id = id, name = name, supportsVision = hasVision, supportsImage = hasImageOut))
+        }
+        Triple(true, out.distinctBy { it.id }, "Loaded ${out.size} live models from provider.")
+      }
+    } catch (e: Exception) {
+      Triple(false, emptyList(), "Could not fetch models: ${e.message ?: "network error"}")
+    }
+  }
+
+  /**
+   * Streamable HTTP / JSON-RPC MCP client for Android standalone remote MCP access
+   * (e.g., Home Assistant, Canva, Figma, Notion, or LAN MCP servers when PC is off).
+   */
+  suspend fun callRemoteHttpMcp(
+    endpointUrl: String,
+    bearerToken: String,
+    method: String,
+    params: JSONObject
+  ): JSONObject = withContext(Dispatchers.IO) {
+    val cleanUrl = endpointUrl.trim()
+    if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+      return@withContext JSONObject().put("ok", false).put("error", "Invalid HTTP MCP URL.")
+    }
+    var sessionId = ""
+    fun sendRpc(m: String, p: JSONObject, reqId: Int?): JSONObject {
+      val payload = JSONObject().put("jsonrpc", "2.0").put("method", m).put("params", p)
+      if (reqId != null) payload.put("id", reqId)
+      val rb = Request.Builder()
+        .url(cleanUrl)
+        .header("Accept", "application/json, text/event-stream")
+        .post(payload.toString().toRequestBody(jsonMedia))
+      if (bearerToken.isNotBlank()) {
+        val tok = bearerToken.trim()
+        rb.header("Authorization", if (tok.startsWith("Bearer ", ignoreCase = true)) tok else "Bearer $tok")
+      }
+      if (sessionId.isNotBlank()) rb.header("Mcp-Session-Id", sessionId)
+      http.newCall(rb.build()).execute().use { res ->
+        res.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() }?.let { sessionId = it }
+        if (!res.isSuccessful) {
+          throw RuntimeException("HTTP ${res.code}: ${res.body?.string().orEmpty().take(180)}")
+        }
+        val raw = res.body?.string().orEmpty().trim()
+        if (raw.isEmpty()) return JSONObject()
+        val ct = res.header("Content-Type").orEmpty().lowercase()
+        if (ct.contains("text/event-stream")) {
+          var last: JSONObject? = null
+          for (line in raw.lines()) {
+            val t = line.trim()
+            if (!t.startsWith("data:")) continue
+            val d = t.removePrefix("data:").trim()
+            if (d.isBlank() || d == "[DONE]") continue
+            try { last = JSONObject(d) } catch (_: Exception) {}
+          }
+          return last ?: JSONObject()
+        }
+        return JSONObject(raw)
+      }
+    }
+    try {
+      sendRpc(
+        "initialize",
+        JSONObject()
+          .put("protocolVersion", "2024-11-05")
+          .put("capabilities", JSONObject())
+          .put("clientInfo", JSONObject().put("name", "mr-handy-android").put("version", "0.9.0")),
+        1
+      )
+      try { sendRpc("notifications/initialized", JSONObject(), null) } catch (_: Exception) {}
+      val reply = sendRpc(method, params, 2)
+      val err = reply.optJSONObject("error")
+      if (err != null) {
+        JSONObject().put("ok", false).put("error", err.optString("message", err.toString()))
+      } else {
+        JSONObject().put("ok", true).put("result", reply.opt("result") ?: JSONObject())
+      }
+    } catch (e: Exception) {
+      JSONObject().put("ok", false).put("error", e.message ?: "Remote MCP call failed")
+    }
+  }
+
+  suspend fun testRemoteMcp(url: String, token: String): Pair<Boolean, String> {
+    val res = callRemoteHttpMcp(url, token, "tools/list", JSONObject())
+    if (!res.optBoolean("ok")) return false to res.optString("error", "Connection failed")
+    val tools = res.optJSONObject("result")?.optJSONArray("tools")
+    val count = tools?.length() ?: 0
+    return true to "Connected! Discovered $count remote MCP tools."
   }
 }

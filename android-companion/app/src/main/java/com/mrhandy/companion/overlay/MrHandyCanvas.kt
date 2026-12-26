@@ -2,9 +2,12 @@ package com.mrhandy.companion.overlay
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
@@ -28,8 +31,9 @@ import kotlin.math.sin
 
 /**
  * Pure Jetpack Compose animated 3-armed hovering Mr. Handy butler robot.
- * Mirrors the desktop Canvas avatar (plasma hover jet, 3 arms, 3 optical eye stalks,
- * glowing chest equalizer, and state-aware aura halo).
+ * Mirrors the desktop Canvas avatar (plasma hover jet + rising ember sparks,
+ * 3 articulated arms, 3 async-blinking optical eye stalks, brushed-chrome rim +
+ * collar rivets, glowing chest equalizer, velocity drag tilt, and state-aware aura).
  */
 @Composable
 fun MrHandyAvatar(
@@ -37,6 +41,7 @@ fun MrHandyAvatar(
   audioLevel: Float,
   theme: ThemePalette = ThemePalette.SLATE,
   emoteTick: Int = 0,
+  dragTiltDeg: Float = 0f,
   modifier: Modifier = Modifier
 ) {
   val inf = rememberInfiniteTransition(label = "handyLoop")
@@ -48,6 +53,23 @@ fun MrHandyAvatar(
       repeatMode = RepeatMode.Restart
     ),
     label = "phase"
+  )
+  val slowCycle by inf.animateFloat(
+    initialValue = 0f,
+    targetValue = 1f,
+    animationSpec = infiniteRepeatable(
+      animation = tween(durationMillis = 9600, easing = LinearEasing),
+      repeatMode = RepeatMode.Restart
+    ),
+    label = "slowCycle"
+  )
+  val smoothDragTilt by animateFloatAsState(
+    targetValue = dragTiltDeg.coerceIn(-16f, 16f),
+    animationSpec = spring(
+      dampingRatio = Spring.DampingRatioMediumBouncy,
+      stiffness = Spring.StiffnessMediumLow
+    ),
+    label = "dragTilt"
   )
 
   val accent = when (state) {
@@ -68,10 +90,20 @@ fun MrHandyAvatar(
   val energy = audioLevel.coerceIn(0f, 1f)
   val busy = state == ButlerState.THINKING || state == ButlerState.ACTING
 
+  // Asynchronous eye-blink curve (0 = open, 1 = fully blinked shut)
+  fun blinkAmount(cycleOffset: Float): Float {
+    val t = (slowCycle + cycleOffset) % 1f
+    return when {
+      t < 0.015f -> t / 0.015f
+      t < 0.032f -> 1f - (t - 0.015f) / 0.017f
+      else -> 0f
+    }
+  }
+
   Canvas(modifier = modifier) {
     val s = minOf(size.width, size.height) / 220f
     val bob = sin(phase * 1.5f) * 4.5f - energy * 4f
-    val swayDeg = sin(phase) * 2.2f + if (emoteTick > 0) sin(phase * 3f) * 6f else 0f
+    val swayDeg = sin(phase) * 2.2f + smoothDragTilt + if (emoteTick > 0) sin(phase * 3f) * 6f else 0f
 
     withTransform({
       translate(left = size.width / 2f, top = size.height / 2f + bob * s)
@@ -100,7 +132,7 @@ fun MrHandyAvatar(
         )
       }
 
-      // 2. Plasma Hover Thruster Flame
+      // 2. Plasma Hover Thruster Flame + Rising Ember Sparks
       val flameLen = 36f + energy * 22f + (if (busy) 10f else 0f) + sin(phase * 8f) * 4.5f
       val flamePath = Path().apply {
         moveTo(-11f, 48f)
@@ -121,6 +153,20 @@ fun MrHandyAvatar(
           endY = 48f + flameLen
         )
       )
+
+      // Thruster plasma ember sparks
+      val sparkTint = if (state == ButlerState.LISTENING) Color(0xFF6EE7B7) else Color(0xFFFFD166)
+      for (i in 0 until 4) {
+        val sp = ((phase / (2.0 * PI).toFloat()) * 2.5f + i * 0.27f) % 1f
+        val sx = sin(sp * 9f + i * 1.9f) * (6f + sp * 10f)
+        val sy = 54f + sp * (flameLen + 14f)
+        val alpha = (1f - sp).coerceIn(0f, 1f) * (0.55f + energy * 0.35f)
+        drawCircle(
+          color = sparkTint.copy(alpha = alpha),
+          radius = (2.4f - sp * 1.4f).coerceAtLeast(0.8f),
+          center = Offset(sx, sy)
+        )
+      }
 
       // Thruster Nozzle
       val nozzle = Path().apply {
@@ -192,9 +238,19 @@ fun MrHandyAvatar(
         radius = bodyR,
         center = Offset(0f, 0f)
       )
+      // Brushed-chrome accent rim reflection along upper dome
+      drawArc(
+        color = accent.copy(alpha = 0.45f),
+        startAngle = 205f,
+        sweepAngle = 110f,
+        useCenter = false,
+        topLeft = Offset(-bodyR + 3f, -bodyR + 3f),
+        size = Size((bodyR - 3f) * 2f, (bodyR - 3f) * 2f),
+        style = Stroke(width = 2.4f, cap = StrokeCap.Round)
+      )
       drawCircle(Color(0xFF121A26), radius = bodyR, center = Offset.Zero, style = Stroke(width = 3.2f))
 
-      // Waist band
+      // Waist band + 5 metallic collar rivets
       drawRoundRect(
         color = Color(0xFF47596D),
         topLeft = Offset(-40f, 20f),
@@ -208,6 +264,10 @@ fun MrHandyAvatar(
         cornerRadius = CornerRadius(4f, 4f),
         style = Stroke(width = 2f)
       )
+      for (rx in listOf(-30f, -15f, 0f, 15f, 30f)) {
+        drawCircle(Color(0xFF1A2433), radius = 2.1f, center = Offset(rx, 24.5f))
+        drawCircle(Color(0xFFDCE8F4), radius = 1.15f, center = Offset(rx - 0.35f, 24.1f))
+      }
 
       // Glowing Chest 5-Bar Voice Equalizer
       drawRoundRect(
@@ -242,8 +302,15 @@ fun MrHandyAvatar(
         size = Size(24f, 12f)
       )
 
-      // 5. Three Optical Camera Eye Stalks
-      fun drawEyeStalk(base: Offset, head: Offset, headR: Float) {
+      // 5. Three Optical Camera Eye Stalks (with async blinking & scanning pupils)
+      val lookX = when {
+        busy -> sin(phase * 2.5f) * 3.0f
+        abs(smoothDragTilt) > 1.5f -> (smoothDragTilt / 16f) * 3.0f
+        else -> sin(slowCycle * (2.0 * PI).toFloat()) * 1.6f
+      }
+      val lookY = if (busy) cos(phase * 2.5f) * 1.4f else sin(slowCycle * (4.0 * PI).toFloat()) * 0.8f
+
+      fun drawEyeStalk(base: Offset, head: Offset, headR: Float, blinkOffset: Float) {
         val stalk = Path().apply {
           moveTo(base.x, base.y)
           quadraticTo((base.x + head.x) / 2f, base.y - 14f, head.x, head.y)
@@ -263,27 +330,46 @@ fun MrHandyAvatar(
         drawCircle(Color(0xFF121A26), radius = headR, center = head, style = Stroke(width = 2.6f))
         drawCircle(Color(0xFF0C131D), radius = headR * 0.68f, center = head)
 
-        val irisR = headR * (0.46f + energy * 0.14f)
-        drawCircle(
-          brush = Brush.radialGradient(
-            colors = listOf(Color.White, accent, accent.copy(alpha = 0.78f)),
-            center = head,
-            radius = irisR
-          ),
-          radius = irisR,
-          center = head
-        )
-        drawCircle(
-          color = Color.White.copy(alpha = 0.9f),
-          radius = if (headR > 15f) 2.5f else 1.8f,
-          center = Offset(head.x - irisR * 0.32f, head.y - irisR * 0.32f)
-        )
+        val blink = if (state == ButlerState.LISTENING) 0f else blinkAmount(blinkOffset)
+        val openScale = (1f - blink).coerceIn(0.08f, 1f)
+        val irisCenter = Offset(head.x + lookX, head.y + lookY)
+        val irisR = headR * (0.46f + energy * 0.14f + (if (state == ButlerState.LISTENING) 0.06f else 0f))
+
+        if (openScale > 0.15f) {
+          withTransform({
+            scale(scaleX = 1f, scaleY = openScale, pivot = head)
+          }) {
+            drawCircle(
+              brush = Brush.radialGradient(
+                colors = listOf(Color.White, accent, accent.copy(alpha = 0.78f)),
+                center = irisCenter,
+                radius = irisR
+              ),
+              radius = irisR,
+              center = irisCenter
+            )
+            drawCircle(
+              color = Color.White.copy(alpha = 0.9f),
+              radius = if (headR > 15f) 2.5f else 1.8f,
+              center = Offset(irisCenter.x - irisR * 0.32f, irisCenter.y - irisR * 0.32f)
+            )
+          }
+        } else {
+          // Closed mechanical shutter line
+          drawLine(
+            color = accent.copy(alpha = 0.8f),
+            start = Offset(head.x - headR * 0.55f, head.y),
+            end = Offset(head.x + headR * 0.55f, head.y),
+            strokeWidth = 2f,
+            cap = StrokeCap.Round
+          )
+        }
       }
 
       val eyeBob = sin(phase * 2f) * 1.6f
-      drawEyeStalk(Offset(-24f, -34f), Offset(-44f, -56f + eyeBob), 13.5f)
-      drawEyeStalk(Offset(24f, -34f), Offset(44f, -56f - eyeBob), 13.5f)
-      drawEyeStalk(Offset(0f, -40f), Offset(0f, -68f + eyeBob * 0.6f), 16.5f)
+      drawEyeStalk(Offset(-24f, -34f), Offset(-44f, -56f + eyeBob), 13.5f, 0.12f)
+      drawEyeStalk(Offset(24f, -34f), Offset(44f, -56f - eyeBob), 13.5f, 0.48f)
+      drawEyeStalk(Offset(0f, -40f), Offset(0f, -68f + eyeBob * 0.6f), 16.5f, 0.0f)
     }
   }
 }

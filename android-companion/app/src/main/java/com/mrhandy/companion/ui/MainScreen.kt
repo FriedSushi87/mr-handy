@@ -2,6 +2,7 @@ package com.mrhandy.companion.ui
 
 import android.Manifest
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,17 +33,25 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.UploadFile
@@ -80,6 +89,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mrhandy.companion.BuildConfig
 import com.mrhandy.companion.MrHandyApp
+import com.mrhandy.companion.ai.ExternalModelChoice
 import com.mrhandy.companion.automation.HandyNotificationService
 import com.mrhandy.companion.data.AppUpdateInfo
 import com.mrhandy.companion.data.ButlerState
@@ -105,14 +116,18 @@ import com.mrhandy.companion.data.ProviderMode
 import com.mrhandy.companion.data.ThemePalette
 import com.mrhandy.companion.data.VoiceOutputMode
 import com.mrhandy.companion.overlay.MrHandyAvatar
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val HandyDarkBg = Color(0xFF090E1A)
-private val HandySurface = Color(0xFF131B2E)
+private val HandyDarkBg = Color(0xFF0F172A)
+private val HandyTopBar = Color(0xFF0B1120)
+private val HandySurface = Color(0xFF1B2336)
+private val HandySurfaceMuted = Color(0xFF272F42)
 private val HandyAccent = Color(0xFF38BDF8)
+private val HandyBorder = Color(0x2EFFFFFF)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -160,7 +175,7 @@ fun MrHandyRootScreen(
       containerColor = HandyDarkBg,
       topBar = {
         TopAppBar(
-          colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0E1526)),
+          colors = TopAppBarDefaults.topAppBarColors(containerColor = HandyTopBar),
           title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
               MrHandyAvatar(
@@ -231,7 +246,7 @@ fun MrHandyRootScreen(
         )
       },
       bottomBar = {
-        NavigationBar(containerColor = Color(0xFF0E1526)) {
+        NavigationBar(containerColor = HandyTopBar) {
           NavigationBarItem(
             selected = tabIndex == 0,
             onClick = { tabIndex = 0 },
@@ -457,11 +472,27 @@ private fun ConversationTab(
                 fontWeight = FontWeight.Bold
               )
               if (!isUser) {
-                IconButton(
-                  onClick = { clipboard.setText(AnnotatedString(msg.text)) },
-                  modifier = Modifier.size(22.dp)
-                ) {
-                  Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                  IconButton(
+                    onClick = {
+                      if (state == ButlerState.SPEAKING) app.stopVoiceNow()
+                      else app.speakMessageText(msg.text)
+                    },
+                    modifier = Modifier.size(24.dp)
+                  ) {
+                    Icon(
+                      if (state == ButlerState.SPEAKING) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                      contentDescription = "Speak reply",
+                      tint = if (state == ButlerState.SPEAKING) Color(0xFFF87171) else Color(0xFF94A3B8),
+                      modifier = Modifier.size(15.dp)
+                    )
+                  }
+                  IconButton(
+                    onClick = { clipboard.setText(AnnotatedString(msg.text)) },
+                    modifier = Modifier.size(24.dp)
+                  ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                  }
                 }
               }
             }
@@ -862,12 +893,20 @@ private fun AgentActivityTab(app: MrHandyApp) {
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
     SectionCard("Cross-Device Bridge Status") {
-      Text(
-        if (bridgeOnline) "🟢 Connected live to Home Windows PC via WebSocket"
-        else "⚪ Standalone Mobile Mode (Pair with Home PC in Config for Local Qwen4 + PC Control)",
-        fontSize = 12.5.sp,
-        color = if (bridgeOnline) Color(0xFF6EE7B7) else Color(0xFFCBD5E1)
-      )
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(
+          if (bridgeOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
+          contentDescription = null,
+          tint = if (bridgeOnline) Color(0xFF34D399) else Color(0xFF94A3B8),
+          modifier = Modifier.size(18.dp)
+        )
+        Text(
+          if (bridgeOnline) "Connected live to Home Windows PC via WebSocket"
+          else "Standalone Mobile Mode (Pair with Home PC in Config for Local Qwen4 + PC Control)",
+          fontSize = 12.5.sp,
+          color = if (bridgeOnline) Color(0xFF6EE7B7) else Color(0xFFCBD5E1)
+        )
+      }
       if (routines.isNotEmpty()) {
         Spacer(Modifier.height(8.dp))
         Text("Synced Voice Routines (Tap to Run on Home PC):", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
@@ -971,19 +1010,122 @@ private fun ConfigurationTab(
 
   var bridgeUrlInput by remember(cfg) { mutableStateOf(cfg.bridgeUrl) }
   var bridgeLanInput by remember(cfg) { mutableStateOf(cfg.bridgeLanUrl) }
+  var remoteMcpUrlInput by remember(cfg) { mutableStateOf(cfg.remoteMcpUrl) }
+  var remoteMcpTokenInput by remember { mutableStateOf("") }
+  var remoteMcpStatus by remember { mutableStateOf("") }
   var pairCodeInput by remember { mutableStateOf("") }
   var feedback by remember { mutableStateOf("") }
 
   var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
   var updateProgress by remember { mutableIntStateOf(-1) }
   var modelMenuOpen by remember { mutableStateOf(false) }
+  var liveModels by remember { mutableStateOf<List<ExternalModelChoice>>(emptyList()) }
+  var fetchingModels by remember { mutableStateOf(false) }
+  var modelFetchMsg by remember { mutableStateOf("") }
+  var autoSavedVisible by remember { mutableStateOf(false) }
+  val uiScope = rememberCoroutineScope()
   val britishVoices = remember { app.listBritishVoices() }
+
+  fun persistQuick(
+    pMode: ProviderMode = providerMode,
+    gModel: String = geminiModel,
+    gThink: String = geminiThinkingLevel,
+    fast: String = orFast,
+    smart: String = orSmart,
+    desktop: String = orDesktop,
+    vision: String = orVision,
+    search: String = orSearch,
+    image: String = orImage,
+    vMode: VoiceOutputMode = voiceMode,
+    prefVoice: String = preferredVoice,
+    packId: String = offlinePackId,
+    kSpk: Int = kokoroSpeakerId,
+    vSpd: Float = voiceSpeed,
+    vExp: Float = voiceExpressiveness,
+    autoSpk: Boolean = autoSpeakTyped,
+    packs: CommandPackToggles = commandPacks,
+    th: ThemePalette = theme,
+    confirm: Boolean = confirmDestructive,
+    fSize: Float = floatingSize
+  ) {
+    app.quickSaveConfig(
+      cfg.copy(
+        providerMode = pMode,
+        geminiModel = gModel,
+        geminiThinkingLevel = gThink,
+        openRouterBaseUrl = orUrl.trim(),
+        openRouterFastModel = fast.trim(),
+        openRouterSmartModel = smart.trim(),
+        openRouterDesktopModel = desktop.trim(),
+        openRouterVisionModel = vision.trim(),
+        openRouterSearchModel = search.trim(),
+        openRouterImageModel = image.trim(),
+        voiceMode = vMode,
+        preferredTtsVoice = prefVoice,
+        offlineVoicePackId = packId,
+        kokoroSpeakerId = kSpk,
+        voiceSpeed = vSpd,
+        voiceExpressiveness = vExp,
+        autoSpeakTypedReplies = autoSpk,
+        commandPacks = packs,
+        theme = th,
+        confirmDestructive = confirm,
+        floatingSizeDp = fSize.toInt()
+      )
+    )
+    autoSavedVisible = true
+    uiScope.launch {
+      delay(1800L)
+      autoSavedVisible = false
+    }
+  }
+
   val geminiPresets = listOf(
     "gemini-3.5-flash-lite" to "Auto Smart (3.5 Flash-Lite -> Hydrogen/Neon/Carbon)",
     "gemini-3.8-flash" to "Gemini 3.8 Flash (Fast & Capable)",
     "gemini-4-hydrogen" to "Gemini 4 Hydrogen (Coding & Reasoning)",
     "gemini-4-neon" to "Gemini 4 Neon (Frontier MCP & Tools)",
     "gemini-4-carbon" to "Gemini 4 Carbon (Deep Thinker — Slower/Pricier)"
+  )
+  val fastPresets = listOf(
+    "google/gemini-2.5-flash" to "Gemini 2.5 Flash (Fast & Cheap)",
+    "openai/gpt-4o-mini" to "GPT-4o Mini (Snappy Everyday)",
+    "anthropic/claude-3.5-haiku" to "Claude 3.5 Haiku (Fast Concise)",
+    "deepseek/deepseek-chat-v3-0324" to "DeepSeek V3 (Budget Fast)",
+    "qwen/qwen-2.5-72b-instruct" to "Qwen 2.5 72B Instruct"
+  )
+  val smartPresets = listOf(
+    "anthropic/claude-sonnet-4" to "Claude Sonnet 4 (Flagship Reasoning)",
+    "openai/gpt-4o" to "GPT-4o (All-Rounder)",
+    "openai/o3-mini" to "OpenAI o3-mini (Deep Reasoning)",
+    "google/gemini-2.5-pro" to "Gemini 2.5 Pro (Long Context)",
+    "deepseek/deepseek-r1" to "DeepSeek R1 (Open Reasoner)"
+  )
+  val desktopPresets = listOf(
+    "" to "Auto (Use Smart Model)",
+    "anthropic/claude-sonnet-4" to "Claude Sonnet 4 (Best Tool/MCP)",
+    "openai/gpt-4o" to "GPT-4o (Strong Function Calling)",
+    "google/gemini-2.5-pro" to "Gemini 2.5 Pro (Desktop & Tools)"
+  )
+  val visionPresets = listOf(
+    "" to "Auto (Use Smart Model)",
+    "openai/gpt-4o" to "GPT-4o Vision (Sharp Screen OCR)",
+    "anthropic/claude-sonnet-4" to "Claude Sonnet 4 Vision",
+    "google/gemini-2.5-flash" to "Gemini 2.5 Flash Vision (Fast)",
+    "qwen/qwen2.5-vl-72b-instruct" to "Qwen 2.5 VL 72B Vision"
+  )
+  val searchPresets = listOf(
+    "" to "Auto (Use Fast Model)",
+    "perplexity/sonar-pro" to "Perplexity Sonar Pro (Live Search)",
+    "perplexity/sonar" to "Perplexity Sonar (Fast Search)",
+    "google/gemini-2.5-flash" to "Gemini 2.5 Flash",
+    "openai/gpt-4o-mini-search-preview" to "GPT-4o Mini Search"
+  )
+  val imagePresets = listOf(
+    "" to "None / Gemini Nano Banana",
+    "black-forest-labs/flux-1.1-pro" to "FLUX 1.1 Pro (High Detail)",
+    "google/gemini-2.5-flash-image-preview" to "Gemini 2.5 Flash Image",
+    "openai/gpt-image-1" to "OpenAI GPT Image 1"
   )
 
   Column(
@@ -993,13 +1135,35 @@ private fun ConfigurationTab(
       .padding(12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
+    // Live Auto-Save indicator pill
+    AnimatedVisibility(visible = autoSavedVisible) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
+      ) {
+        Surface(
+          color = Color(0x3322C55E),
+          shape = RoundedCornerShape(999.dp),
+          modifier = Modifier.border(1.dp, Color(0x6622C55E), RoundedCornerShape(999.dp))
+        ) {
+          Text(
+            "Saved ✓",
+            color = Color(0xFF86EFAC),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+          )
+        }
+      }
+    }
+
     // Home PC Companion Pairing (QR Code + Dual LAN/Remote URLs + API Key Sync)
     SectionCard(
       title = "Pair with Home Windows PC (Companion Bridge)",
       helpText = "Connects your phone to your Home PC for bidirectional chat sync, memory sync, file transfers, PC controls, and $0 Local Qwen4. When you're home on Wi-Fi it automatically prefers your LAN URL; when away it switches to your Remote URL (Tailscale or Cloudflare Tunnel)."
     ) {
       Text(
-        "Scan the QR code in Windows Settings -> Companion Bridge for instant setup (auto-fills Remote + Home Wi-Fi LAN URLs & syncs API keys into Android Keystore), or enter manually below.",
+        "Scan the QR code in Windows Settings -> Companion Bridge for instant setup (auto-fills Remote + Home Wi-Fi LAN URLs & syncs API keys into Android Keystore), or expand manual setup below.",
         fontSize = 11.5.sp,
         color = Color(0xFF94A3B8)
       )
@@ -1019,40 +1183,6 @@ private fun ConfigurationTab(
         Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
         Text("Scan Windows PC Pairing QR Code")
-      }
-      Spacer(Modifier.height(8.dp))
-      OutlinedTextField(
-        value = bridgeUrlInput,
-        onValueChange = { bridgeUrlInput = it },
-        label = { Text("Remote / Primary Bridge URL") },
-        placeholder = { Text("https://xxxx.trycloudflare.com") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-      Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = bridgeLanInput,
-        onValueChange = { bridgeLanInput = it },
-        label = { Text("Home Wi-Fi LAN URL (Auto-preferred when home)") },
-        placeholder = { Text("http://192.168.0.96:17892") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-      Spacer(Modifier.height(6.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(
-          value = pairCodeInput,
-          onValueChange = { pairCodeInput = it.filter { ch -> ch.isDigit() }.take(6) },
-          label = { Text("6-Digit Code") },
-          singleLine = true,
-          modifier = Modifier.weight(1f)
-        )
-        Button(onClick = {
-          app.pairWithHomePc(bridgeUrlInput, pairCodeInput, lanFallback = bridgeLanInput) { ok, msg ->
-            feedback = msg
-            if (ok) pairCodeInput = ""
-          }
-        }) { Text("Pair") }
       }
       if (cfg.hasBridgeToken) {
         Spacer(Modifier.height(8.dp))
@@ -1075,8 +1205,48 @@ private fun ConfigurationTab(
           "Synced Profile: Location=${profile.location.ifBlank { "—" }} • Music=${profile.musicService.ifBlank { "—" }} • Units=${profile.units}",
           fontSize = 11.sp,
           color = Color(0xFF7DD3FC),
-          modifier = Modifier.padding(top = 4.dp)
+          modifier = Modifier.padding(top = 6.dp)
         )
+      }
+      Spacer(Modifier.height(8.dp))
+      CollapsibleSubsection(
+        title = "Manual Bridge URLs & 6-Digit Pairing",
+        badge = if (cfg.hasBridgeToken) "Paired" else "Not Paired",
+        initiallyExpanded = !cfg.hasBridgeToken
+      ) {
+        OutlinedTextField(
+          value = bridgeUrlInput,
+          onValueChange = { bridgeUrlInput = it },
+          label = { Text("Remote / Primary Bridge URL") },
+          placeholder = { Text("https://xxxx.trycloudflare.com") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+          value = bridgeLanInput,
+          onValueChange = { bridgeLanInput = it },
+          label = { Text("Home Wi-Fi LAN URL (Auto-preferred when home)") },
+          placeholder = { Text("http://192.168.0.96:17892") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+          OutlinedTextField(
+            value = pairCodeInput,
+            onValueChange = { pairCodeInput = it.filter { ch -> ch.isDigit() }.take(6) },
+            label = { Text("6-Digit Code") },
+            singleLine = true,
+            modifier = Modifier.weight(1f)
+          )
+          Button(onClick = {
+            app.pairWithHomePc(bridgeUrlInput, pairCodeInput, lanFallback = bridgeLanInput) { ok, msg ->
+              feedback = msg
+              if (ok) pairCodeInput = ""
+            }
+          }) { Text("Pair") }
+        }
       }
     }
 
@@ -1087,10 +1257,17 @@ private fun ConfigurationTab(
     ) {
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         ProviderMode.entries.forEach { m ->
-          FilterChip(selected = providerMode == m, onClick = { providerMode = m }, label = { Text(m.label, fontSize = 11.sp) })
+          FilterChip(
+            selected = providerMode == m,
+            onClick = {
+              providerMode = m
+              persistQuick(pMode = m)
+            },
+            label = { Text(m.label, fontSize = 11.sp) }
+          )
         }
       }
-      Spacer(Modifier.height(6.dp))
+      Spacer(Modifier.height(8.dp))
       val activePresetLabel = geminiPresets.firstOrNull { it.first == geminiModel }?.second ?: geminiModel
       Box(modifier = Modifier.fillMaxWidth()) {
         OutlinedButton(
@@ -1098,12 +1275,13 @@ private fun ConfigurationTab(
           modifier = Modifier.fillMaxWidth()
         ) {
           Text(
-            "Gemini Model: $activePresetLabel ▾",
+            "Gemini Model: $activePresetLabel",
             fontSize = 12.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
           )
+          Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
         }
         DropdownMenu(
           expanded = modelMenuOpen,
@@ -1115,6 +1293,7 @@ private fun ConfigurationTab(
               onClick = {
                 geminiModel = id
                 modelMenuOpen = false
+                persistQuick(gModel = id)
               }
             )
           }
@@ -1126,7 +1305,10 @@ private fun ConfigurationTab(
         listOf("minimal" to "Minimal (Fastest)", "low" to "Low (Balanced)", "medium" to "Medium (Deeper)").forEach { (lvl, lbl) ->
           FilterChip(
             selected = geminiThinkingLevel == lvl,
-            onClick = { geminiThinkingLevel = lvl },
+            onClick = {
+              geminiThinkingLevel = lvl
+              persistQuick(gThink = lvl)
+            },
             label = { Text(lbl, fontSize = 11.sp) }
           )
         }
@@ -1140,55 +1322,127 @@ private fun ConfigurationTab(
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
       )
-      Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = orFast,
-        onValueChange = { orFast = it },
-        label = { Text("OpenRouter Fast Model (Everyday Chat)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
+      Spacer(Modifier.height(10.dp))
+
+      // OpenRouter / OpenAI-Compatible Models with Live Fetch + 6 Populated Dropdowns
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text("OpenRouter / External Models", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFCBD5E1))
+        OutlinedButton(
+          enabled = !fetchingModels,
+          onClick = {
+            fetchingModels = true
+            modelFetchMsg = "Fetching live models…"
+            app.fetchOpenRouterModels(orUrl, orKeyInput) { ok, list, msg ->
+              fetchingModels = false
+              if (ok) liveModels = list
+              modelFetchMsg = msg
+            }
+          },
+          modifier = Modifier.height(30.dp)
+        ) {
+          Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+          Spacer(Modifier.width(4.dp))
+          Text(if (fetchingModels) "Loading…" else "Fetch Live Models", fontSize = 11.sp)
+        }
+      }
+      if (modelFetchMsg.isNotBlank()) {
+        Text(
+          modelFetchMsg,
+          fontSize = 11.sp,
+          color = if (liveModels.isNotEmpty()) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
+          modifier = Modifier.padding(top = 3.dp, bottom = 4.dp)
+        )
+      }
+      Spacer(Modifier.height(4.dp))
+
+      val liveFastOptions = remember(liveModels) {
+        liveModels.take(35).map { it.id to "${it.name} (${it.id})" }
+      }
+      val liveVisionOptions = remember(liveModels) {
+        liveModels.filter { it.supportsVision }.take(30).map { it.id to "${it.name} (${it.id})" }
+      }
+      val liveImageOptions = remember(liveModels) {
+        liveModels.filter { it.supportsImage }.take(25).map { it.id to "${it.name} (${it.id})" }
+      }
+
+      RoleModelDropdownField(
+        roleLabel = "Fast Model (Everyday Chat)",
+        currentValue = orFast,
+        presets = fastPresets,
+        liveOptions = liveFastOptions,
+        onSelect = { next ->
+          orFast = next
+          persistQuick(fast = next)
+        }
       )
       Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = orSmart,
-        onValueChange = { orSmart = it },
-        label = { Text("OpenRouter Smart Model (Reasoning & Code)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
+      RoleModelDropdownField(
+        roleLabel = "Smart Model (Reasoning & Code)",
+        currentValue = orSmart,
+        presets = smartPresets,
+        liveOptions = liveFastOptions,
+        onSelect = { next ->
+          orSmart = next
+          persistQuick(smart = next)
+        }
       )
-      Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = orDesktop,
-        onValueChange = { orDesktop = it },
-        label = { Text("OpenRouter Desktop/MCP Model (Blank = Smart)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-      Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = orVision,
-        onValueChange = { orVision = it },
-        label = { Text("OpenRouter Vision Model (Blank = Smart)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-      Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = orSearch,
-        onValueChange = { orSearch = it },
-        label = { Text("OpenRouter Web Search Model (Blank = Fast)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-      Spacer(Modifier.height(6.dp))
-      OutlinedTextField(
-        value = orImage,
-        onValueChange = { orImage = it },
-        label = { Text("OpenRouter Image Gen Model (Optional)") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-      )
-      Spacer(Modifier.height(6.dp))
+      Spacer(Modifier.height(8.dp))
+
+      val customOverrideCount = listOf(orDesktop, orVision, orSearch, orImage).count { it.isNotBlank() }
+      CollapsibleSubsection(
+        title = "Advanced Role Overrides (Desktop, Vision, Search, Image)",
+        badge = if (customOverrideCount == 0) "Auto-fallback" else "$customOverrideCount custom",
+        initiallyExpanded = false
+      ) {
+        RoleModelDropdownField(
+          roleLabel = "Desktop / MCP Agent Model",
+          currentValue = orDesktop,
+          presets = desktopPresets,
+          liveOptions = liveFastOptions,
+          onSelect = { next ->
+            orDesktop = next
+            persistQuick(desktop = next)
+          }
+        )
+        Spacer(Modifier.height(6.dp))
+        RoleModelDropdownField(
+          roleLabel = "Vision / Screen Eye Model",
+          currentValue = orVision,
+          presets = visionPresets,
+          liveOptions = liveVisionOptions.ifEmpty { liveFastOptions },
+          onSelect = { next ->
+            orVision = next
+            persistQuick(vision = next)
+          }
+        )
+        Spacer(Modifier.height(6.dp))
+        RoleModelDropdownField(
+          roleLabel = "Web Search Model",
+          currentValue = orSearch,
+          presets = searchPresets,
+          liveOptions = liveFastOptions,
+          onSelect = { next ->
+            orSearch = next
+            persistQuick(search = next)
+          }
+        )
+        Spacer(Modifier.height(6.dp))
+        RoleModelDropdownField(
+          roleLabel = "Image Generation Model",
+          currentValue = orImage,
+          presets = imagePresets,
+          liveOptions = liveImageOptions.ifEmpty { liveFastOptions },
+          onSelect = { next ->
+            orImage = next
+            persistQuick(image = next)
+          }
+        )
+      }
+      Spacer(Modifier.height(8.dp))
       OutlinedTextField(
         value = orKeyInput,
         onValueChange = { orKeyInput = it },
@@ -1206,7 +1460,14 @@ private fun ConfigurationTab(
     ) {
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         VoiceOutputMode.entries.forEach { vm ->
-          FilterChip(selected = voiceMode == vm, onClick = { voiceMode = vm }, label = { Text(vm.label, fontSize = 11.sp) })
+          FilterChip(
+            selected = voiceMode == vm,
+            onClick = {
+              voiceMode = vm
+              persistQuick(vMode = vm)
+            },
+            label = { Text(vm.label, fontSize = 11.sp) }
+          )
         }
       }
       if (voiceMode == VoiceOutputMode.ANDROID_NATIVE && britishVoices.isNotEmpty()) {
@@ -1215,13 +1476,19 @@ private fun ConfigurationTab(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
           FilterChip(
             selected = preferredVoice.isBlank(),
-            onClick = { preferredVoice = "" },
+            onClick = {
+              preferredVoice = ""
+              persistQuick(prefVoice = "")
+            },
             label = { Text("Auto Best UK HD", fontSize = 11.sp) }
           )
           britishVoices.take(8).forEach { v ->
             FilterChip(
               selected = preferredVoice == v.name,
-              onClick = { preferredVoice = v.name },
+              onClick = {
+                preferredVoice = v.name
+                persistQuick(prefVoice = v.name)
+              },
               label = { Text(v.label, fontSize = 11.sp) }
             )
           }
@@ -1229,9 +1496,19 @@ private fun ConfigurationTab(
       }
       Spacer(Modifier.height(6.dp))
       Text("Speech Speed: ${String.format(Locale.US, "%.2fx", voiceSpeed)} (applies to Piper, Kokoro, Native & PC)", fontSize = 11.5.sp, color = Color(0xFFCBD5E1))
-      Slider(value = voiceSpeed, onValueChange = { voiceSpeed = it }, valueRange = 0.85f..1.50f)
+      Slider(
+        value = voiceSpeed,
+        onValueChange = { voiceSpeed = it },
+        onValueChangeFinished = { persistQuick(vSpd = voiceSpeed) },
+        valueRange = 0.85f..1.50f
+      )
       Text("Piper Expressiveness / Intonation: ${String.format(Locale.US, "%.2f", voiceExpressiveness)}", fontSize = 11.5.sp, color = Color(0xFFCBD5E1))
-      Slider(value = voiceExpressiveness, onValueChange = { voiceExpressiveness = it }, valueRange = 0.50f..0.95f)
+      Slider(
+        value = voiceExpressiveness,
+        onValueChange = { voiceExpressiveness = it },
+        onValueChangeFinished = { persistQuick(vExp = voiceExpressiveness) },
+        valueRange = 0.50f..0.95f
+      )
       OutlinedButton(onClick = {
         app.previewVoice(
           mode = voiceMode,
@@ -1258,9 +1535,9 @@ private fun ConfigurationTab(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(10.dp))
-          .background(Color(0xFF0C1324))
-          .border(1.dp, if (piperStatus.installed) Color(0x5534D399) else Color(0x28FFFFFF), RoundedCornerShape(10.dp))
+          .clip(RoundedCornerShape(12.dp))
+          .background(Color(0xFF10182B))
+          .border(1.dp, if (piperStatus.installed) Color(0x5534D399) else HandyBorder, RoundedCornerShape(12.dp))
           .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
       ) {
@@ -1269,7 +1546,10 @@ private fun ConfigurationTab(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          Text("🎙 Offline British Neural Voice Packs", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color.White)
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Color(0xFF7DD3FC), modifier = Modifier.size(16.dp))
+            Text("Offline British Neural Voice Packs", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color.White)
+          }
           Text(
             if (piperStatus.installed) "Installed (${String.format(Locale.US, "%.1f", piperStatus.sizeMb)} MB)" else "Not installed",
             fontSize = 10.5.sp,
@@ -1282,13 +1562,14 @@ private fun ConfigurationTab(
               OfflineVoicePack.PIPER_ALAN -> "Piper Alan (21 MB)"
               OfflineVoicePack.PIPER_NORTHERN -> "Piper Northern UK (21 MB)"
               OfflineVoicePack.PIPER_CORI -> "Piper Cori HD (28 MB)"
-              OfflineVoicePack.KOKORO_BRITISH -> "Kokoro Butler ⭐ (~110 MB)"
+              OfflineVoicePack.KOKORO_BRITISH -> "Kokoro Butler (~110 MB)"
             }
             FilterChip(
               selected = offlinePackId == pack.id,
               onClick = {
                 offlinePackId = pack.id
                 piperStatus = app.voice.piper.getStatus(pack.id)
+                persistQuick(packId = pack.id)
               },
               label = { Text(shortLbl, fontSize = 11.sp) }
             )
@@ -1306,7 +1587,10 @@ private fun ConfigurationTab(
             ).forEach { (sid, lbl) ->
               FilterChip(
                 selected = kokoroSpeakerId == sid,
-                onClick = { kokoroSpeakerId = sid },
+                onClick = {
+                  kokoroSpeakerId = sid
+                  persistQuick(kSpk = sid)
+                },
                 label = { Text(lbl, fontSize = 11.sp) }
               )
             }
@@ -1387,51 +1671,215 @@ private fun ConfigurationTab(
           }
         }
       }
-      Spacer(Modifier.height(6.dp))
-      Spacer(Modifier.height(6.dp))
+      Spacer(Modifier.height(8.dp))
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
         Text("Auto-speak typed replies (voice always speaks)", fontSize = 12.sp)
-        Switch(checked = autoSpeakTyped, onCheckedChange = { autoSpeakTyped = it })
+        Switch(
+          checked = autoSpeakTyped,
+          onCheckedChange = {
+            autoSpeakTyped = it
+            persistQuick(autoSpk = it)
+          }
+        )
       }
       Spacer(Modifier.height(8.dp))
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         ThemePalette.entries.forEach { t ->
-          FilterChip(selected = theme == t, onClick = { theme = t }, label = { Text(t.label, fontSize = 11.sp) })
+          FilterChip(
+            selected = theme == t,
+            onClick = {
+              theme = t
+              persistQuick(th = t)
+            },
+            label = { Text(t.label, fontSize = 11.sp) }
+          )
         }
       }
       Spacer(Modifier.height(6.dp))
       Text("Floating Micro-Robot Size: ${floatingSize.toInt()} dp", fontSize = 12.sp)
-      Slider(value = floatingSize, onValueChange = { floatingSize = it }, valueRange = 48f..84f)
+      Slider(
+        value = floatingSize,
+        onValueChange = { floatingSize = it },
+        onValueChangeFinished = { persistQuick(fSize = floatingSize) },
+        valueRange = 48f..84f
+      )
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
         Text("Require confirmation for destructive/PC tools", fontSize = 12.5.sp)
-        Switch(checked = confirmDestructive, onCheckedChange = { confirmDestructive = it })
+        Switch(
+          checked = confirmDestructive,
+          onCheckedChange = {
+            confirmDestructive = it
+            persistQuick(confirm = it)
+          }
+        )
       }
     }
 
-    // Optional Per-Category Command Pack Toggles (Speed & Privacy)
+    // Optional Per-Category Command Pack Toggles (Collapsible for Clean UI)
+    val enabledPackCount = listOf(
+      commandPacks.mediaAudio,
+      commandPacks.timersAlarms,
+      commandPacks.appsWindows,
+      commandPacks.filesStorage,
+      commandPacks.uiAutomation,
+      commandPacks.webSearch,
+      commandPacks.companionBridge
+    ).count { it }
     SectionCard(
       title = "Optional Command Packs",
       helpText = "Turn off any tool category you don't need—disabled packs skip both local fast-paths and AI tool schemas for faster responses."
     ) {
-      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        FilterChip(selected = commandPacks.mediaAudio, onClick = { commandPacks = commandPacks.copy(mediaAudio = !commandPacks.mediaAudio) }, label = { Text("Media & Audio", fontSize = 11.sp) })
-        FilterChip(selected = commandPacks.timersAlarms, onClick = { commandPacks = commandPacks.copy(timersAlarms = !commandPacks.timersAlarms) }, label = { Text("Timers & Alarms", fontSize = 11.sp) })
-        FilterChip(selected = commandPacks.appsWindows, onClick = { commandPacks = commandPacks.copy(appsWindows = !commandPacks.appsWindows) }, label = { Text("Apps & System", fontSize = 11.sp) })
-        FilterChip(selected = commandPacks.filesStorage, onClick = { commandPacks = commandPacks.copy(filesStorage = !commandPacks.filesStorage) }, label = { Text("Files", fontSize = 11.sp) })
+      CollapsibleSubsection(
+        title = "Toggle Speed & Privacy Command Packs",
+        badge = "$enabledPackCount / 7 enabled",
+        initiallyExpanded = false
+      ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+          FilterChip(
+            selected = commandPacks.mediaAudio,
+            onClick = {
+              val next = commandPacks.copy(mediaAudio = !commandPacks.mediaAudio)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("Media & Audio", fontSize = 11.sp) }
+          )
+          FilterChip(
+            selected = commandPacks.timersAlarms,
+            onClick = {
+              val next = commandPacks.copy(timersAlarms = !commandPacks.timersAlarms)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("Timers & Alarms", fontSize = 11.sp) }
+          )
+          FilterChip(
+            selected = commandPacks.appsWindows,
+            onClick = {
+              val next = commandPacks.copy(appsWindows = !commandPacks.appsWindows)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("Apps & System", fontSize = 11.sp) }
+          )
+          FilterChip(
+            selected = commandPacks.filesStorage,
+            onClick = {
+              val next = commandPacks.copy(filesStorage = !commandPacks.filesStorage)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("Files", fontSize = 11.sp) }
+          )
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+          FilterChip(
+            selected = commandPacks.uiAutomation,
+            onClick = {
+              val next = commandPacks.copy(uiAutomation = !commandPacks.uiAutomation)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("UI Automation", fontSize = 11.sp) }
+          )
+          FilterChip(
+            selected = commandPacks.webSearch,
+            onClick = {
+              val next = commandPacks.copy(webSearch = !commandPacks.webSearch)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("Web Search", fontSize = 11.sp) }
+          )
+          FilterChip(
+            selected = commandPacks.companionBridge,
+            onClick = {
+              val next = commandPacks.copy(companionBridge = !commandPacks.companionBridge)
+              commandPacks = next
+              persistQuick(packs = next)
+            },
+            label = { Text("Home PC Bridge", fontSize = 11.sp) }
+          )
+        }
       }
-      Spacer(Modifier.height(4.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        FilterChip(selected = commandPacks.uiAutomation, onClick = { commandPacks = commandPacks.copy(uiAutomation = !commandPacks.uiAutomation) }, label = { Text("UI Automation", fontSize = 11.sp) })
-        FilterChip(selected = commandPacks.webSearch, onClick = { commandPacks = commandPacks.copy(webSearch = !commandPacks.webSearch) }, label = { Text("Web Search", fontSize = 11.sp) })
-        FilterChip(selected = commandPacks.companionBridge, onClick = { commandPacks = commandPacks.copy(companionBridge = !commandPacks.companionBridge) }, label = { Text("Home PC Bridge", fontSize = 11.sp) })
+    }
+
+    // MCP App Control & Standalone Remote HTTP MCP
+    SectionCard(
+      title = "MCP App Control & Remote MCP",
+      helpText = "Enable MCP inside supported desktop & cloud apps (Spotify Web API, ArtCraft PhotoCraft/VectorCraft/Studio, Blender, Figma, Canva, GIMP, Home Assistant) for millisecond direct control instead of slow UI clicking. Home PC MCP servers work automatically from Android when linked; or add a Remote HTTP MCP URL below for standalone phone control even when your PC is off!"
+    ) {
+      Text(
+        "Tip: Turn on MCP / Agent Control inside apps like ArtCraft (PhotoCraft/VectorCraft), Spotify Web API, Blender, Figma, Canva, GIMP, or Home Assistant to unlock swift, direct control from both PC and Android.",
+        fontSize = 11.5.sp,
+        color = Color(0xFFCBD5E1),
+        lineHeight = 16.sp
+      )
+      Spacer(Modifier.height(8.dp))
+      CollapsibleSubsection(
+        title = "How to Enable MCP in Popular Apps",
+        badge = "Quick Guide",
+        initiallyExpanded = false
+      ) {
+        Text(
+          "• Spotify (Web API): Add the Spotify preset in PC Settings -> Connections -> MCP App Hub for instant Play, Queue, Playlists & Device Transfer.\n" +
+            "• ArtCraft PhotoCraft / VectorCraft: Open app -> Settings -> AI Integrations -> Enable 'Allow agent control' and relaunch.\n" +
+            "• Blender: Install BlenderMCP addon -> press N in 3D Viewport -> click 'Connect to MCP server'.\n" +
+            "• Figma Desktop: Preferences -> Enable Local MCP Server (or use Remote MCP token).\n" +
+            "• GIMP: Enable GIMP-MCP plugin (Filters -> Start MCP Server).\n" +
+            "• Home Assistant: Settings -> Devices & Services -> Add Integration -> MCP Server.",
+          fontSize = 11.sp,
+          color = Color(0xFF94A3B8),
+          lineHeight = 16.sp
+        )
+      }
+      Spacer(Modifier.height(6.dp))
+      CollapsibleSubsection(
+        title = "Standalone Remote HTTP MCP (Works When PC Is Off)",
+        badge = if (remoteMcpUrlInput.isNotBlank()) "Configured" else "Optional",
+        initiallyExpanded = remoteMcpUrlInput.isNotBlank()
+      ) {
+        OutlinedTextField(
+          value = remoteMcpUrlInput,
+          onValueChange = { remoteMcpUrlInput = it },
+          label = { Text("Remote HTTP MCP URL (e.g. Home Assistant / Canva / Figma)") },
+          placeholder = { Text("https://mcp.figma.com/mcp") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+          value = remoteMcpTokenInput,
+          onValueChange = { remoteMcpTokenInput = it },
+          label = { Text(if (cfg.hasRemoteMcpToken) "MCP Bearer Token (Saved in Keystore ✓ — paste to replace)" else "MCP Bearer Token (Android Keystore)") },
+          visualTransformation = PasswordVisualTransformation(),
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedButton(
+          enabled = remoteMcpUrlInput.isNotBlank(),
+          onClick = {
+            remoteMcpStatus = "Testing Remote MCP endpoint…"
+            app.testRemoteMcp(remoteMcpUrlInput, remoteMcpTokenInput) { _, msg ->
+              remoteMcpStatus = msg
+            }
+          }
+        ) {
+          Text("Test Remote MCP Connection", fontSize = 11.5.sp)
+        }
+        if (remoteMcpStatus.isNotBlank()) {
+          Text(remoteMcpStatus, fontSize = 11.sp, color = Color(0xFF7DD3FC), modifier = Modifier.padding(top = 4.dp))
+        }
       }
     }
 
@@ -1506,6 +1954,7 @@ private fun ConfigurationTab(
             openRouterImageModel = orImage,
             bridgeUrl = bridgeUrlInput.trim().trimEnd('/'),
             bridgeLanUrl = bridgeLanInput.trim().trimEnd('/'),
+            remoteMcpUrl = remoteMcpUrlInput.trim(),
             voiceMode = voiceMode,
             preferredTtsVoice = preferredVoice,
             offlineVoicePackId = offlinePackId,
@@ -1520,10 +1969,12 @@ private fun ConfigurationTab(
             githubRepo = githubRepo.trim()
           ),
           newGeminiKey = geminiKeyInput.takeIf { it.isNotBlank() },
-          newOpenRouterKey = orKeyInput.takeIf { it.isNotBlank() }
+          newOpenRouterKey = orKeyInput.takeIf { it.isNotBlank() },
+          newRemoteMcpToken = remoteMcpTokenInput.takeIf { it.isNotBlank() }
         )
         geminiKeyInput = ""
         orKeyInput = ""
+        remoteMcpTokenInput = ""
         feedback = "Configuration saved securely!"
       },
       modifier = Modifier.fillMaxWidth()
@@ -1543,7 +1994,7 @@ private fun SectionCard(
   Card(
     colors = CardDefaults.cardColors(containerColor = HandySurface),
     shape = RoundedCornerShape(16.dp),
-    modifier = Modifier.fillMaxWidth().border(1.dp, Color(0x1EFFFFFF), RoundedCornerShape(16.dp))
+    modifier = Modifier.fillMaxWidth().border(1.dp, HandyBorder, RoundedCornerShape(16.dp))
   ) {
     Column(modifier = Modifier.padding(14.dp)) {
       Row(
@@ -1628,13 +2079,16 @@ private fun CommandGuideDialog(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        Text("📱 This Phone Commands", color = Color(0xFF7DD3FC), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = Color(0xFF7DD3FC), modifier = Modifier.size(16.dp))
+          Text("This Phone Commands", color = Color(0xFF7DD3FC), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
         phoneCommands.forEach { (cmd, desc) ->
           Column(
             modifier = Modifier
               .fillMaxWidth()
               .clip(RoundedCornerShape(10.dp))
-              .background(Color(0xFF151E32))
+              .background(HandySurface)
               .clickable { onRunExample(cmd, ExecutionTarget.PHONE) }
               .padding(horizontal = 10.dp, vertical = 7.dp)
           ) {
@@ -1644,13 +2098,16 @@ private fun CommandGuideDialog(
         }
 
         Spacer(Modifier.height(4.dp))
-        Text("🖥️ Linked Home PC Commands", color = Color(0xFF6EE7B7), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          Icon(Icons.Default.Computer, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(16.dp))
+          Text("Linked Home PC Commands", color = Color(0xFF6EE7B7), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
         pcCommands.forEach { (cmd, desc) ->
           Column(
             modifier = Modifier
               .fillMaxWidth()
               .clip(RoundedCornerShape(10.dp))
-              .background(Color(0xFF151E32))
+              .background(HandySurface)
               .clickable { onRunExample(cmd, ExecutionTarget.WINDOWS_PC) }
               .padding(horizontal = 10.dp, vertical = 7.dp)
           ) {
@@ -1660,7 +2117,22 @@ private fun CommandGuideDialog(
         }
 
         Spacer(Modifier.height(4.dp))
-        Text("🤖 Floating Robot & File Bridge", color = Color(0xFFFDE68A), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          Icon(Icons.Default.SmartToy, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(16.dp))
+          Text("Swift App Control (Enable MCP in Your Apps)", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
+        Text(
+          "Turn on MCP / Agent Control inside apps like ArtCraft (PhotoCraft/VectorCraft), Spotify Web API, Blender, Figma, Canva, GIMP, or Home Assistant to give Mr. Handy instant API control instead of slow screen tapping! Configure PC presets in Windows Settings -> Connections -> MCP App Hub, or add a Standalone Remote HTTP MCP in Android Config.",
+          color = Color(0xFFCBD5E1),
+          fontSize = 11.5.sp,
+          lineHeight = 16.5.sp
+        )
+
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          Icon(Icons.Default.SmartToy, contentDescription = null, tint = Color(0xFFFDE68A), modifier = Modifier.size(16.dp))
+          Text("Floating Robot & File Bridge", color = Color(0xFFFDE68A), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
         Text(
           "• Tap robot -> Expand floating chat (tap outside or Back to minimize)\n" +
             "• Long-press robot -> Instant Push-to-Talk voice\n" +
@@ -1699,6 +2171,147 @@ private fun PermissionRow(label: String, granted: Boolean, onFix: () -> Unit) {
       }
     } else {
       Text("Ready", fontSize = 11.sp, color = Color(0xFF6EE7B7), fontWeight = FontWeight.SemiBold)
+    }
+  }
+}
+
+@Composable
+private fun CollapsibleSubsection(
+  title: String,
+  badge: String = "",
+  initiallyExpanded: Boolean = false,
+  content: @Composable () -> Unit
+) {
+  var expanded by remember { mutableStateOf(initiallyExpanded) }
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(12.dp))
+      .background(Color(0xFF121A2B))
+      .border(1.dp, HandyBorder, RoundedCornerShape(12.dp))
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clickable { expanded = !expanded }
+        .padding(horizontal = 11.dp, vertical = 9.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+      Text(
+        title,
+        color = Color(0xFFE2E8F0),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.weight(1f)
+      )
+      if (badge.isNotBlank()) {
+        Surface(
+          color = HandySurfaceMuted,
+          shape = RoundedCornerShape(999.dp),
+          modifier = Modifier.padding(end = 6.dp)
+        ) {
+          Text(
+            badge,
+            color = Color(0xFF93C5FD),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+          )
+        }
+      }
+      Icon(
+        if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+        contentDescription = if (expanded) "Collapse" else "Expand",
+        tint = Color(0xFF94A3B8),
+        modifier = Modifier.size(18.dp)
+      )
+    }
+    AnimatedVisibility(visible = expanded) {
+      Column(modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
+        content()
+      }
+    }
+  }
+}
+
+@Composable
+private fun RoleModelDropdownField(
+  roleLabel: String,
+  currentValue: String,
+  presets: List<Pair<String, String>>,
+  liveOptions: List<Pair<String, String>>,
+  onSelect: (String) -> Unit
+) {
+  var menuOpen by remember { mutableStateOf(false) }
+  var customMode by remember { mutableStateOf(false) }
+
+  val mergedOptions = remember(presets, liveOptions) {
+    val seen = LinkedHashMap<String, String>()
+    presets.forEach { (id, lbl) -> seen[id] = lbl }
+    liveOptions.forEach { (id, lbl) -> if (!seen.containsKey(id)) seen[id] = lbl }
+    seen.entries.map { it.key to it.value }
+  }
+  val displayLabel = mergedOptions.firstOrNull { it.first == currentValue }?.second
+    ?: if (currentValue.isBlank()) "Auto (Fallback)" else currentValue
+
+  Column(modifier = Modifier.fillMaxWidth()) {
+    Text(roleLabel, fontSize = 11.sp, color = Color(0xFF94A3B8), modifier = Modifier.padding(bottom = 3.dp))
+    Box(modifier = Modifier.fillMaxWidth()) {
+      OutlinedButton(
+        onClick = { menuOpen = true },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp)
+      ) {
+        Text(
+          displayLabel,
+          fontSize = 12.sp,
+          color = Color(0xFFF1F5F9),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f)
+        )
+        Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
+      }
+      DropdownMenu(
+        expanded = menuOpen,
+        onDismissRequest = { menuOpen = false },
+        modifier = Modifier.heightIn(max = 320.dp)
+      ) {
+        mergedOptions.forEach { (id, label) ->
+          DropdownMenuItem(
+            text = {
+              Column {
+                Text(label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (id.isNotBlank() && !label.contains(id)) {
+                  Text(id, fontSize = 10.sp, color = Color(0xFF94A3B8), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+              }
+            },
+            onClick = {
+              customMode = false
+              menuOpen = false
+              onSelect(id)
+            }
+          )
+        }
+        DropdownMenuItem(
+          text = { Text("Custom model ID…", fontSize = 12.sp, color = Color(0xFF7DD3FC), fontWeight = FontWeight.SemiBold) },
+          onClick = {
+            customMode = true
+            menuOpen = false
+          }
+        )
+      }
+    }
+    AnimatedVisibility(visible = customMode) {
+      OutlinedTextField(
+        value = currentValue,
+        onValueChange = { onSelect(it) },
+        placeholder = { Text("e.g. anthropic/claude-sonnet-4", fontSize = 12.sp) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+      )
     }
   }
 }
