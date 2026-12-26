@@ -231,20 +231,40 @@ class HandyAccessibilityService : AccessibilityService() {
    * (matches Play/Shuffle Play labels AND Spotify's view IDs directly on AccessibilityNodeInfo,
    * polling up to ~5.5s for slow cold starts & ignoring bottom mini-player bars).
    */
-  fun tapSpotifyPlayIfVisible(queryHint: String = ""): Boolean {
+  fun tapSpotifyPlayIfVisible(queryHint: String = "", diagOut: StringBuilder? = null): Boolean {
     val dm = resources.displayMetrics
-    val minY = (dm.heightPixels * 0.12f).toInt()
-    val maxY = (dm.heightPixels * 0.80f).toInt()
+    val minY = (dm.heightPixels * 0.10f).toInt()
+    val maxY = (dm.heightPixels * 0.84f).toInt()
     val cleanHint = queryHint.trim().lowercase()
 
-    fun findPlayNode(root: AccessibilityNodeInfo, allowFirstPopularTrack: Boolean): Pair<AccessibilityNodeInfo?, Boolean> {
+    fun findMediaWindowRoot(): AccessibilityNodeInfo? {
+      try {
+        for (win in windows.orEmpty()) {
+          val r = win.root ?: continue
+          val p = r.packageName?.toString().orEmpty()
+          if (p.contains("spotify", ignoreCase = true) || p.contains("youtube", ignoreCase = true)) {
+            return r
+          }
+        }
+      } catch (_: Exception) {}
+      val active = rootInActiveWindow
+      val p = active?.packageName?.toString().orEmpty()
+      return if (p.contains("spotify", ignoreCase = true) || p.contains("youtube", ignoreCase = true)) active else null
+    }
+
+    fun findPlayNode(
+      root: AccessibilityNodeInfo,
+      allowFirstPopularTrack: Boolean,
+      sampleLabels: MutableList<String>? = null
+    ): Triple<AccessibilityNodeInfo?, Boolean, String> {
       val queue = ArrayDeque<AccessibilityNodeInfo>()
       queue.add(root)
       var alreadyPlaying = false
       var bestPlay: AccessibilityNodeInfo? = null
       var bestPriority = -1
+      var bestReason = ""
       var popularHeaderBottom = -1
-      val popularCandidates = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
+      val popularCandidates = mutableListOf<Triple<Int, AccessibilityNodeInfo, String>>()
       val rect = Rect()
 
       while (queue.isNotEmpty()) {
@@ -260,23 +280,28 @@ class HandyAccessibilityService : AccessibilityService() {
         val cy = rect.centerY()
         val w = rect.width()
         val h = rect.height()
-        if (w < 24 || h < 24 || cy < minY || cy > maxY) continue
+        if (w < 20 || h < 20 || cy < minY || cy > maxY) continue
+
+        if (sampleLabels != null && sampleLabels.size < 18 && (label.isNotBlank() || resId.contains("play"))) {
+          val shortId = resId.substringAfterLast('/')
+          sampleLabels.add("${label.take(26)}[id=$shortId,c=${node.isClickable},${w}x${h}@$cy]")
+        }
 
         val lowLabel = label.lowercase()
         if (lowLabel == "popular" || lowLabel == "top songs") {
           popularHeaderBottom = rect.bottom
         }
 
-        // Track clickable song rows below "Popular" as a guaranteed artist-specific fallback
-        if (allowFirstPopularTrack && node.isClickable && w > dm.widthPixels * 0.55f && h in 80..240) {
-          if (!Regex("follow|following|shuffle|share|more options|search|home|library|premium|create").containsMatchIn(lowLabel)) {
-            popularCandidates.add(rect.top to node)
+        // Track clickable song rows below "Popular" (supports 1080p & 1440p high-DPI row heights)
+        if (allowFirstPopularTrack && node.isClickable && w > dm.widthPixels * 0.50f && h in 60..360) {
+          if (!Regex("follow|following|shuffle|share|more options|search|home|library|premium|create|about|discography").containsMatchIn(lowLabel)) {
+            popularCandidates.add(Triple(rect.top, node, label.ifBlank { "popular-row@$cy" }))
           }
         }
 
         // If the primary header play/pause button ALREADY says Pause for this artist, Spotify is already playing!
         if (Regex("^pause(\\b|\\s|$)").containsMatchIn(lowLabel) &&
-          ((cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) || (resId.contains("play") && cy < dm.heightPixels * 0.65f))
+          ((cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) || (resId.contains("play") && cy < dm.heightPixels * 0.68f))
         ) {
           alreadyPlaying = true
         }
@@ -288,6 +313,8 @@ class HandyAccessibilityService : AccessibilityService() {
         val isPlayId = resId.contains("button_play_and_pause") ||
           resId.contains("header_play") ||
           resId.contains("play_button") ||
+          resId.contains("play_pause") ||
+          resId.contains("btn_play") ||
           resId.endsWith("/play")
         val isPlayLabel = Regex("^(?:shuffle\\s+)?play(\\b|\\s|$)").containsMatchIn(lowLabel) ||
           (cleanHint.isNotBlank() && lowLabel.contains("play") && lowLabel.contains(cleanHint))
@@ -309,42 +336,63 @@ class HandyAccessibilityService : AccessibilityService() {
         if (isPlayId) priority += 4
         if (cleanHint.isNotBlank() && lowLabel.contains(cleanHint)) priority += 6
         if (lowLabel == "play" || lowLabel == "shuffle play") priority += 3
-        if (w >= 90 && h >= 90 && w <= 260) priority += 3 // Big green circular artist Play button
+        if (w in 64..380 && h in 64..380) priority += 3 // Big green circular artist Play button (1080p-1440p)
 
         if (priority > bestPriority) {
           bestPriority = priority
           bestPlay = target
+          bestReason = "playNode(label='${label.take(28)}',id='${resId.substringAfterLast('/')}',prio=$priority,pos=${rect.centerX()}x$cy)"
         }
       }
 
       if (bestPlay == null && !alreadyPlaying && allowFirstPopularTrack && popularHeaderBottom > 0) {
-        bestPlay = popularCandidates
-          .filter { (top, _) -> top >= popularHeaderBottom - 10 }
+        val firstRow = popularCandidates
+          .filter { it.first >= popularHeaderBottom - 12 }
           .minByOrNull { it.first }
-          ?.second
+        if (firstRow != null) {
+          bestPlay = firstRow.second
+          bestReason = "popularRow('${firstRow.third.take(28)}',top=${firstRow.first})"
+        }
       }
-      return bestPlay to alreadyPlaying
+      return Triple(bestPlay, alreadyPlaying, bestReason)
     }
 
+    var lastSample = ""
     for (attempt in 0 until 10) {
-      val root = rootInActiveWindow
+      val root = findMediaWindowRoot()
       if (root != null) {
-        val pkg = root.packageName?.toString().orEmpty()
-        if (pkg.contains("spotify", ignoreCase = true) || pkg.contains("youtube", ignoreCase = true)) {
-          val (playNode, alreadyPlaying) = findPlayNode(root, allowFirstPopularTrack = attempt >= 4)
-          if (alreadyPlaying) return true
-          if (playNode != null) {
-            val clicked = playNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            if (clicked) return true
-            val r = Rect()
-            playNode.getBoundsInScreen(r)
-            if (r.width() > 0 && r.height() > 0) {
-              return tapCoords(r.centerX().toFloat(), r.centerY().toFloat())
-            }
+        val sample = if (attempt == 9 || attempt == 4) mutableListOf<String>() else null
+        val (playNode, alreadyPlaying, reason) = findPlayNode(
+          root,
+          allowFirstPopularTrack = attempt >= 4,
+          sampleLabels = sample
+        )
+        if (sample != null && sample.isNotEmpty()) lastSample = sample.joinToString("; ")
+        if (alreadyPlaying) {
+          diagOut?.append("\na11yResult=alreadyPlaying(attempt=$attempt)")
+          return true
+        }
+        if (playNode != null) {
+          val r = Rect()
+          playNode.getBoundsInScreen(r)
+          val clicked = playNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+          if (clicked) {
+            diagOut?.append("\na11yResult=clicked:$reason(attempt=$attempt)")
+            return true
+          }
+          if (r.width() > 0 && r.height() > 0) {
+            val tapped = tapCoords(r.centerX().toFloat(), r.centerY().toFloat())
+            diagOut?.append("\na11yResult=gestureTap:$reason(tapped=$tapped,attempt=$attempt)")
+            return tapped
           }
         }
       }
       try { Thread.sleep(550) } catch (_: InterruptedException) { break }
+    }
+    if (lastSample.isNotBlank()) {
+      diagOut?.append("\nspotifyNodes=")?.append(lastSample)
+    } else {
+      diagOut?.append("\nspotifyNodes=(no Spotify window found across ${windows?.size ?: 0} windows)")
     }
     return false
   }

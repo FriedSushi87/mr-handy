@@ -3,9 +3,11 @@ package com.mrhandy.companion.ui
 import android.Manifest
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -98,6 +100,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -880,12 +883,27 @@ private fun DeviceControlTab(
 }
 
 // ==================== TAB 3: AGENT ACTIVITY ====================
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AgentActivityTab(app: MrHandyApp) {
   val logs by app.activityLog.collectAsState()
   val routines by app.routines.collectAsState()
   val bridgeOnline by app.bridgeOnline.collectAsState()
+  val clipboard = LocalClipboardManager.current
+  val uiScope = rememberCoroutineScope()
   val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+  val fullTimeFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()) }
+  var expandedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+  var copiedToast by remember { mutableStateOf("") }
+
+  fun copyWithToast(label: String, text: String) {
+    clipboard.setText(AnnotatedString(text))
+    copiedToast = label
+    uiScope.launch {
+      delay(1800L)
+      if (copiedToast == label) copiedToast = ""
+    }
+  }
 
   Column(
     modifier = Modifier
@@ -894,6 +912,24 @@ private fun AgentActivityTab(app: MrHandyApp) {
       .padding(12.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp)
   ) {
+    AnimatedVisibility(visible = copiedToast.isNotBlank()) {
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Surface(
+          color = Color(0x3322C55E),
+          shape = RoundedCornerShape(999.dp),
+          modifier = Modifier.border(1.dp, Color(0x6622C55E), RoundedCornerShape(999.dp))
+        ) {
+          Text(
+            copiedToast,
+            color = Color(0xFF86EFAC),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+          )
+        }
+      }
+    }
+
     SectionCard("Cross-Device Bridge Status") {
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(
@@ -928,45 +964,188 @@ private fun AgentActivityTab(app: MrHandyApp) {
       }
     }
 
-    SectionCard("Tool & Agent Execution History (${logs.size})") {
+    SectionCard(
+      title = "Tool & Agent Execution History (${logs.size})",
+      helpText = "Tap any entry to expand full arguments, outputs, and traces. Long-press any entry for a quick Copy context menu."
+    ) {
       if (logs.isEmpty()) {
         Text("No tool calls recorded yet — ask Mr. Handy to check battery, launch an app, or run a routine!", fontSize = 12.sp, color = Color(0xFF94A3B8))
       } else {
-        logs.take(30).forEach { item ->
+        Text(
+          "Tap any entry to expand details • Long-press to copy",
+          fontSize = 10.5.sp,
+          color = Color(0xFF64748B),
+          modifier = Modifier.padding(bottom = 4.dp)
+        )
+        logs.take(50).forEach { item ->
           val badgeColor = when (item.status) {
             "ok" -> Color(0xFF34D399)
             "denied" -> Color(0xFFFBBF24)
             "error" -> Color(0xFFF87171)
             else -> Color(0xFF38BDF8)
           }
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(vertical = 4.dp)
-              .clip(RoundedCornerShape(10.dp))
-              .background(Color(0xFF0C1324))
-              .padding(9.dp)
-          ) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-              Text("${item.title} (${item.target})", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Color.White)
-              Text(
-                "${item.status.uppercase()} • ${timeFmt.format(Date(item.timestampMs))}",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = badgeColor
-              )
-            }
+          val isExpanded = expandedIds.contains(item.id)
+          var contextMenuOpen by remember(item.id) { mutableStateOf(false) }
+          val fullEntryText = buildString {
+            append("${item.title} (${item.target}) [${item.status.uppercase()}] @ ${fullTimeFmt.format(Date(item.timestampMs))}")
             if (item.detail.isNotBlank()) {
-              Text(item.detail, fontSize = 11.5.sp, color = Color(0xFF94A3B8), maxLines = 3, overflow = TextOverflow.Ellipsis)
+              append("\n")
+              append(item.detail)
             }
-            if (item.undoLabel.isNotBlank()) {
-              Spacer(Modifier.height(6.dp))
-              OutlinedButton(
-                onClick = { app.runUndoAction(item) },
-                modifier = Modifier.height(30.dp)
+          }
+
+          Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isExpanded) Color(0xFF101A30) else Color(0xFF0C1324))
+                .border(
+                  1.dp,
+                  if (isExpanded) Color(0x4438BDF8) else Color(0x18FFFFFF),
+                  RoundedCornerShape(10.dp)
+                )
+                .combinedClickable(
+                  onClick = {
+                    expandedIds = if (isExpanded) expandedIds - item.id else expandedIds + item.id
+                  },
+                  onLongClick = { contextMenuOpen = true }
+                )
+                .padding(10.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
               ) {
-                Text("↩ Undo: ${item.undoLabel}", fontSize = 11.sp)
+                Text(
+                  "${item.title} (${item.target})",
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 12.sp,
+                  color = Color.White,
+                  maxLines = if (isExpanded) 3 else 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f).padding(end = 6.dp)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                  Text(
+                    "${item.status.uppercase()} • ${timeFmt.format(Date(item.timestampMs))}",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = badgeColor
+                  )
+                  Icon(
+                    if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (isExpanded) "Collapse" else "Expand",
+                    tint = Color(0xFF94A3B8),
+                    modifier = Modifier.size(16.dp)
+                  )
+                }
               }
+
+              if (!isExpanded && item.detail.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                  item.detail.replace("\n", " • "),
+                  fontSize = 11.5.sp,
+                  color = Color(0xFF94A3B8),
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis
+                )
+              }
+
+              AnimatedVisibility(visible = isExpanded) {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                  Text(
+                    "Time: ${fullTimeFmt.format(Date(item.timestampMs))}  •  Target: ${item.target}  •  Status: ${item.status.uppercase()}",
+                    fontSize = 10.5.sp,
+                    color = Color(0xFF7DD3FC)
+                  )
+                  if (item.detail.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF070C18))
+                        .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(8.dp))
+                        .padding(8.dp)
+                    ) {
+                      Text(
+                        item.detail,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFE2E8F0),
+                        lineHeight = 16.sp
+                      )
+                    }
+                  }
+                  Spacer(Modifier.height(6.dp))
+                  Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                      onClick = { copyWithToast("Copied details ✓", item.detail.ifBlank { fullEntryText }) },
+                      modifier = Modifier.height(30.dp)
+                    ) {
+                      Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                      Spacer(Modifier.width(4.dp))
+                      Text("Copy Details", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                      onClick = { copyWithToast("Copied full entry ✓", fullEntryText) },
+                      modifier = Modifier.height(30.dp)
+                    ) {
+                      Text("Copy Full", fontSize = 11.sp)
+                    }
+                  }
+                }
+              }
+
+              if (item.undoLabel.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                  onClick = { app.runUndoAction(item) },
+                  modifier = Modifier.height(30.dp)
+                ) {
+                  Text("↩ Undo: ${item.undoLabel}", fontSize = 11.sp)
+                }
+              }
+            }
+
+            DropdownMenu(
+              expanded = contextMenuOpen,
+              onDismissRequest = { contextMenuOpen = false }
+            ) {
+              DropdownMenuItem(
+                text = { Text("Copy Output / Details", fontSize = 12.5.sp) },
+                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                onClick = {
+                  contextMenuOpen = false
+                  copyWithToast("Copied details ✓", item.detail.ifBlank { fullEntryText })
+                }
+              )
+              DropdownMenuItem(
+                text = { Text("Copy Full Entry", fontSize = 12.5.sp) },
+                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                onClick = {
+                  contextMenuOpen = false
+                  copyWithToast("Copied full entry ✓", fullEntryText)
+                }
+              )
+              DropdownMenuItem(
+                text = { Text(if (isExpanded) "Collapse Details" else "Expand Details", fontSize = 12.5.sp) },
+                leadingIcon = {
+                  Icon(
+                    if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                  )
+                },
+                onClick = {
+                  contextMenuOpen = false
+                  expandedIds = if (isExpanded) expandedIds - item.id else expandedIds + item.id
+                }
+              )
             }
           }
         }

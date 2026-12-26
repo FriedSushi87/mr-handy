@@ -297,8 +297,10 @@ class AiProviderRouter(
       val query = m.groupValues[1].trim()
       val prefApp = m.groupValues[2].trim().ifBlank { prefs.loadProfile().musicService }
       if (query !in setOf("music", "song", "track", "my music", "something", "the next song", "next song", "the previous song", "it again")) {
-        val (ok, msg) = executor.playMedia(query, prefApp)
-        onToolActivity("Play \"$query\"", "Phone", if (ok) "ok" else "error", msg)
+        val (ok, msg) = executor.playMedia(query, prefApp) { traceStatus, traceDetail ->
+          onToolActivity("Spotify Trace (\"$query\")", "Phone", traceStatus, traceDetail)
+        }
+        onToolActivity("Play \"$query\"", "Phone", if (ok) "ok" else "error", "$msg (preferredApp=${prefApp.ifBlank { "auto" }})")
         return AiTurnResult(if (ok) "Right away, sir — $msg" else msg, "Instant Phone • 0.1s ($0)")
       }
     }
@@ -605,7 +607,14 @@ class AiProviderRouter(
       else -> executor.executeLocalTool(name, args)
     }
     val ok = result.optBoolean("ok", false)
-    onToolActivity(name, targetLabel, if (ok) "ok" else "error", result.toString().take(140))
+    val fullDetail = buildString {
+      val argsStr = args.toString()
+      if (argsStr != "{}") {
+        append("Args: ").append(argsStr.take(500)).append("\n")
+      }
+      append("Result: ").append(result.toString().take(1600))
+    }
+    onToolActivity(name, targetLabel, if (ok) "ok" else "error", fullDetail)
     return result
   }
 

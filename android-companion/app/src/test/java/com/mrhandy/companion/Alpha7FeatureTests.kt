@@ -45,6 +45,14 @@ class Alpha7FeatureTests {
 
     assertEquals("spotify:collection:tracks", DeviceExecutor.buildFallbackSpotifyUri("my liked songs"))
     assertEquals("spotify:search:Ott", DeviceExecutor.buildFallbackSpotifyUri("Ott"))
+    assertEquals(
+      "https://open.spotify.com/artist/4ptP0tV3C4F8cJMkWzdtXv",
+      DeviceExecutor.toSpotifyWebUrl("spotify:artist:4ptP0tV3C4F8cJMkWzdtXv", "Ott")
+    )
+    assertEquals(
+      "https://open.spotify.com/search/Ott",
+      DeviceExecutor.toSpotifyWebUrl("spotify:search:Ott", "Ott")
+    )
   }
 
   @Test

@@ -284,7 +284,11 @@ class DeviceExecutor(private val context: Context) {
     return uri.ifBlank { buildFallbackSpotifyUri(cleanQ) }
   }
 
-  fun playMedia(query: String, preferredApp: String = ""): Pair<Boolean, String> {
+  fun playMedia(
+    query: String,
+    preferredApp: String = "",
+    onTrace: (status: String, detail: String) -> Unit = { _, _ -> }
+  ): Pair<Boolean, String> {
     val cleanQuery = query.trim()
     if (cleanQuery.isEmpty()) return false to "Specify an artist, song, or playlist to play."
 
@@ -300,26 +304,70 @@ class DeviceExecutor(private val context: Context) {
       else -> ""
     }
 
-    // 1. Spotify: ALWAYS use crash-free ACTION_VIEW deep links (spotify:artist:... / spotify:track:... / spotify:search:...)
-    // Newer Spotify Android builds crash ("Spotify has stopped") when third-party apps fire MEDIA_PLAY_FROM_SEARCH on cold start!
+    // 1. Spotify: Warm-launch Spotify's normal launcher activity first (prevents cold-start deep-link crashes
+    // on newer Spotify Android builds), then navigate via official https://open.spotify.com/... App Link
+    // with EXTRA_REFERRER and NO FLAG_ACTIVITY_CLEAR_TOP!
     if (targetPkg == "com.spotify.music") {
       Thread {
+        val trace = StringBuilder()
         try {
           val spotifyUri = resolveSpotifyUri(cleanQuery)
-          val spIntent = Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUri)).apply {
+          val openUrl = toSpotifyWebUrl(spotifyUri, cleanQuery)
+          trace.append("query=").append(cleanQuery)
+            .append("\nresolvedUri=").append(spotifyUri)
+            .append("\nopenUrl=").append(openUrl)
+
+          val fgPkg = HandyAccessibilityService.instance?.rootInActiveWindow?.packageName?.toString().orEmpty()
+          val alreadyInSpotify = fgPkg.equals("com.spotify.music", ignoreCase = true)
+          trace.append("\nalreadyForeground=").append(alreadyInSpotify)
+
+          if (!alreadyInSpotify) {
+            val launch = pm.getLaunchIntentForPackage("com.spotify.music")
+            if (launch != null) {
+              launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              appCtx.startActivity(launch)
+              trace.append("\nwarmLaunch=started")
+              Thread.sleep(1300)
+            } else {
+              trace.append("\nwarmLaunch=null")
+            }
+          }
+
+          val appLinkIntent = Intent(Intent.ACTION_VIEW, Uri.parse(openUrl)).apply {
             setPackage("com.spotify.music")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(Intent.EXTRA_REFERRER, Uri.parse("android-app://${appCtx.packageName}"))
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
           }
+          var navMode = "open.spotify.com"
           try {
-            appCtx.startActivity(spIntent)
-          } catch (_: Exception) {
-            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:${Uri.encode(cleanQuery)}"))
-              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            appCtx.startActivity(fallback)
+            if (appLinkIntent.resolveActivity(pm) != null) {
+              appCtx.startActivity(appLinkIntent)
+            } else {
+              navMode = "spotify-scheme"
+              val schemeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUri)).apply {
+                setPackage("com.spotify.music")
+                putExtra(Intent.EXTRA_REFERRER, Uri.parse("android-app://${appCtx.packageName}"))
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              }
+              appCtx.startActivity(schemeIntent)
+            }
+          } catch (e: Exception) {
+            navMode = "fallback-exception:${e.message}"
           }
-          Thread.sleep(1500)
-          HandyAccessibilityService.instance?.tapSpotifyPlayIfVisible(cleanQuery)
-        } catch (_: Exception) {}
+          trace.append("\nnavMode=").append(navMode)
+
+          Thread.sleep(1600)
+          val a11ySvc = HandyAccessibilityService.instance
+          val afterPkg = a11ySvc?.rootInActiveWindow?.packageName?.toString().orEmpty()
+          val tapped = a11ySvc?.tapSpotifyPlayIfVisible(cleanQuery, trace) ?: false
+          trace.append("\na11yConnected=").append(a11ySvc != null)
+            .append("\nforegroundAfter=").append(afterPkg.ifBlank { "(unknown)" })
+            .append("\ntappedPlay=").append(tapped)
+          onTrace(if (tapped) "ok" else "running", trace.toString())
+        } catch (e: Exception) {
+          trace.append("\nerror=").append(e.message ?: e.javaClass.simpleName)
+          onTrace("error", trace.toString())
+        }
       }.start()
       return true to "Playing \"$cleanQuery\" on Spotify."
     }
@@ -1139,6 +1187,19 @@ class DeviceExecutor(private val context: Context) {
         return "spotify:collection:tracks"
       }
       return "spotify:search:${URLEncoder.encode(cleanQ, "UTF-8").replace("+", "%20")}"
+    }
+
+    internal fun toSpotifyWebUrl(spotifyUri: String, rawQuery: String): String {
+      val clean = spotifyUri.trim()
+      val parts = clean.split(":")
+      if (parts.size >= 3 && parts[0].equals("spotify", ignoreCase = true)) {
+        when (parts[1].lowercase()) {
+          "artist", "track", "album", "playlist" -> return "https://open.spotify.com/${parts[1].lowercase()}/${parts[2]}"
+          "collection" -> return "https://open.spotify.com/collection/tracks"
+        }
+      }
+      val enc = URLEncoder.encode(rawQuery.trim(), "UTF-8").replace("+", "%20")
+      return "https://open.spotify.com/search/$enc"
     }
 
     /**
