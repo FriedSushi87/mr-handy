@@ -542,10 +542,11 @@
 
     syncOrbAnimationState();
     if (mode !== 'orb') {
-      setOrbClickThrough(false);
+      setOrbClickThrough(false, true);
     }
     await aura.setViewMode(mode);
     if (mode === 'orb') {
+      orbClickThroughActive = null;
       lastOrbExtraHeight = -1;
       syncOrbExtraHeight();
       setOrbClickThrough(true);
@@ -759,13 +760,14 @@
 
   // Smart transparent click-through & scroll-through in compact Orb mode so empty space around Mr. Handy
   // never eats mouse clicks or scroll wheel events on underlying apps/browsers!
-  let orbClickThroughActive = false;
+  let orbClickThroughActive = null;
   let orbWindowDragging = false;
   let orbFileDragging = false;
+  let orbNearHideTimer = null;
 
-  function setOrbClickThrough(ignore) {
+  function setOrbClickThrough(ignore, force = false) {
     const next = currentView === 'orb' && Boolean(ignore) && !orbWindowDragging && !orbFileDragging;
-    if (next === orbClickThroughActive) return;
+    if (!force && next === orbClickThroughActive) return;
     orbClickThroughActive = next;
     if (typeof aura.setIgnoreMouseEvents === 'function') {
       aura.setIgnoreMouseEvents(next);
@@ -774,7 +776,7 @@
 
   function isPointOverVisibleOrbUi(x, y) {
     if (currentView !== 'orb') return true;
-    const hitRect = (el, pad = 4) => {
+    const hitRect = (el, pad = 6) => {
       if (!el || el.classList.contains('hidden')) return false;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
@@ -785,7 +787,7 @@
       const r = orbWrapper.getBoundingClientRect();
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
-      const radius = Math.max(r.width, r.height) * 0.52;
+      const radius = Math.max(r.width, r.height) * 0.56;
       const dx = x - cx;
       const dy = y - cy;
       if (dx * dx + dy * dy <= radius * radius) return true;
@@ -795,44 +797,110 @@
     const controlsVisible = Boolean(
       orbStage?.classList.contains('orb-near') || orbStage?.classList.contains('controls-pinned')
     );
-    if (hitRect(quickMenu, 6)) return true;
-    if (controlsVisible && hitRect(controls, 6)) return true;
-    if (hitRect(orbBadge, 4)) return true;
-    if (hitRect(orbStatusPill, 3)) return true;
-    if (hitRect(orbTimerChip, 3)) return true;
-    if (hitRect(orbTicker, 3)) return true;
+    if (hitRect(quickMenu, 8)) return true;
+    if (controlsVisible) {
+      if (hitRect(controls, 12)) return true;
+      // Seamless vertical corridor from Mr. Handy down through badge to the controls bar
+      if (orbWrapper && controls) {
+        const wr = orbWrapper.getBoundingClientRect();
+        const cr = controls.getBoundingClientRect();
+        const left = Math.min(wr.left, cr.left) - 12;
+        const right = Math.max(wr.right, cr.right) + 12;
+        const top = wr.top - 6;
+        const bottom = cr.bottom + 12;
+        if (x >= left && x <= right && y >= top && y <= bottom) return true;
+      }
+    }
+    if (hitRect(orbBadge, 6)) return true;
+    if (hitRect(orbStatusPill, 4)) return true;
+    if (hitRect(orbTimerChip, 4)) return true;
+    if (hitRect(orbTicker, 4)) return true;
     return false;
   }
 
-  window.addEventListener('mousemove', (e) => {
+  function updateOrbProximityAt(x, y, insideWindow = true) {
     if (currentView !== 'orb') return;
-    // Proximity-triggered orb controls: only show bar when cursor is within ~72px (~0.75 inch) of Mr. Handy
-    // or directly hovering the visible controls bar!
+    const quickMenu = document.getElementById('orb-quick-menu');
+    const quickMenuOpen = Boolean(quickMenu && !quickMenu.classList.contains('hidden'));
+
+    if (!insideWindow && !orbWindowDragging && !quickMenuOpen) {
+      if (!orbNearHideTimer && orbStage?.classList.contains('orb-near')) {
+        orbNearHideTimer = setTimeout(() => {
+          orbNearHideTimer = null;
+          orbStage?.classList.remove('orb-near');
+          if (typeof orb.setLookTarget === 'function') orb.setLookTarget(0, 0);
+          if (currentView === 'orb' && !orbWindowDragging) setOrbClickThrough(true);
+        }, 240);
+      }
+      if (!orbStage?.classList.contains('orb-near')) {
+        if (typeof orb.setLookTarget === 'function') orb.setLookTarget(0, 0);
+        setOrbClickThrough(true);
+      }
+      return;
+    }
+
     if (orbWrapper) {
       const r = orbWrapper.getBoundingClientRect();
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
-      const dist = Math.hypot(e.clientX - cx, e.clientY - cy);
+      const dist = Math.hypot(x - cx, y - cy);
       const controls = orbStage?.querySelector('.orb-controls');
       const cr = controls ? controls.getBoundingClientRect() : null;
-      const wasNear = orbStage?.classList.contains('orb-near');
-      const overControls =
-        Boolean(wasNear && cr && e.clientX >= cr.left - 8 && e.clientX <= cr.right + 8 && e.clientY >= cr.top - 10 && e.clientY <= cr.bottom + 8);
-      const nearOrb = dist <= Math.max(72, Math.max(r.width, r.height) * 0.56) || overControls;
-      orbStage?.classList.toggle('orb-near', nearOrb);
+      const wasNear = Boolean(orbStage?.classList.contains('orb-near'));
+
+      // Expanded corridor when bar is already open so lowering cursor onto Mic/Eye/Settings NEVER flickers!
+      let inExpandedCorridor = false;
+      if (wasNear && cr && cr.width > 0) {
+        const left = Math.min(r.left, cr.left) - 16;
+        const right = Math.max(r.right, cr.right) + 16;
+        const top = r.top - 10;
+        const bottom = cr.bottom + 14;
+        inExpandedCorridor = x >= left && x <= right && y >= top && y <= bottom;
+      }
+
+      const nearOrb =
+        dist <= Math.max(76, Math.max(r.width, r.height) * 0.6) ||
+        inExpandedCorridor ||
+        quickMenuOpen ||
+        orbWindowDragging;
+
+      if (nearOrb) {
+        if (orbNearHideTimer) {
+          clearTimeout(orbNearHideTimer);
+          orbNearHideTimer = null;
+        }
+        orbStage?.classList.add('orb-near');
+      } else if (wasNear && !orbNearHideTimer) {
+        orbNearHideTimer = setTimeout(() => {
+          orbNearHideTimer = null;
+          orbStage?.classList.remove('orb-near');
+          if (currentView === 'orb' && !orbWindowDragging) {
+            setOrbClickThrough(!isPointOverVisibleOrbUi(x, y));
+          }
+        }, 260);
+      }
 
       if (typeof orb.setLookTarget === 'function') {
-        const nx = (e.clientX - cx) / Math.max(60, r.width * 0.75);
-        const ny = (e.clientY - cy) / Math.max(60, r.height * 0.75);
+        const nx = (x - cx) / Math.max(60, r.width * 0.75);
+        const ny = (y - cy) / Math.max(60, r.height * 0.75);
         orb.setLookTarget(nx, ny);
       }
     }
-    setOrbClickThrough(!isPointOverVisibleOrbUi(e.clientX, e.clientY));
+
+    setOrbClickThrough(!isPointOverVisibleOrbUi(x, y));
+  }
+
+  window.addEventListener('mousemove', (e) => {
+    updateOrbProximityAt(e.clientX, e.clientY, true);
   });
+  if (typeof aura.onOrbCursor === 'function') {
+    aura.onOrbCursor(({ relX, relY, inside }) => {
+      updateOrbProximityAt(relX, relY, inside);
+    });
+  }
   document.addEventListener('mouseleave', () => {
-    orbStage?.classList.remove('orb-near');
-    if (typeof orb.setLookTarget === 'function') orb.setLookTarget(0, 0);
-    if (currentView === 'orb' && !orbWindowDragging) setOrbClickThrough(true);
+    if (currentView !== 'orb' || orbWindowDragging) return;
+    updateOrbProximityAt(-999, -999, false);
   });
   window.addEventListener('dragenter', () => {
     if (currentView === 'orb') {

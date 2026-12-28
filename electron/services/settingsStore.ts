@@ -238,7 +238,7 @@ const VALID_AVATAR_SIZES = new Set<AvatarSize>(['small', 'medium', 'large']);
 const VALID_BREVITY = new Set<VoiceBrevity>(['classic', 'terse']);
 const VALID_EXT_PROV = new Set<ExternalProvider>(['none', 'openrouter', 'openai', 'custom']);
 const VALID_DESKTOP_MODELS = new Set<DesktopAgentModel>(['gemini-4-neon', 'gemini-4-hydrogen']);
-const VALID_DEEP_MODELS = new Set<DeepThinkerModel>(['auto', 'gemini-4-carbon', 'gemini-4-neon', 'external']);
+const VALID_DEEP_MODELS = new Set<DeepThinkerModel>(['auto', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-neon', 'external']);
 const VALID_APPROVALS = new Set<AntigravityApproval>(['ask', 'auto']);
 const VALID_TTS_ENGINES = new Set<OfflineTtsEngine>(['auto', 'edge', 'piper', 'sapi']);
 

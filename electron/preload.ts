@@ -413,6 +413,14 @@ const api = {
     ipcRenderer.on('aura:stream-tts-sentence', handler);
     return () => ipcRenderer.removeListener('aura:stream-tts-sentence', handler);
   },
+  onOrbCursor: (cb: (payload: { relX: number; relY: number; inside: boolean }) => void) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      payload: { relX: number; relY: number; inside: boolean }
+    ) => cb(payload);
+    ipcRenderer.on('aura:orb-cursor', handler);
+    return () => ipcRenderer.removeListener('aura:orb-cursor', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('aura', api);

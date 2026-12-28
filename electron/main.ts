@@ -117,7 +117,42 @@ let activeExternalAbort: AbortController | null = null;
 let currentViewMode: WindowViewMode = 'orb';
 let orbExtraHeightPx = 0;
 let orbClickThrough = false;
+let orbCursorPollTimer: NodeJS.Timeout | null = null;
+let lastOrbCursorInside = false;
 const recentErrors: string[] = [];
+
+function startOrbCursorTracker() {
+  if (orbCursorPollTimer) return;
+  orbCursorPollTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+    if (currentViewMode !== 'orb') {
+      if (lastOrbCursorInside) {
+        lastOrbCursorInside = false;
+      }
+      return;
+    }
+    try {
+      const pt = screen.getCursorScreenPoint();
+      const b = mainWindow.getBounds();
+      const relX = pt.x - b.x;
+      const relY = pt.y - b.y;
+      const inside = relX >= -24 && relX <= b.width + 24 && relY >= -24 && relY <= b.height + 24;
+      if (inside || lastOrbCursorInside) {
+        lastOrbCursorInside = inside;
+        sendToRenderer('aura:orb-cursor', { relX, relY, inside });
+      }
+    } catch {
+      // ignore
+    }
+  }, 45);
+}
+
+function stopOrbCursorTracker() {
+  if (orbCursorPollTimer) {
+    clearInterval(orbCursorPollTimer);
+    orbCursorPollTimer = null;
+  }
+}
 
 function applyOrbClickThrough(ignore: boolean) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -333,6 +368,7 @@ function createWindow() {
 
   mainWindow.once('ready-to-show', () => {
     startGlobalPttWatcher();
+    startOrbCursorTracker();
     if (currentViewMode !== 'orb') {
       const b = mainWindow!.getBounds();
       syncPanelRoundedClip(currentViewMode, b.width, b.height);
@@ -351,6 +387,7 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    stopOrbCursorTracker();
     liveManager.disconnect();
     globalPtt.stop();
     stopOfflineSpeech();

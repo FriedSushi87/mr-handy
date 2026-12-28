@@ -36,6 +36,7 @@ const {
 const { intentClassifier } = require('../dist/electron/services/intentClassifier.js');
 const { selectExternalModelForPrompt } = require('../dist/electron/services/router.js');
 const { isSensitiveUiLabel } = require('../dist/electron/services/uiaEngine.js');
+const { SettingsStore } = require('../dist/electron/services/settingsStore.js');
 
 const results = [];
 async function test(name, fn) {
@@ -186,6 +187,14 @@ await test('isSensitiveUiLabel blocks destructive/financial buttons while allowi
   assert.equal(isSensitiveUiLabel('Settings'), false);
   assert.equal(isSensitiveUiLabel('Next Track'), false);
   assert.equal(isSensitiveUiLabel('Search'), false);
+});
+
+await test('SettingsStore persists deepThinkerModel="gemini-4-hydrogen" and intelligencePreset cleanly', () => {
+  const store = new SettingsStore();
+  store.update({ deepThinkerModel: 'gemini-4-hydrogen', intelligencePreset: 'fast' });
+  const reloaded = new SettingsStore();
+  assert.equal(reloaded.getRaw().deepThinkerModel, 'gemini-4-hydrogen');
+  assert.equal(reloaded.getRaw().intelligencePreset, 'fast');
 });
 
 const failed = results.filter((r) => !r.ok);
