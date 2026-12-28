@@ -63,9 +63,9 @@ class McpStdioClient {
 
   private resolveServerCommand(): { command: string; args: string[]; env: Record<string, string> } {
     const withFastArgs = (baseArgs: string[]): string[] => {
+      // windows-mcp 0.8.5+ removed --no-control; keep WINDOWS_MCP_CONTROL=false in env for older versions
       const filtered = baseArgs.filter((a) => a !== '--control' && a !== '--no-control');
       if (!filtered.includes('serve')) filtered.unshift('serve');
-      filtered.push('--no-control');
       return filtered;
     };
 
@@ -94,7 +94,7 @@ class McpStdioClient {
     if (fs.existsSync(defaultExe)) {
       return {
         command: defaultExe,
-        args: ['serve', '--transport', 'stdio', '--no-control'],
+        args: ['serve', '--transport', 'stdio'],
         env: {
           ANONYMIZED_TELEMETRY: 'false',
           WINDOWS_MCP_CONTROL: 'false',
@@ -123,7 +123,10 @@ class McpStdioClient {
         windowsHide: true,
       });
       this.proc = spawned;
-      spawned.stderr.resume();
+      let stderrTail = '';
+      spawned.stderr.on('data', (chunk: Buffer | string) => {
+        stderrTail = (stderrTail + String(chunk || '')).slice(-320);
+      });
 
       const rl = readline.createInterface({ input: spawned.stdout, crlfDelay: Infinity });
       rl.on('line', (line) => {
@@ -157,13 +160,17 @@ class McpStdioClient {
         this.pending.clear();
       });
 
-      spawned.on('exit', () => {
+      spawned.on('exit', (code) => {
         if (this.proc !== spawned) return;
         this.initialized = false;
         this.proc = null;
+        const detail = stderrTail.trim().replace(/\s+/g, ' ').slice(-180);
+        const msg = detail
+          ? `windows-mcp exited (code ${code ?? '?'}): ${detail}`
+          : `windows-mcp process exited unexpectedly (code ${code ?? '?'})`;
         for (const [, p] of this.pending) {
           clearTimeout(p.timer);
-          p.reject(new Error('windows-mcp process exited unexpectedly'));
+          p.reject(new Error(msg));
         }
         this.pending.clear();
       });
@@ -774,7 +781,7 @@ export async function runDirectDesktopAgent(options: {
   };
 
   try {
-    let tools: McpToolDef[];
+    let tools: McpToolDef[] = [];
     try {
       tools = await sharedMcpClient.ensureConnected();
     } catch (err) {
@@ -786,7 +793,11 @@ export async function runDirectDesktopAgent(options: {
           stepsExecuted: 0,
         };
       }
-      throw err;
+      // Graceful zero-dependency fallback: run with Mr. Handy's built-in Win32/UIA + Vision tools!
+      options.onProgress?.(
+        `Using built-in native Windows UIA engine (windows-mcp unavailable: ${String((err as Error)?.message || err).slice(0, 90)})`
+      );
+      tools = [];
     }
     if (activeAbortReason) {
       return {
@@ -795,9 +806,6 @@ export async function runDirectDesktopAgent(options: {
         tierUsed: tierLabel,
         stepsExecuted: 0,
       };
-    }
-    if (!tools.length) {
-      throw new Error('windows-mcp connected but exposed 0 tools.');
     }
 
     // Keep only the high-value core desktop tools to cut token bloat & speed up every LLM turn by ~2x
@@ -1226,7 +1234,7 @@ export async function runExternalDesktopAgent(options: {
 
   try {
     options.onProgress?.('Connecting to Windows-MCP desktop engine…');
-    let mcpTools: McpToolDef[];
+    let mcpTools: McpToolDef[] = [];
     try {
       mcpTools = await sharedMcpClient.ensureConnected();
     } catch (err) {
@@ -1238,7 +1246,10 @@ export async function runExternalDesktopAgent(options: {
           stepsExecuted: 0,
         };
       }
-      throw err;
+      options.onProgress?.(
+        `Using built-in native Windows UIA engine (windows-mcp unavailable: ${String((err as Error)?.message || err).slice(0, 90)})`
+      );
+      mcpTools = [];
     }
     if (activeAbortReason) {
       return {
@@ -1247,9 +1258,6 @@ export async function runExternalDesktopAgent(options: {
         tierUsed: tierLabel,
         stepsExecuted: 0,
       };
-    }
-    if (!mcpTools.length) {
-      throw new Error('Windows-MCP connected but reported 0 tools.');
     }
 
     const oaTurboTools = LOCAL_TURBO_TOOLS.map((t) => ({
