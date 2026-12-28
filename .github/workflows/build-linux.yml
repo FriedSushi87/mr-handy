@@ -40,7 +40,7 @@ jobs:
         run: npm test
 
       - name: Build Linux AppImage, Portable tar.gz, and deb packages
-        run: npm run dist:linux
+        run: npm run dist:linux -- --publish never
 
       - name: Generate Linux SHA256SUMS
         shell: bash
