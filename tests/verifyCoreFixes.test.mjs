@@ -55,15 +55,15 @@ uiaWorker.controlAppAudio = async (app, opts) => {
   workerCalls.push({ fn: 'controlAppAudio', app, opts });
   return { ok: true, matched: [app], sessions: [`${app}:100%:muted`] };
 };
+const origRunLinuxQuickSystemAction = linuxAdapter.runLinuxQuickSystemAction;
 linuxAdapter.runLinuxQuickSystemAction = async (action, target, level) => {
   linuxCalls.push({ action, target, level });
   if (action === 'media_next') return { ok: true, message: 'Skipped ahead to the next track.' };
   if (action === 'volume_up') return { ok: true, message: 'Turned the volume up.' };
   if (action === 'volume_mute_off') return { ok: true, message: 'Audio unmuted.' };
   if (action === 'mute_app') return { ok: true, message: `Muted ${target || 'app'}.` };
-  if (action === 'open_url' && target) {
-    await electronStub.shell.openExternal(target);
-    return { ok: true, message: `Opened ${target}.` };
+  if (action === 'launch_app' || action === 'open_url') {
+    return origRunLinuxQuickSystemAction(action, target, level);
   }
   return { ok: true, message: `Executed ${action}.` };
 };

@@ -297,6 +297,23 @@ export async function runLinuxQuickSystemAction(
       return playMusicLinux(String(value || ''));
     case 'launch_app': {
       const raw = String(value || '').trim();
+      const webSites: Record<string, string> = {
+        youtube: 'https://www.youtube.com',
+        'youtube music': 'https://music.youtube.com',
+        gmail: 'https://mail.google.com',
+        github: 'https://github.com',
+        reddit: 'https://www.reddit.com',
+        netflix: 'https://www.netflix.com',
+        twitch: 'https://www.twitch.tv',
+        amazon: 'https://www.amazon.com',
+        'google calendar': 'https://calendar.google.com',
+        'google drive': 'https://drive.google.com',
+      };
+      const webUrl = webSites[raw.toLowerCase()];
+      if (webUrl) {
+        await shell.openExternal(webUrl);
+        return { ok: true, message: `Opened ${raw} in your browser.` };
+      }
       const candidates = resolveLinuxAppCandidates(raw);
       for (const bin of candidates) {
         if (await hasCmd(bin)) {
