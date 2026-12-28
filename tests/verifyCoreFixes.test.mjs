@@ -39,9 +39,11 @@ const { prepareForSpeech } = req(path.resolve('dist/electron/services/neuralTts.
 const { MemoryStore } = req(path.resolve('dist/electron/services/memoryStore.js'));
 const { TimerManager } = req(path.resolve('dist/electron/services/timerManager.js'));
 const { uiaWorker } = req(path.resolve('dist/electron/services/uiaEngine.js'));
+const linuxAdapter = req(path.resolve('dist/electron/services/linuxAdapter.js'));
 
-// Stub Win32 calls inside uiaWorker so unit tests never touch real OS audio/keys
+// Stub OS calls inside uiaWorker (Windows) and linuxAdapter (Linux) so unit tests never touch real OS audio/keys
 const workerCalls = [];
+const linuxCalls = [];
 uiaWorker.tapVirtualKey = async (vk, count) => {
   workerCalls.push({ fn: 'tapVirtualKey', vk, count });
 };
@@ -52,6 +54,18 @@ uiaWorker.setMasterMute = async (mute) => {
 uiaWorker.controlAppAudio = async (app, opts) => {
   workerCalls.push({ fn: 'controlAppAudio', app, opts });
   return { ok: true, matched: [app], sessions: [`${app}:100%:muted`] };
+};
+linuxAdapter.runLinuxQuickSystemAction = async (action, target, level) => {
+  linuxCalls.push({ action, target, level });
+  if (action === 'media_next') return { ok: true, message: 'Skipped ahead to the next track.' };
+  if (action === 'volume_up') return { ok: true, message: 'Turned the volume up.' };
+  if (action === 'volume_mute_off') return { ok: true, message: 'Audio unmuted.' };
+  if (action === 'mute_app') return { ok: true, message: `Muted ${target || 'app'}.` };
+  if (action === 'open_url' && target) {
+    await electronStub.shell.openExternal(target);
+    return { ok: true, message: `Opened ${target}.` };
+  }
+  return { ok: true, message: `Executed ${action}.` };
 };
 
 async function runTests() {
@@ -113,27 +127,45 @@ async function runTests() {
 
   await test('"Play the next song" skips media instead of searching Spotify', async () => {
     workerCalls.length = 0;
+    linuxCalls.length = 0;
     const res = await tryInstantFastPath('Play the next song', { musicService: 'Spotify' }, () => {});
     assert.equal(res.handled, true);
     assert.match(res.text || '', /skipped ahead/i);
-    assert.equal(workerCalls.some((c) => c.fn === 'tapVirtualKey' && c.vk === 0xb0), true);
+    if (process.platform === 'linux') {
+      assert.equal(linuxCalls.some((c) => c.action === 'media_next'), true);
+    } else {
+      assert.equal(workerCalls.some((c) => c.fn === 'tapVirtualKey' && c.vk === 0xb0), true);
+    }
   });
 
   await test('"Turn up the volume", "Unmute", "Mute Discord", and "Open YouTube" hit instant fast-path', async () => {
     workerCalls.length = 0;
+    linuxCalls.length = 0;
     openedUrls.length = 0;
 
     const vUp = await tryInstantFastPath('Turn up the volume', {}, () => {});
     assert.equal(vUp.handled, true);
-    assert.equal(workerCalls.some((c) => c.fn === 'tapVirtualKey' && c.vk === 0xaf), true);
+    if (process.platform === 'linux') {
+      assert.equal(linuxCalls.some((c) => c.action === 'volume_up'), true);
+    } else {
+      assert.equal(workerCalls.some((c) => c.fn === 'tapVirtualKey' && c.vk === 0xaf), true);
+    }
 
     const unmute = await tryInstantFastPath('Unmute', {}, () => {});
     assert.equal(unmute.handled, true);
-    assert.equal(workerCalls.some((c) => c.fn === 'setMasterMute' && c.mute === false), true);
+    if (process.platform === 'linux') {
+      assert.equal(linuxCalls.some((c) => c.action === 'volume_mute_off'), true);
+    } else {
+      assert.equal(workerCalls.some((c) => c.fn === 'setMasterMute' && c.mute === false), true);
+    }
 
     const muteDiscord = await tryInstantFastPath('Mute Discord', {}, () => {});
     assert.equal(muteDiscord.handled, true);
-    assert.equal(workerCalls.some((c) => c.fn === 'controlAppAudio' && c.app === 'discord' && c.opts.mute === true), true);
+    if (process.platform === 'linux') {
+      assert.equal(linuxCalls.some((c) => c.action === 'mute_app' && c.target === 'discord'), true);
+    } else {
+      assert.equal(workerCalls.some((c) => c.fn === 'controlAppAudio' && c.app === 'discord' && c.opts.mute === true), true);
+    }
 
     const yt = await tryInstantFastPath('Open YouTube', {}, () => {});
     assert.equal(yt.handled, true);
