@@ -1,0 +1,48 @@
+services:
+  # Default: Always-on Headless Companion Bridge / Homelab Hub for Android & Remote Sync
+  # Run with: docker compose up -d
+  mr-handy-headless:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mr-handy:linux-alpha
+    container_name: mr-handy-headless
+    restart: unless-stopped
+    environment:
+      MR_HANDY_MODE: headless
+      MR_HANDY_DATA_DIR: /data
+      MR_HANDY_DISABLE_GPU: "1"
+      # Set to "1" to also open an ephemeral Cloudflare Quick Tunnel for remote Android pairing
+      MR_HANDY_TUNNEL: "${MR_HANDY_TUNNEL:-0}"
+    ports:
+      - "17892:17892"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - mr_handy_data:/data
+
+  # Optional: Floating Linux Desktop GUI inside Docker (X11 + PulseAudio/PipeWire)
+  # Run with: xhost +local:docker && docker compose --profile desktop up
+  mr-handy-desktop:
+    profiles: ["desktop"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mr-handy:linux-alpha
+    container_name: mr-handy-desktop
+    environment:
+      MR_HANDY_MODE: desktop
+      MR_HANDY_DATA_DIR: /data
+      DISPLAY: "${DISPLAY:-:0}"
+      PULSE_SERVER: "unix:${XDG_RUNTIME_DIR:-/run/user/1000}/pulse/native"
+    ports:
+      - "17892:17892"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - mr_handy_data:/data
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - "${XDG_RUNTIME_DIR:-/run/user/1000}/pulse/native:${XDG_RUNTIME_DIR:-/run/user/1000}/pulse/native:ro"
+
+volumes:
+  mr_handy_data:

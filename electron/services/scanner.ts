@@ -48,7 +48,7 @@ function firstExisting(paths: string[]): string | null {
 
 async function whereExe(cmd: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync('where.exe', [cmd], {
+    const { stdout } = await execFileAsync(process.platform === 'win32' ? 'where.exe' : 'which', [cmd], {
       timeout: 2500,
       windowsHide: true,
     });

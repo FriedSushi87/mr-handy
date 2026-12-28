@@ -8,11 +8,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.main.json",
     "pretest": "npm run build",
-    "test": "node tests/verifyCoreFixes.test.mjs && node tests/auditFixes.test.mjs && node tests/alpha7Features.test.mjs && node tests/alpha8Features.test.mjs && node tests/alpha9Features.test.mjs && node tests/alpha10Features.test.mjs",
+    "test": "node tests/verifyCoreFixes.test.mjs && node tests/auditFixes.test.mjs && node tests/alpha7Features.test.mjs && node tests/alpha8Features.test.mjs && node tests/alpha9Features.test.mjs && node tests/alpha10Features.test.mjs && node tests/linuxAlpha.test.mjs",
     "start": "npm run build && electron .",
     "dev": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win",
-    "dist:portable": "npm run build && electron-builder --win portable"
+    "dist:portable": "npm run build && electron-builder --win portable",
+    "dist:linux": "npm run build && electron-builder --linux",
+    "dist:linux:portable": "npm run build && electron-builder --linux tar.gz AppImage"
   },
   "dependencies": {
     "@google/genai": "^3.2.0",
@@ -65,6 +67,32 @@
       "createStartMenuShortcut": true,
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico"
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Utility",
+      "maintainer": "Corey <FriedSushi87@users.noreply.github.com>",
+      "synopsis": "Local-first floating AI desktop butler",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
     }
   }
 }

@@ -722,6 +722,9 @@ while ($true) {
   }
 
   async ensureReady(): Promise<void> {
+    if (process.platform !== 'win32') {
+      throw new Error('Windows UIA worker is only available on Windows (install agent-desktop on Linux).');
+    }
     if (this.readyPromise && this.proc && !this.proc.killed) {
       return this.readyPromise;
     }

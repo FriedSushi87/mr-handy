@@ -100,6 +100,31 @@ import { WarRoomCardKind, WarRoomManager } from './services/warRoomManager';
 
 type WindowViewMode = 'orb' | 'media' | 'panel' | 'wizard';
 
+// Linux Portable & Docker runtime flags (strictly non-Windows — zero impact on Windows)
+if (process.platform === 'linux') {
+  const envDataDir = (process.env.MR_HANDY_DATA_DIR || '').trim();
+  const appDir = process.env.APPIMAGE
+    ? path.dirname(process.env.APPIMAGE)
+    : path.dirname(process.execPath);
+  const adjacentPortableDir = path.join(appDir, 'mr-handy-data');
+  const portableMarker = path.join(appDir, '.portable');
+  const portableFlag = process.argv.includes('--portable');
+  if (envDataDir) {
+    fs.mkdirSync(envDataDir, { recursive: true });
+    app.setPath('userData', envDataDir);
+  } else if (portableFlag || fs.existsSync(adjacentPortableDir) || fs.existsSync(portableMarker)) {
+    fs.mkdirSync(adjacentPortableDir, { recursive: true });
+    app.setPath('userData', adjacentPortableDir);
+  }
+  if (
+    process.env.MR_HANDY_DOCKER === '1' ||
+    process.env.MR_HANDY_DISABLE_GPU === '1' ||
+    process.argv.includes('--disable-gpu')
+  ) {
+    app.disableHardwareAcceleration();
+  }
+}
+
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let settingsStore: SettingsStore;

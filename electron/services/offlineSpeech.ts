@@ -316,6 +316,11 @@ while ($true) {
 $rec.Dispose()
 `.trim();
 
+    if (process.platform !== 'win32') {
+      this.flushAllWithError('Windows SAPI fallback is unavailable on Linux — install faster-whisper for offline STT.');
+      return;
+    }
+
     const spawned = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],

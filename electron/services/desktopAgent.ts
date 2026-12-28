@@ -91,7 +91,7 @@ class McpStdioClient {
     }
 
     const defaultExe = path.join(os.homedir(), '.local', 'bin', 'windows-mcp.exe');
-    if (fs.existsSync(defaultExe)) {
+    if (process.platform === 'win32' && fs.existsSync(defaultExe)) {
       return {
         command: defaultExe,
         args: ['serve', '--transport', 'stdio'],
@@ -102,8 +102,18 @@ class McpStdioClient {
       };
     }
 
+    if (process.platform === 'linux') {
+      return {
+        command: 'agent-desktop',
+        args: ['mcp'],
+        env: {},
+      };
+    }
+
     throw new Error(
-      'windows-mcp.exe was not found on this PC. Install windows-mcp or configure windows-desktop in ~/.gemini/config/mcp_config.json.'
+      process.platform === 'win32'
+        ? 'windows-mcp.exe was not found on this PC. Install windows-mcp or configure windows-desktop in ~/.gemini/config/mcp_config.json.'
+        : 'Install vercel-labs/agent-desktop (npm install -g agent-desktop) for native Linux desktop control.'
     );
   }
 

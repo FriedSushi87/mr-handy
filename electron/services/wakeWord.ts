@@ -38,6 +38,11 @@ export class LocalWakeWordEngine extends EventEmitter {
 
   start(customPhrase?: string, minConfidence = 0.84): boolean {
     this.stop();
+    if (process.platform !== 'win32') {
+      // Windows SAPI wake-word is Windows-only; Linux uses hotkey/Auto hands-free cleanly without spawning powershell.exe
+      this.active = false;
+      return false;
+    }
     const rawClean = String(customPhrase || 'Hey Handy')
       .replace(/[^a-zA-Z0-9\s'-]/g, '')
       .trim()

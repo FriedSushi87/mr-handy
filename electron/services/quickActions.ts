@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fetchInstantWeather } from './mediaAndSearch';
+import { getLinuxSystemVitals, runLinuxQuickSystemAction } from './linuxAdapter';
 import { VoiceRoutine } from './settingsStore';
 import { formatDurationHuman, TimerManager } from './timerManager';
 import { uiaWorker } from './uiaEngine';
@@ -69,6 +70,9 @@ export interface SystemVitalsReport {
 }
 
 export async function getSystemVitals(): Promise<SystemVitalsReport> {
+  if (process.platform === 'linux') {
+    return getLinuxSystemVitals();
+  }
   const totalBytes = os.totalmem();
   const freeBytes = os.freemem();
   const usedBytes = totalBytes - freeBytes;
@@ -903,6 +907,9 @@ export async function runQuickSystemAction(
   action: QuickActionKind,
   value?: string
 ): Promise<{ ok: boolean; message: string; vitals?: SystemVitalsReport }> {
+  if (process.platform === 'linux') {
+    return runLinuxQuickSystemAction(action, value);
+  }
   switch (action) {
     case 'volume_up': {
       const steps = Math.max(1, Math.min(8, Number(value) || 3));

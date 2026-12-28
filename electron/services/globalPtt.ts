@@ -1,3 +1,4 @@
+import { globalShortcut } from 'electron';
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
@@ -135,9 +136,35 @@ export class GlobalWindowsPtt extends EventEmitter {
   private active = false;
   private isHeld = false;
   private lastHwnd = 0;
+  private linuxRegisteredAcc = '';
 
   start(accelerator: string, nativeHwndNumber?: number): boolean {
     this.stop();
+    if (process.platform !== 'win32') {
+      const acc = String(accelerator || 'CommandOrControl+Space').trim();
+      if (!acc) return false;
+      try {
+        const ok = globalShortcut.register(acc, () => {
+          if (this.isHeld) {
+            this.isHeld = false;
+            this.emit('ptt-up');
+          } else {
+            this.isHeld = true;
+            this.emit('ptt-down');
+          }
+        });
+        if (ok) {
+          this.currentShortcut = acc;
+          this.linuxRegisteredAcc = acc;
+          this.active = true;
+          return true;
+        }
+      } catch {
+        // ignore invalid accelerator on Linux
+      }
+      this.active = false;
+      return false;
+    }
     const vks = acceleratorToVkCodes(accelerator);
     if (!vks.length) {
       this.active = false;
@@ -351,6 +378,14 @@ while ($true) {
 
   stop(): void {
     this.active = false;
+    if (this.linuxRegisteredAcc) {
+      try {
+        globalShortcut.unregister(this.linuxRegisteredAcc);
+      } catch {
+        // ignore
+      }
+      this.linuxRegisteredAcc = '';
+    }
     if (this.isHeld) {
       this.isHeld = false;
       this.emit('ptt-up');

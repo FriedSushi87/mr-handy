@@ -388,6 +388,10 @@ export function launchDownloadedUpdateAndQuit(onBeforeQuit?: () => void): {
     return { ok: false, message: 'No downloaded update is ready to install yet.' };
   }
 
+  if (process.platform !== 'win32') {
+    return { ok: false, message: 'On Linux, download the latest .AppImage or .deb directly from GitHub Releases.' };
+  }
+
   const updatesRoot = path.resolve(getUpdatesDir()) + path.sep;
   const resolved = path.resolve(ready.filePath);
   if (!resolved.startsWith(updatesRoot) || !resolved.toLowerCase().endsWith('.exe')) {

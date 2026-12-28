@@ -537,7 +537,7 @@ export async function handoffToAntigravity(options: {
 
   // Backend 1: Official Antigravity CLI (`agy` or custom command on PATH)
   try {
-    await execFileAsync('where.exe', [cmd], { timeout: 3000 });
+    await execFileAsync(process.platform === 'win32' ? 'where.exe' : 'which', [cmd], { timeout: 3000 });
     const { stdout, stderr } = await execFileAsync(cmd, ['-p', options.task], {
       cwd: options.workspaceDir || process.cwd(),
       timeout: 240000,

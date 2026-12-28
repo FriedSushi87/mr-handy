@@ -634,17 +634,25 @@ export class CompanionBridgeServer extends EventEmitter {
     if (!fs.existsSync(binPath)) {
       try {
         fs.mkdirSync(path.dirname(binPath), { recursive: true });
-        const dlUrl =
-          'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
+        const isWin = process.platform === 'win32';
+        const dlUrl = isWin
+          ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
+          : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64';
         const res = await fetch(dlUrl, { redirect: 'follow', signal: AbortSignal.timeout(60_000) });
         if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
         const arr = Buffer.from(await res.arrayBuffer());
-        if (arr.length < 5_000_000 || arr[0] !== 0x4d || arr[1] !== 0x5a) {
+        const validMagic = isWin
+          ? arr[0] === 0x4d && arr[1] === 0x5a // PE MZ
+          : arr[0] === 0x7f && arr[1] === 0x45 && arr[2] === 0x4c && arr[3] === 0x46; // ELF
+        if (arr.length < 5_000_000 || !validMagic) {
           throw new Error('Downloaded cloudflared binary failed verification.');
         }
         const tmp = `${binPath}.tmp`;
         fs.writeFileSync(tmp, arr);
         fs.renameSync(tmp, binPath);
+        if (!isWin) {
+          fs.chmodSync(binPath, 0o755);
+        }
       } catch (err) {
         this.tunnelError = String((err as Error)?.message || err);
         this.emit('updated', this.getStatus());
