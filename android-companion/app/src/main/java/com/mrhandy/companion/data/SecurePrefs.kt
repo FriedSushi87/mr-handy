@@ -97,10 +97,12 @@ class SecurePrefs(context: Context) {
     } else rawGemModel
     return CompanionConfig(
       providerMode = ProviderMode.fromId(prefs.getString("provider_mode", "auto")),
+      intelligencePreset = prefs.getString("intelligence_preset", "auto") ?: "auto",
       geminiModel = migratedGemModel,
       geminiThinkingLevel = prefs.getString("gemini_thinking_level", "minimal") ?: "minimal",
       openRouterBaseUrl = prefs.getString("or_url", "https://openrouter.ai/api/v1") ?: "https://openrouter.ai/api/v1",
       openRouterFastModel = prefs.getString("or_fast", "openrouter/free") ?: "openrouter/free",
+      openRouterBalancedModel = prefs.getString("or_balanced", "") ?: "",
       openRouterSmartModel = prefs.getString("or_smart", "anthropic/claude-sonnet-4") ?: "anthropic/claude-sonnet-4",
       openRouterDesktopModel = prefs.getString("or_desktop", "") ?: "",
       openRouterVisionModel = prefs.getString("or_vision", "") ?: "",
@@ -142,10 +144,12 @@ class SecurePrefs(context: Context) {
   fun saveConfig(cfg: CompanionConfig) {
     prefs.edit()
       .putString("provider_mode", cfg.providerMode.id)
+      .putString("intelligence_preset", cfg.intelligencePreset.trim().ifBlank { "auto" })
       .putString("gemini_model", cfg.geminiModel.trim().ifBlank { "gemini-3.5-flash-lite" })
       .putString("gemini_thinking_level", cfg.geminiThinkingLevel.trim().ifBlank { "minimal" })
       .putString("or_url", cfg.openRouterBaseUrl.trim().ifBlank { "https://openrouter.ai/api/v1" })
       .putString("or_fast", cfg.openRouterFastModel.trim().ifBlank { "openrouter/free" })
+      .putString("or_balanced", cfg.openRouterBalancedModel.trim())
       .putString("or_smart", cfg.openRouterSmartModel.trim().ifBlank { "anthropic/claude-sonnet-4" })
       .putString("or_desktop", cfg.openRouterDesktopModel.trim())
       .putString("or_vision", cfg.openRouterVisionModel.trim())

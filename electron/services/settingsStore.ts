@@ -10,7 +10,8 @@ export type AntigravityApproval = 'ask' | 'auto';
 export type VoiceInputMode = 'ptt' | 'handsfree';
 export type ThemePreset = 'nebula' | 'emerald' | 'solar' | 'crimson' | 'slate';
 export type DesktopAgentModel = 'gemini-4-neon' | 'gemini-4-hydrogen';
-export type DeepThinkerModel = 'auto' | 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+export type DeepThinkerModel = 'auto' | 'gemini-4-hydrogen' | 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+export type IntelligencePreset = 'auto' | 'fast' | 'max';
 export type ExternalProvider = 'none' | 'openrouter' | 'openai' | 'custom';
 export type PauseTolerance = 'quick' | 'normal' | 'patient';
 export type AvatarStyle = 'mr-handy' | 'glass-orb';
@@ -62,12 +63,14 @@ export interface AuraSettings {
   externalApiKeyEncrypted?: string;
   externalBaseUrl: string;
   externalFastModel: string;
+  externalBalancedModel: string;
   externalModel: string;
   externalDesktopModel: string;
   externalVisionModel: string;
   externalSearchModel: string;
   externalImageModel: string;
   externalAutoRoute: boolean;
+  intelligencePreset: IntelligencePreset;
   commandPacks: CommandPackToggles;
   preferUiaFirst: boolean;
   learnedSkillsEnabled: boolean;
@@ -157,12 +160,14 @@ const DEFAULT_SETTINGS: AuraSettings = {
   externalProvider: 'none',
   externalBaseUrl: 'https://openrouter.ai/api/v1',
   externalFastModel: 'openrouter/free',
+  externalBalancedModel: 'anthropic/claude-sonnet-4',
   externalModel: 'anthropic/claude-sonnet-4',
   externalDesktopModel: '',
   externalVisionModel: '',
   externalSearchModel: '',
   externalImageModel: '',
   externalAutoRoute: true,
+  intelligencePreset: 'auto',
   commandPacks: { ...DEFAULT_COMMAND_PACKS },
   preferUiaFirst: true,
   learnedSkillsEnabled: true,
@@ -579,8 +584,14 @@ export class SettingsStore {
     if (typeof patch.externalFastModel === 'string') {
       s.externalFastModel = patch.externalFastModel.trim().slice(0, 120) || 'openrouter/free';
     }
+    if (typeof patch.externalBalancedModel === 'string') {
+      s.externalBalancedModel = patch.externalBalancedModel.trim().slice(0, 120);
+    }
     if (typeof patch.externalModel === 'string') {
       s.externalModel = patch.externalModel.trim().slice(0, 120) || 'anthropic/claude-sonnet-4';
+    }
+    if (patch.intelligencePreset === 'auto' || patch.intelligencePreset === 'fast' || patch.intelligencePreset === 'max') {
+      s.intelligencePreset = patch.intelligencePreset;
     }
     if (typeof patch.externalDesktopModel === 'string') {
       s.externalDesktopModel = patch.externalDesktopModel.trim().slice(0, 120);

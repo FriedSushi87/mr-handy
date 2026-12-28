@@ -1,6 +1,8 @@
 package com.mrhandy.companion
 
 import com.mrhandy.companion.ai.AiProviderRouter
+import com.mrhandy.companion.ai.ClassifiedIntent
+import com.mrhandy.companion.ai.IntentClassifier
 import com.mrhandy.companion.automation.DeviceExecutor
 import com.mrhandy.companion.data.CompanionConfig
 import com.mrhandy.companion.voice.PiperOfflineTtsEngine
@@ -56,19 +58,37 @@ class Alpha7FeatureTests {
   }
 
   @Test
-  fun sixRoleOpenRouterParitySelectsDedicatedSlots() {
+  fun sevenRoleOpenRouterParitySelectsDedicatedSlotsIncludingBalancedAndForceFaster() {
+    IntentClassifier.clearCorrections()
     val cfg = CompanionConfig(
       openRouterFastModel = "google/gemini-3.5-flash-lite",
+      openRouterBalancedModel = "google/gemini-4-hydrogen",
       openRouterSmartModel = "anthropic/claude-sonnet-4",
       openRouterDesktopModel = "openai/gpt-5",
       openRouterVisionModel = "google/gemini-3.8-flash",
       openRouterSearchModel = "perplexity/sonar"
     )
     assertEquals("Fast" to "google/gemini-3.5-flash-lite", AiProviderRouter.selectOpenRouterRoleAndModel("Hi there!", cfg))
-    assertEquals("Smart" to "anthropic/claude-sonnet-4", AiProviderRouter.selectOpenRouterRoleAndModel("Debug this Kotlin coroutine race condition", cfg))
+    assertEquals("Balanced" to "google/gemini-4-hydrogen", AiProviderRouter.selectOpenRouterRoleAndModel("Show me stats and a chart comparing GPU benchmarks", cfg))
+    assertEquals("Smart" to "anthropic/claude-sonnet-4", AiProviderRouter.selectOpenRouterRoleAndModel("Think deeper and prove this mathematical theorem", cfg))
     assertEquals("Vision" to "google/gemini-3.8-flash", AiProviderRouter.selectOpenRouterRoleAndModel("Look at my screen and explain it", cfg))
-    assertEquals("Desktop" to "openai/gpt-5", AiProviderRouter.selectOpenRouterRoleAndModel("Control my PC and mute Discord", cfg))
+    assertEquals("Desktop" to "openai/gpt-5", AiProviderRouter.selectOpenRouterRoleAndModel("Control my PC and click mute", cfg))
     assertEquals("Search" to "perplexity/sonar", AiProviderRouter.selectOpenRouterRoleAndModel("What is the latest news today?", cfg))
+    assertEquals("Fast" to "google/gemini-3.5-flash-lite", AiProviderRouter.selectOpenRouterRoleAndModel("Think deeper and prove this theorem", cfg, forceFaster = true))
+  }
+
+  @Test
+  fun localIntentClassifierSelfTunesAndRespectsPresets() {
+    IntentClassifier.clearCorrections()
+    assertEquals(ClassifiedIntent.BALANCED, IntentClassifier.classify("Compare specs in a chart and table").intent)
+    assertEquals(ClassifiedIntent.DEEP, IntentClassifier.classify("Use Carbon for a formal security review").intent)
+    assertEquals(ClassifiedIntent.FAST, IntentClassifier.classify("Tell me a quick joke").intent)
+
+    IntentClassifier.recordCorrection("Review my quarterly rebalance spreadsheet", ClassifiedIntent.DEEP)
+    IntentClassifier.recordCorrection("Review my quarterly rebalance spreadsheet", ClassifiedIntent.DEEP)
+    IntentClassifier.recordCorrection("Review my quarterly rebalance spreadsheet", ClassifiedIntent.DEEP)
+    assertEquals(ClassifiedIntent.DEEP, IntentClassifier.classify("Review my quarterly rebalance spreadsheet").intent)
+    IntentClassifier.clearCorrections()
   }
 
   @Test

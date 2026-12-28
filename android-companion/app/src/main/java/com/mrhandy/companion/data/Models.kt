@@ -204,6 +204,7 @@ data class PropagatedKeys(
   val externalProvider: String = "none",
   val externalBaseUrl: String = "https://openrouter.ai/api/v1",
   val externalFastModel: String = "openrouter/free",
+  val externalBalancedModel: String = "",
   val externalModel: String = "anthropic/claude-sonnet-4",
   val externalDesktopModel: String = "",
   val externalVisionModel: String = "",
@@ -233,10 +234,12 @@ data class BridgeFileItem(
 
 data class CompanionConfig(
   val providerMode: ProviderMode = ProviderMode.AUTO,
+  val intelligencePreset: String = "auto", // "auto" | "fast" | "max"
   val geminiModel: String = "gemini-3.5-flash-lite",
   val geminiThinkingLevel: String = "minimal", // "minimal" | "low" | "medium"
   val openRouterBaseUrl: String = "https://openrouter.ai/api/v1",
   val openRouterFastModel: String = "openrouter/free",
+  val openRouterBalancedModel: String = "",
   val openRouterSmartModel: String = "anthropic/claude-sonnet-4",
   val openRouterDesktopModel: String = "",
   val openRouterVisionModel: String = "",

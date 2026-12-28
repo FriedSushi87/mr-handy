@@ -29,7 +29,8 @@ import {
 import { ApprovalDecision, GeminiLiveManager } from './services/geminiLiveManager';
 import { GlobalWindowsPtt } from './services/globalPtt';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './services/mediaAndSearch';
-import { detectInstalledMcpApps, McpHubManager } from './services/mcpHub';
+import { detectInstalledMcpApps, MCP_APP_PRESETS, McpHubManager } from './services/mcpHub';
+import { ClassifiedIntent, intentClassifier } from './services/intentClassifier';
 import {
   prewarmOfflineSpeech,
   stopOfflineSpeech,
@@ -43,7 +44,13 @@ import {
   synthesizeNeuralTts,
 } from './services/neuralTts';
 import { ScreenOverlayManager } from './services/overlayManager';
-import { QuickActionKind, runQuickSystemAction, tryInstantFastPath } from './services/quickActions';
+import {
+  findNativeSpotifyCli,
+  QuickActionKind,
+  runQuickSystemAction,
+  setSpotifyMcpRunner,
+  tryInstantFastPath,
+} from './services/quickActions';
 import { uiaWorker } from './services/uiaEngine';
 import {
   aiRecommendExternalModels,
@@ -106,6 +113,7 @@ let activityLog: ActivityLogStore;
 let timerManager: TimerManager;
 let mcpHub: McpHubManager;
 let companionBridge: CompanionBridgeServer;
+let activeExternalAbort: AbortController | null = null;
 let currentViewMode: WindowViewMode = 'orb';
 let orbExtraHeightPx = 0;
 let orbClickThrough = false;
@@ -440,6 +448,8 @@ function wireLiveEvents() {
     sendToRenderer('aura:disconnected', info);
   });
   liveManager.on('settings-updated', (s) => sendToRenderer('aura:settings-updated', s));
+  liveManager.on('deep-think-active', (info) => sendToRenderer('aura:deep-think-active', info));
+  liveManager.on('mcp-setup-offer', (offer) => sendToRenderer('mcp:setup-offer', offer));
   liveManager.on('task-completed-offline', (p) => sendToRenderer('aura:task-completed-offline', p));
   liveManager.on('metric', (m) => sendToRenderer('aura:metric', m));
   liveManager.on('audio-out', (pcm) => sendToRenderer('aura:audio-out', pcm));
@@ -831,6 +841,281 @@ function registerIpc() {
     mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
     await mcpHub.connectEnabled();
     return mcpHub.listStatus();
+  });
+  ipcMain.handle('uia:prewarm', () => {
+    uiaWorker.prewarmActiveWindowUia();
+    return { ok: true };
+  });
+  ipcMain.handle('router:record-feedback', (_e, payload: { prompt?: string; intent?: ClassifiedIntent }) => {
+    const p = String(payload?.prompt || '').trim();
+    const intent = payload?.intent;
+    if (p && intent) intentClassifier.recordCorrection(p, intent);
+    return { ok: true, stats: intentClassifier.getStats() };
+  });
+  ipcMain.handle('aura:answer-now', () => {
+    let triggered = false;
+    if (liveManager?.answerDeepThinkerNow()) triggered = true;
+    if (activeExternalAbort) {
+      try {
+        activeExternalAbort.abort();
+        triggered = true;
+      } catch {
+        // ignore
+      }
+    }
+    return { ok: triggered };
+  });
+  ipcMain.handle('mcp:setup-guided', async (_e, payload: { presetId?: string }) => {
+    const presetId = String(payload?.presetId || '').trim();
+    const detectedList = await detectInstalledMcpApps();
+    const preset = detectedList.find((p) => p.id === presetId) || MCP_APP_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return { ok: false, error: `Unknown MCP preset "${presetId}".` };
+
+    // Spotify on Windows 1.3.x ships an official built-in CLI (spotify_cli.exe): zero tokens needed!
+    if (preset.id === 'spotify') {
+      const nativeCli = findNativeSpotifyCli();
+      if (nativeCli) {
+        return {
+          ok: true,
+          needsSecret: false,
+          nativeReady: true,
+          connected: true,
+          preset,
+          message:
+            'Spotify Native CLI detected (spotify_cli.exe)! Instant exact artist/song search, playback, and multi-room speaker control are ALREADY active—zero Developer Dashboard or API keys needed.',
+        };
+      }
+    }
+
+    const authUrls: Record<string, string> = {
+      spotify: 'https://developer.spotify.com/dashboard',
+      github: 'https://github.com/settings/tokens',
+      figma: 'https://www.figma.com/developers/api#access-tokens',
+      canva: 'https://www.canva.com/developers/',
+      'home-assistant': 'http://homeassistant.local:8123/profile/security',
+    };
+    const needsSecret = Boolean(
+      preset.needsBearerToken || (preset.envFields || []).some((f) => f.secret)
+    );
+
+    if (needsSecret) {
+      const url = authUrls[preset.id];
+      if (url) void shell.openExternal(url);
+
+      const settings = settingsStore.getRaw();
+      const apiKey = settingsStore.getGeminiApiKey();
+      const extKey = settingsStore.getExternalApiKey();
+      const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+
+      if (apiKey || hasExt) {
+        const agentTask = [
+          `Help the user set up the "${preset.name}" MCP integration for Mr. Handy.`,
+          url ? `The browser just opened ${url}. Wait briefly for the page to render, then inspect it.` : '',
+          `Setup instructions: ${preset.setupSteps}`,
+          `RULES:`,
+          `1. If the browser shows a login, password, CAPTCHA, or 2FA screen, STOP immediately and tell the user clearly to sign in first and then click "Set Up For Me" again. NEVER attempt to bypass login or CAPTCHA.`,
+          `2. If the user is already signed in, navigate/click to create the app or token named "Mr. Handy" (for Spotify: Redirect URI http://127.0.0.1:8888/callback, check Web API), copy the generated token/credentials, and summarize clearly what the user should paste or confirm.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        void (async () => {
+          sendToRenderer('aura:pc-active', true);
+          sendToRenderer('aura:chat', {
+            role: 'system',
+            text: `✨ Starting Windows Desktop Control to guide ${preset.name} MCP setup… (Move your mouse anytime to pause me!)`,
+            source: 'Guided MCP Setup',
+          });
+          try {
+            const out =
+              settings.mode === 'external-api' && hasExt
+                ? await runExternalDesktopAgent({
+                    baseUrl: settings.externalBaseUrl,
+                    apiKey: extKey,
+                    model: settings.externalDesktopModel || settings.externalModel || 'anthropic/claude-sonnet-4',
+                    task: agentTask,
+                    mouseGrabAbort: settings.mouseGrabAbort !== false,
+                    preferUiaFirst: settings.preferUiaFirst !== false,
+                    includeLearnedSkills: false,
+                    onProgress: (stepMsg) => {
+                      sendToRenderer('aura:status', stepMsg);
+                      sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Guided MCP Setup' });
+                    },
+                  })
+                : await runDirectDesktopAgent({
+                    apiKey,
+                    task: agentTask,
+                    complexity: 'fast',
+                    preferredModel: settings.desktopAgentModel,
+                    mouseGrabAbort: settings.mouseGrabAbort !== false,
+                    preferUiaFirst: settings.preferUiaFirst !== false,
+                    includeLearnedSkills: false,
+                    onProgress: (stepMsg) => {
+                      sendToRenderer('aura:status', stepMsg);
+                      sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Guided MCP Setup' });
+                    },
+                  });
+            sendToRenderer('aura:chat', {
+              role: 'assistant',
+              text: out.summary || `Finished guided setup step for ${preset.name}.`,
+              source: 'Guided MCP Setup',
+            });
+          } catch (err) {
+            sendToRenderer('aura:chat', {
+              role: 'system',
+              text: `Guided setup paused: ${String((err as Error)?.message || err)}`,
+              source: 'Guided MCP Setup',
+            });
+          } finally {
+            sendToRenderer('aura:pc-active', false);
+          }
+        })();
+
+        return {
+          ok: true,
+          needsSecret: true,
+          agentStarted: true,
+          preset,
+          message: `Opened ${preset.name}'s setup page and handed off to Mr. Handy Desktop Control! Watch the Chat panel for live progress.`,
+        };
+      }
+
+      return {
+        ok: true,
+        needsSecret: true,
+        preset,
+        message: `Opened ${preset.name}'s setup page in your browser! Paste your token below and Mr. Handy will encrypt and connect it automatically.`,
+      };
+    }
+
+    // Zero-token local CLI preset -> add & connect automatically right now!
+    const existing = settingsStore.getRaw().mcpServers || [];
+    const already = existing.find((s) => s.presetId === preset.id);
+    if (!already) {
+      const next = [
+        ...existing,
+        {
+          id: `mcp-${preset.id}-${Date.now().toString(36).slice(-4)}`,
+          name: preset.name,
+          transport: preset.transport,
+          command: preset.command,
+          args: preset.args,
+          url: preset.url,
+          presetId: preset.id,
+          setupHint: preset.setupSteps,
+          enabled: true,
+        },
+      ];
+      settingsStore.update({ mcpServers: next });
+      mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
+      await mcpHub.connectEnabled();
+      sendToRenderer('aura:settings-updated', settingsStore.getPublic());
+    } else {
+      mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
+      await mcpHub.connectEnabled();
+    }
+    const status = mcpHub.listStatus().find((s) => s.presetId === preset.id);
+    if (status?.connected) {
+      return {
+        ok: true,
+        needsSecret: false,
+        connected: true,
+        toolCount: status.toolCount || 0,
+        preset,
+        message: `${preset.name} MCP is live (${status.toolCount} tools ready)!`,
+      };
+    }
+
+    // Local app wasn't connected yet (e.g. PhotoCraft "Allow agent control" switch is still OFF).
+    // Hand off to Mr. Handy's Windows Desktop Control agent to open the app and enable it for the user!
+    const settings = settingsStore.getRaw();
+    const apiKey = settingsStore.getGeminiApiKey();
+    const extKey = settingsStore.getExternalApiKey();
+    const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+    if (apiKey || hasExt) {
+      const localAgentTask = [
+        `Enable the MCP / agent control integration inside "${preset.name}" on this Windows PC so Mr. Handy can connect to it.`,
+        `Follow these exact steps: ${preset.setupSteps}`,
+        `If "${preset.name}" is not installed on this PC yet, stop and politely tell the user how to install it.`,
+        `Otherwise open/focus "${preset.name}", navigate to its Settings/AI Integrations menu, turn ON agent/MCP control, and report back when done.`,
+      ].join('\n');
+
+      void (async () => {
+        sendToRenderer('aura:pc-active', true);
+        sendToRenderer('aura:chat', {
+          role: 'system',
+          text: `✨ Added ${preset.name} MCP — launching Windows Desktop Control to enable its in-app MCP toggle for you… (Move your mouse anytime to pause!)`,
+          source: 'Guided MCP Setup',
+        });
+        try {
+          const out =
+            settings.mode === 'external-api' && hasExt
+              ? await runExternalDesktopAgent({
+                  baseUrl: settings.externalBaseUrl,
+                  apiKey: extKey,
+                  model: settings.externalDesktopModel || settings.externalModel || 'anthropic/claude-sonnet-4',
+                  task: localAgentTask,
+                  mouseGrabAbort: settings.mouseGrabAbort !== false,
+                  preferUiaFirst: settings.preferUiaFirst !== false,
+                  includeLearnedSkills: false,
+                  onProgress: (stepMsg) => {
+                    sendToRenderer('aura:status', stepMsg);
+                    sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Guided MCP Setup' });
+                  },
+                })
+              : await runDirectDesktopAgent({
+                  apiKey,
+                  task: localAgentTask,
+                  complexity: 'fast',
+                  preferredModel: settings.desktopAgentModel,
+                  mouseGrabAbort: settings.mouseGrabAbort !== false,
+                  preferUiaFirst: settings.preferUiaFirst !== false,
+                  includeLearnedSkills: false,
+                  onProgress: (stepMsg) => {
+                    sendToRenderer('aura:status', stepMsg);
+                    sendToRenderer('aura:chat', { role: 'system', text: stepMsg, source: 'Guided MCP Setup' });
+                  },
+                });
+          await mcpHub.connectEnabled();
+          const refreshed = mcpHub.listStatus().find((s) => s.presetId === preset.id);
+          sendToRenderer('mcp:updated', mcpHub.listStatus());
+          sendToRenderer('aura:chat', {
+            role: 'assistant',
+            text: refreshed?.connected
+              ? `${preset.name} MCP is now LIVE (${refreshed.toolCount} tools ready)!`
+              : out.summary || `Finished guided setup for ${preset.name}.`,
+            source: 'Guided MCP Setup',
+          });
+        } catch (err) {
+          sendToRenderer('aura:chat', {
+            role: 'system',
+            text: `Guided setup paused: ${String((err as Error)?.message || err)}`,
+            source: 'Guided MCP Setup',
+          });
+        } finally {
+          sendToRenderer('aura:pc-active', false);
+        }
+      })();
+
+      return {
+        ok: true,
+        needsSecret: false,
+        agentStarted: true,
+        connected: false,
+        toolCount: 0,
+        preset,
+        message: `Added ${preset.name} MCP and launched Desktop Control to enable its in-app MCP toggle! Watch Chat for live progress.`,
+      };
+    }
+
+    return {
+      ok: true,
+      needsSecret: false,
+      connected: false,
+      toolCount: 0,
+      preset,
+      message: `Added ${preset.name} MCP! One quick step inside ${preset.name}: ${preset.setupSteps}`,
+    };
   });
 
   // Companion Bridge (LAN / Remote Sync, Local Qwen Routing & Voice Bridge) IPC
@@ -1598,34 +1883,77 @@ function registerIpc() {
       const routed = selectExternalModelForPrompt({
         prompt,
         fastModel: settings.externalFastModel,
+        balancedModel: settings.externalBalancedModel,
         smartModel: settings.externalModel,
         desktopModel: settings.externalDesktopModel,
         visionModel: settings.externalVisionModel,
         searchModel: settings.externalSearchModel,
         imageModel: settings.externalImageModel,
         autoRoute: settings.externalAutoRoute !== false,
+        intelligencePreset: settings.intelligencePreset,
         includeScreen: autoLook,
       });
 
+      // Proactive MCP Setup Offer for unconnected MCP-capable apps in External mode
+      const mcpStatuses = mcpHub.listStatus();
+      const connectedPresetIds = new Set(
+        mcpStatuses.filter((s) => s.connected && s.presetId).map((s) => s.presetId as string)
+      );
+      const connectedNames = mcpStatuses.filter((s) => s.connected).map((s) => s.name);
+      const unconnectedPreset = intentClassifier.detectUnconnectedMcpApp(
+        effectivePrompt,
+        connectedPresetIds,
+        connectedNames
+      );
+      if (unconnectedPreset) {
+        sendToRenderer('mcp:setup-offer', {
+          presetId: unconnectedPreset.id,
+          appName: unconnectedPreset.name,
+          tagline: unconnectedPreset.tagline,
+          setupSteps: unconnectedPreset.setupSteps,
+          originalTask: effectivePrompt,
+        });
+      }
+
       const mcpSummary = mcpHub.buildConnectedSummary();
-      const reply = await queryExternalMainAgent({
-        baseUrl: settings.externalBaseUrl,
-        apiKey: extKey,
-        model: routed.model,
-        systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}${mcpSummary}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), run instant Windows quick actions, and call user-connected MCP Hub servers.`,
-        prompt: effectivePrompt,
-        imageBase64,
-        history: payload.history,
-        extraMcpTools: mcpHub.selectToolsForPrompt(effectivePrompt, 18),
-        enabledPacks: settings.commandPacks,
-        onToken: (delta, fullText) => {
-          sendToRenderer('aura:stream-delta', {
-            delta,
-            fullText,
-            source: `External (${routed.tier}) • ${routed.model}`,
-          });
-        },
-        toolExecutor: async (call) => {
+      const extAbort = new AbortController();
+      activeExternalAbort = extAbort;
+      if (routed.tier === 'Smart' || routed.tier === 'Balanced') {
+        sendToRenderer('aura:deep-think-active', { active: true, question: effectivePrompt, model: routed.model });
+      }
+      // Sentence-by-sentence streaming TTS splitter for PC External mode (starts speaking sentence #1 immediately!)
+      let spokenUpTo = 0;
+      const emitReadySentences = (fullText: string) => {
+        const remaining = fullText.slice(spokenUpTo);
+        const match = remaining.match(/^([\s\S]{18,280}?[.!?])(?:\s+|$)/);
+        if (match && match[1]) {
+          spokenUpTo += match[0].length;
+          sendToRenderer('aura:stream-tts-sentence', { sentence: match[1].trim() });
+        }
+      };
+
+      let reply: { text: string; model: string };
+      try {
+        reply = await queryExternalMainAgent({
+          baseUrl: settings.externalBaseUrl,
+          apiKey: extKey,
+          model: routed.model,
+          systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}${mcpSummary}\nYou have tools to spin up background workers (research/builder/watcher/reminder), pin cards/widgets to The Workshop, save durable memories (explicit=false if inferred), run instant Windows quick actions, and call user-connected MCP Hub servers.`,
+          prompt: effectivePrompt,
+          imageBase64,
+          history: payload.history,
+          extraMcpTools: mcpHub.selectToolsForPrompt(effectivePrompt, 18),
+          enabledPacks: settings.commandPacks,
+          signal: extAbort.signal,
+          onToken: (delta, fullText) => {
+            sendToRenderer('aura:stream-delta', {
+              delta,
+              fullText,
+              source: `External (${routed.tier}) • ${routed.model}`,
+            });
+            emitReadySentences(fullText);
+          },
+          toolExecutor: async (call) => {
           const a = call.args || {};
           if (mcpHub.hasTool(call.name)) {
             const toolDef = mcpHub.getTool(call.name);
@@ -1792,6 +2120,39 @@ function registerIpc() {
           return { ok: false, error: 'Unknown tool' };
         },
       });
+      } catch (extErr) {
+        if (extAbort.signal.aborted) {
+          intentClassifier.recordCorrection(effectivePrompt, 'fast');
+          const fastFallback = settings.externalFastModel || 'openrouter/free';
+          sendToRenderer('aura:status', `Switching to instant reply (${fastFallback})…`);
+          reply = await queryExternalMainAgent({
+            baseUrl: settings.externalBaseUrl,
+            apiKey: extKey,
+            model: fastFallback,
+            systemPrompt: `${settings.customPersona}${memDigest}${brevityNote}`,
+            prompt: effectivePrompt,
+            history: payload.history,
+            onToken: (delta, fullText) => {
+              sendToRenderer('aura:stream-delta', {
+                delta,
+                fullText,
+                source: `External (Fast Answer) • ${fastFallback}`,
+              });
+              emitReadySentences(fullText);
+            },
+          });
+        } else {
+          throw extErr;
+        }
+      } finally {
+        if (activeExternalAbort === extAbort) activeExternalAbort = null;
+        sendToRenderer('aura:deep-think-active', { active: false });
+      }
+      // Flush any final unspoken sentence tail for streaming TTS
+      const tail = reply.text.slice(spokenUpTo).trim();
+      if (tail && spokenUpTo > 0) {
+        sendToRenderer('aura:stream-tts-sentence', { sentence: tail });
+      }
 
       let finalText = reply.text;
       if (copyBackToClipboard && finalText && !finalText.startsWith('(No response')) {
@@ -2210,6 +2571,24 @@ app.whenReady().then(() => {
   timerManager = new TimerManager();
   mcpHub = new McpHubManager();
   mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
+  setSpotifyMcpRunner(async (query) => {
+    const tools = mcpHub.listTools().filter(
+      (t) => t.presetId === 'spotify' || /spotify/i.test(t.serverName)
+    );
+    if (!tools.length) return null;
+    const playTool =
+      tools.find((t) => /play/i.test(t.name) && !/playlist/i.test(t.name)) ||
+      tools.find((t) => /search/i.test(t.name));
+    if (!playTool) return null;
+    const props = (playTool.inputSchema?.properties as Record<string, unknown>) || {};
+    const argKey =
+      'query' in props ? 'query' : 'q' in props ? 'q' : 'track' in props ? 'track' : 'name' in props ? 'name' : 'query';
+    const res = await mcpHub.callTool(playTool.qualifiedName, { [argKey]: query });
+    if (res.ok) {
+      return { ok: true, message: `Playing "${query}" via Spotify MCP: ${res.output.slice(0, 160)}` };
+    }
+    return null;
+  });
   companionBridge = new CompanionBridgeServer(
     settingsStore,
     memoryStore,

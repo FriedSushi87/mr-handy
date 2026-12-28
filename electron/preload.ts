@@ -72,7 +72,12 @@ const api = {
   },
   listMcpServers: () => ipcRenderer.invoke('mcp:list-status'),
   listMcpPresets: () => ipcRenderer.invoke('mcp:presets'),
+  setupMcpGuided: (presetId: string) => ipcRenderer.invoke('mcp:setup-guided', { presetId }),
   reconnectMcpServers: () => ipcRenderer.invoke('mcp:reconnect'),
+  prewarmUia: () => ipcRenderer.invoke('uia:prewarm'),
+  answerNow: () => ipcRenderer.invoke('aura:answer-now'),
+  recordRouterFeedback: (prompt: string, intent: string) =>
+    ipcRenderer.invoke('router:record-feedback', { prompt, intent }),
   getAndroidStatus: () => ipcRenderer.invoke('android:status'),
   connectAndroidWireless: (payload: { address: string; pairingCode?: string; pairAddress?: string }) =>
     ipcRenderer.invoke('android:connect-wireless', payload),
@@ -384,6 +389,29 @@ const api = {
     ) => cb(info);
     ipcRenderer.on('aura:timer-done', handler);
     return () => ipcRenderer.removeListener('aura:timer-done', handler);
+  },
+  onDeepThinkActive: (cb: (info: { active: boolean; question?: string; model?: string }) => void) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      info: { active: boolean; question?: string; model?: string }
+    ) => cb(info);
+    ipcRenderer.on('aura:deep-think-active', handler);
+    return () => ipcRenderer.removeListener('aura:deep-think-active', handler);
+  },
+  onMcpSetupOffer: (
+    cb: (offer: { presetId: string; appName: string; tagline: string; setupSteps: string; originalTask: string }) => void
+  ) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      offer: { presetId: string; appName: string; tagline: string; setupSteps: string; originalTask: string }
+    ) => cb(offer);
+    ipcRenderer.on('mcp:setup-offer', handler);
+    return () => ipcRenderer.removeListener('mcp:setup-offer', handler);
+  },
+  onStreamTtsSentence: (cb: (payload: { sentence: string }) => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: { sentence: string }) => cb(payload);
+    ipcRenderer.on('aura:stream-tts-sentence', handler);
+    return () => ipcRenderer.removeListener('aura:stream-tts-sentence', handler);
   },
 };
 

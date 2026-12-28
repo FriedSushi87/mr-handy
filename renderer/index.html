@@ -149,6 +149,12 @@
       <button id="btn-stop-pc" class="btn-danger tiny">■ Stop Now</button>
     </div>
 
+    <!-- Live Deep-Thinker "⚡ Answer Now" Downgrade Bar -->
+    <div id="deep-think-bar" class="pc-active-bar hidden" style="background:rgba(139,92,246,0.16);border-color:rgba(167,139,250,0.45);">
+      <span id="deep-think-bar-text">🧠 Thinking deeply…</span>
+      <button id="btn-answer-now" type="button" class="btn-accent tiny">⚡ Answer Now (Faster)</button>
+    </div>
+
     <div class="panel-tabs">
       <button class="tab-btn active" data-tab="chat">Chat</button>
       <button class="tab-btn" data-tab="visuals">Visuals (<span id="visuals-count">0</span>)</button>
@@ -401,6 +407,25 @@
 
         <section class="wizard-section">
           <div class="section-head">
+            <h3>Intelligence Speed &amp; Routing (Simple Mode)</h3>
+          </div>
+          <p class="helper-text">
+            Pick one simple profile — Mr. Handy automatically runs a <strong>fast local intent router</strong> (&lt;2ms, $0) to pick Flash for quick chat, <strong>Hydrogen / Balanced</strong> for stats, graphs &amp; research, and saves <strong>Carbon / Deep</strong> strictly for hard reasoning or <em>“think deeper”</em>.
+          </p>
+          <div class="form-grid">
+            <label style="grid-column: 1 / -1;">
+              <span>Intelligence Preset</span>
+              <select id="select-intelligence-preset">
+                <option value="auto">Auto Smart (Recommended — Flash → Hydrogen/Balanced → Carbon only when needed)</option>
+                <option value="fast">Fastest &amp; Budget (Biases toward Flash / Free / Fast models)</option>
+                <option value="max">Max Quality (Biases toward Hydrogen / Smart / Deep models)</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="wizard-section">
+          <div class="section-head">
             <h3>External AI Providers — OpenRouter / OpenAI <span class="badge ok" style="margin-left:6px">300+ Models</span></h3>
           </div>
           <p class="helper-text">
@@ -420,31 +445,35 @@
               <span>External API Base URL</span>
               <input id="input-ext-url" type="text" value="https://openrouter.ai/api/v1" />
             </label>
-            <label>
-              <span>Fast / Everyday Model (Free or Cheap)</span>
-              <input id="input-ext-fast-model" type="text" list="dl-ext-fast" value="openrouter/free" placeholder="Pick from dropdown or type model ID" />
-            </label>
-            <div class="field-group">
-              <span class="field-label">Smart / Deep Thinking Model (Code, Vision &amp; Analysis)</span>
-              <input id="input-ext-model" type="text" list="dl-ext-smart" value="anthropic/claude-sonnet-4" placeholder="Pick from dropdown or type model ID" />
-              <div class="preset-chip-row">
-                <button type="button" class="preset-chip" data-smart-preset="anthropic/claude-sonnet-4">Claude Sonnet 4</button>
-                <button type="button" class="preset-chip" data-smart-preset="openai/gpt-4.1">GPT-4.1</button>
-                <button type="button" class="preset-chip" data-smart-preset="google/gemini-2.5-pro">Gemini 2.5 Pro</button>
-                <button type="button" class="preset-chip" data-smart-preset="deepseek/deepseek-r1">DeepSeek R1</button>
-                <button type="button" class="preset-chip" data-smart-preset="openrouter/auto">OpenRouter Auto</button>
-              </div>
-            </div>
             <details class="clean-accordion" style="grid-column: 1 / -1;">
-              <summary>Advanced Role Overrides — Desktop, Vision, Search &amp; Image (Optional)</summary>
+              <summary>Advanced: Customize Individual Model Slots (7 Roles — Fast, Balanced, Deep, Desktop, Vision, Search, Image)</summary>
               <div class="form-grid" style="margin-top:8px;">
                 <label>
+                  <span>Fast / Everyday Model (Flash-Lite parity)</span>
+                  <input id="input-ext-fast-model" type="text" list="dl-ext-fast" value="openrouter/free" placeholder="Pick from dropdown or type model ID" />
+                </label>
+                <label>
+                  <span>Balanced / Medium Model (Hydrogen parity — Stats, Charts &amp; Code)</span>
+                  <input id="input-ext-balanced-model" type="text" list="dl-ext-balanced" value="anthropic/claude-sonnet-4" placeholder="Pick from dropdown or leave blank for Smart" />
+                </label>
+                <div class="field-group" style="grid-column: 1 / -1;">
+                  <span class="field-label">Deep / Smart Model (Carbon parity — Hard Reasoning &amp; Retry Smarter)</span>
+                  <input id="input-ext-model" type="text" list="dl-ext-smart" value="anthropic/claude-sonnet-4" placeholder="Pick from dropdown or type model ID" />
+                  <div class="preset-chip-row">
+                    <button type="button" class="preset-chip" data-smart-preset="anthropic/claude-sonnet-4">Claude Sonnet 4</button>
+                    <button type="button" class="preset-chip" data-smart-preset="openai/gpt-4.1">GPT-4.1</button>
+                    <button type="button" class="preset-chip" data-smart-preset="google/gemini-2.5-pro">Gemini 2.5 Pro</button>
+                    <button type="button" class="preset-chip" data-smart-preset="deepseek/deepseek-r1">DeepSeek R1</button>
+                    <button type="button" class="preset-chip" data-smart-preset="openrouter/auto">OpenRouter Auto</button>
+                  </div>
+                </div>
+                <label>
                   <span>Desktop / MCP Agent Model</span>
-                  <input id="input-ext-desktop-model" type="text" list="dl-ext-desktop" placeholder="Blank = Smart (click for dropdown)" />
+                  <input id="input-ext-desktop-model" type="text" list="dl-ext-desktop" placeholder="Blank = Balanced/Smart (click for dropdown)" />
                 </label>
                 <label>
                   <span>Screen Vision Model</span>
-                  <input id="input-ext-vision-model" type="text" list="dl-ext-vision" placeholder="Blank = Smart (click for dropdown)" />
+                  <input id="input-ext-vision-model" type="text" list="dl-ext-vision" placeholder="Blank = Balanced/Smart (click for dropdown)" />
                 </label>
                 <label>
                   <span>Web Search Model</span>
@@ -456,6 +485,7 @@
                 </label>
               </div>
               <datalist id="dl-ext-fast"></datalist>
+              <datalist id="dl-ext-balanced"></datalist>
               <datalist id="dl-ext-smart"></datalist>
               <datalist id="dl-ext-desktop"></datalist>
               <datalist id="dl-ext-vision"></datalist>
@@ -541,48 +571,51 @@
           <!-- Setup Guidance Box (appears when picking a preset or clicking ? on a server) -->
           <div id="mcp-setup-guide-box" class="mcp-setup-guide hidden"></div>
 
-          <!-- Add / Configure MCP Server Form -->
-          <div class="form-grid" style="margin-top:10px;">
-            <label>
-              <span>Server Name</span>
-              <input id="input-mcp-name" type="text" placeholder="e.g. Spotify, PhotoCraft, Blender, Figma" />
-            </label>
-            <label>
-              <span>Transport Mode</span>
-              <select id="select-mcp-transport">
-                <option value="stdio">Local Stdio CLI (npx / uvx / app-cli)</option>
-                <option value="http">Remote / Local HTTP MCP (URL + Token)</option>
-              </select>
-            </label>
-            <label id="mcp-stdio-cmd-wrap">
-              <span>Command</span>
-              <input id="input-mcp-cmd" type="text" placeholder="e.g. npx, uvx, photocraft-cli, node" />
-            </label>
-            <label id="mcp-stdio-args-wrap">
-              <span>Arguments (space-separated)</span>
-              <input id="input-mcp-args" type="text" placeholder="e.g. mcp --bridge 127.0.0.1:7878" />
-            </label>
-            <label id="mcp-http-url-wrap" class="hidden" style="grid-column: 1 / -1;">
-              <span>Remote / Local MCP Endpoint URL</span>
-              <input id="input-mcp-url" type="url" placeholder="e.g. https://mcp.figma.com/mcp or http://homeassistant.local:8123/mcp_server/sse" />
-            </label>
-            <label id="mcp-http-token-wrap" class="hidden" style="grid-column: 1 / -1;">
-              <span>Bearer / Access Token (Encrypted via Windows DPAPI)</span>
-              <input id="input-mcp-bearer" type="password" placeholder="Optional Bearer token (leave blank for local unauthenticated servers)" />
-            </label>
-            <div id="mcp-env-fields" style="grid-column: 1 / -1; display:grid; gap:8px;"></div>
-            <label style="grid-column: 1 / -1;">
-              <span>Extra Env Variables (Optional — KEY=value, one per line, encrypted)</span>
-              <textarea id="input-mcp-env" rows="2" placeholder="SPOTIFY_CLIENT_ID=...&#10;SPOTIFY_CLIENT_SECRET=..."></textarea>
-            </label>
-            <div style="grid-column: 1 / -1; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
-              <label class="checkbox-row" style="flex-direction:row;font-size:12px;color:var(--text-main);">
-                <input id="check-mcp-readonly" type="checkbox" />
-                <span>Read-Only Safe Mode (blocks destructive / delete / send actions on this server)</span>
+          <!-- Add / Configure MCP Server Form (Tucked cleanly under Advanced by default!) -->
+          <details id="mcp-manual-accordion" class="clean-accordion" style="margin-top:10px;">
+            <summary>Advanced: Manual MCP Config, Tokens &amp; Custom Stdio / HTTP Server</summary>
+            <div class="form-grid" style="margin-top:10px;">
+              <label>
+                <span>Server Name</span>
+                <input id="input-mcp-name" type="text" placeholder="e.g. Spotify, PhotoCraft, Blender, Figma" />
               </label>
-              <button id="btn-add-mcp" type="button" class="btn-accent tiny">+ Save &amp; Connect Server</button>
+              <label>
+                <span>Transport Mode</span>
+                <select id="select-mcp-transport">
+                  <option value="stdio">Local Stdio CLI (npx / uvx / app-cli)</option>
+                  <option value="http">Remote / Local HTTP MCP (URL + Token)</option>
+                </select>
+              </label>
+              <label id="mcp-stdio-cmd-wrap">
+                <span>Command</span>
+                <input id="input-mcp-cmd" type="text" placeholder="e.g. npx, uvx, photocraft-cli, node" />
+              </label>
+              <label id="mcp-stdio-args-wrap">
+                <span>Arguments (space-separated)</span>
+                <input id="input-mcp-args" type="text" placeholder="e.g. mcp --bridge 127.0.0.1:7878" />
+              </label>
+              <label id="mcp-http-url-wrap" class="hidden" style="grid-column: 1 / -1;">
+                <span>Remote / Local MCP Endpoint URL</span>
+                <input id="input-mcp-url" type="url" placeholder="e.g. https://mcp.figma.com/mcp or http://homeassistant.local:8123/mcp_server/sse" />
+              </label>
+              <label id="mcp-http-token-wrap" class="hidden" style="grid-column: 1 / -1;">
+                <span>Bearer / Access Token (Encrypted via Windows DPAPI)</span>
+                <input id="input-mcp-bearer" type="password" placeholder="Optional Bearer token (leave blank for local unauthenticated servers)" />
+              </label>
+              <div id="mcp-env-fields" style="grid-column: 1 / -1; display:grid; gap:8px;"></div>
+              <label style="grid-column: 1 / -1;">
+                <span>Extra Env Variables (Optional — KEY=value, one per line, encrypted)</span>
+                <textarea id="input-mcp-env" rows="2" placeholder="SPOTIFY_CLIENT_ID=...&#10;SPOTIFY_CLIENT_SECRET=..."></textarea>
+              </label>
+              <div style="grid-column: 1 / -1; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <label class="checkbox-row" style="flex-direction:row;font-size:12px;color:var(--text-main);">
+                  <input id="check-mcp-readonly" type="checkbox" />
+                  <span>Read-Only Safe Mode (blocks destructive / delete / send actions on this server)</span>
+                </label>
+                <button id="btn-add-mcp" type="button" class="btn-accent tiny">+ Save &amp; Connect Server</button>
+              </div>
             </div>
-          </div>
+          </details>
           <div id="mcp-feedback" class="feedback-line"></div>
         </section>
       </div>
@@ -994,12 +1027,13 @@
               </select>
             </label>
             <label>
-              <span>Deep Thinker Escalation Model</span>
+              <span>Specialist / Deep Escalation Model</span>
               <select id="select-deep-model">
-                <option value="auto">Auto Best Available (Carbon → OpenRouter Smart)</option>
+                <option value="auto">Auto Smart (Hydrogen for stats/research/code • Carbon for deep reasoning)</option>
+                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fast &amp; Affordable — Stats, Charts &amp; Code)</option>
                 <option value="gemini-4-carbon">Gemini 4 Carbon (Deepest Reasoning)</option>
                 <option value="gemini-4-neon">Gemini 4 Neon (Fast Frontier Intelligence)</option>
-                <option value="external">External Smart Model (OpenRouter / OpenAI)</option>
+                <option value="external">External Model (OpenRouter / OpenAI)</option>
               </select>
             </label>
             <label>

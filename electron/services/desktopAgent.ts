@@ -9,6 +9,7 @@ import { loadRelevantMicroSkills } from './skillLoader';
 import {
   escapeForSendKeys,
   hotkeyToSendKeys,
+  isSensitiveUiLabel,
   pasteTextViaClipboard,
   shutdownUiaWorker,
   uiaWorker,
@@ -425,7 +426,7 @@ function checkSensitiveClickGate(targetLabel: string, userTask: string): string 
   if (isExplicitSend && !/\b(send|reply|submit|post|email)\b/i.test(userTask)) {
     return `Blocked by Sensitive-Click Gate: clicking "${cleanLabel}" requires explicit user confirmation first.`;
   }
-  if (SENSITIVE_CLICK_REGEX.test(cleanLabel)) {
+  if (SENSITIVE_CLICK_REGEX.test(cleanLabel) || isSensitiveUiLabel(cleanLabel)) {
     const taskAuthorized =
       (/\b(buy|order|purchase|checkout|pay)\b/i.test(cleanLabel) &&
         /\b(buy|order|purchase|checkout|pay)\b/i.test(userTask)) ||
@@ -517,7 +518,7 @@ async function executeLocalTurboTool(
 ): Promise<{ ok: boolean; output: string; image?: { mimeType: string; data: string } }> {
   if (toolName === 'UIA_Scan') {
     const max = Math.max(15, Math.min(120, Number(toolArgs.max) || 80));
-    const scan = await uiaWorker.scanForegroundUIA(max);
+    const scan = await uiaWorker.scanForegroundUIA(max, true);
     if (!scan.ok) {
       return { ok: false, output: scan.error || 'UIA scan failed' };
     }

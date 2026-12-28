@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { intentClassifier } from './intentClassifier';
 
 export interface GeneratedImageResult {
   dataUrl: string;
@@ -536,6 +537,7 @@ export async function askExternalOpenAiCompatible(options: {
   question: string;
   imageBase64?: string;
   clipboardText?: string;
+  signal?: AbortSignal;
 }): Promise<DeepThinkResult> {
   const cleanUrl = (options.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
   const textPrompt = options.clipboardText
@@ -573,7 +575,7 @@ export async function askExternalOpenAiCompatible(options: {
       ],
       temperature: 0.4,
     }),
-    signal: AbortSignal.timeout(90_000),
+    signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(90_000)]) : AbortSignal.timeout(90_000),
   });
 
   if (!res.ok) {
@@ -594,19 +596,27 @@ export async function askExternalOpenAiCompatible(options: {
 }
 
 /**
- * Escalates hard reasoning, math, code architecture, or deep-dive questions upward
- * to Google's frontier models (gemini-4-carbon / gemini-4-neon) or an optional external OpenRouter/OpenAI provider.
+ * Escalates analytical, stats/graph, research, coding, or deep-dive questions smartly:
+ * - 'auto' uses our local intent classifier so everyday stats, graphs, research, and coding
+ *   run on fast, affordable Gemini 4 Hydrogen instead of burning expensive Carbon!
+ * - Carbon only runs when explicitly requested ("think deeper", "use carbon", Retry Smarter) or
+ *   when the prompt genuinely requires deep multi-step reasoning/proof/architecture.
+ * - Supports AbortSignal for instant "⚡ Answer Now" downgrade to the next faster model!
  */
 export async function askDeepThinker(options: {
   apiKey: string;
   question: string;
-  model?: 'auto' | 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+  model?: 'auto' | 'gemini-4-hydrogen' | 'gemini-4-carbon' | 'gemini-4-neon' | 'external';
+  intelligencePreset?: 'auto' | 'fast' | 'max';
+  forceFaster?: boolean;
+  signal?: AbortSignal;
   imageBase64?: string;
   clipboardText?: string;
   externalConfig?: {
     provider: string;
     baseUrl: string;
     apiKey: string;
+    balancedModel?: string;
     model: string;
   };
 }): Promise<DeepThinkResult> {
@@ -615,25 +625,45 @@ export async function askDeepThinker(options: {
       options.externalConfig.provider !== 'none' &&
       options.externalConfig.apiKey
   );
+  const cls = intentClassifier.classify(options.question, {
+    hasImage: Boolean(options.imageBase64),
+    intelligencePreset: options.intelligencePreset,
+  });
+
   if ((options.model === 'external' || (options.model === 'auto' && !options.apiKey?.trim())) && hasExternal) {
+    const extModel =
+      options.forceFaster || cls.intent !== 'deep'
+        ? options.externalConfig!.balancedModel?.trim() || options.externalConfig!.model
+        : options.externalConfig!.model;
     return askExternalOpenAiCompatible({
       baseUrl: options.externalConfig!.baseUrl,
       apiKey: options.externalConfig!.apiKey,
-      model: options.externalConfig!.model,
+      model: extModel,
       question: options.question,
       imageBase64: options.imageBase64,
       clipboardText: options.clipboardText,
+      signal: options.signal,
     });
   }
 
   const genaiMod = await loadGenAI();
   const ai = new genaiMod.GoogleGenAI({
     apiKey: options.apiKey,
-    httpOptions: { timeout: 90_000 },
+    httpOptions: { timeout: options.forceFaster ? 30_000 : 90_000 },
   });
 
-  const primaryModel = options.model === 'gemini-4-neon' ? 'gemini-4-neon' : 'gemini-4-carbon';
-  const fallbackModel = primaryModel === 'gemini-4-carbon' ? 'gemini-4-neon' : 'gemini-4-carbon';
+  // Smart default: route everyday research/stats/charts/coding to Hydrogen (3-4x faster & cheaper than Carbon!)
+  const candidates: string[] = options.forceFaster
+    ? ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+    : options.model === 'gemini-4-carbon'
+      ? ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']
+      : options.model === 'gemini-4-neon'
+        ? ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon']
+        : options.model === 'gemini-4-hydrogen'
+          ? ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon']
+          : cls.intent === 'deep' || options.intelligencePreset === 'max'
+            ? ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']
+            : ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon'];
 
   const parts: Array<Record<string, unknown>> = [
     {
@@ -653,38 +683,63 @@ export async function askDeepThinker(options: {
   }
 
   let lastErr = '';
-  for (const model of [primaryModel, fallbackModel]) {
+  for (const model of candidates) {
+    if (options.signal?.aborted) {
+      throw new Error('ABORTED_FOR_FAST_ANSWER');
+    }
     try {
-      const res = await ai.models.generateContent({
+      const cfg: Record<string, unknown> = {
+        systemInstruction:
+          'You are Mr. Handy’s analytical specialist engine. Return a clear, accurate, well-structured answer (with a crisp executive takeaway at the top so the voice assistant can summarize it cleanly out loud).',
+      };
+      if (model.includes('flash')) {
+        cfg.thinkingConfig = { thinkingLevel: 'minimal' };
+      } else if (model === 'gemini-4-hydrogen') {
+        cfg.thinkingConfig = { thinkingLevel: 'low' };
+      }
+      const reqPromise = ai.models.generateContent({
         model,
         contents: [{ role: 'user', parts }],
-        config: {
-          systemInstruction:
-            'You are Mr. Handy’s deep reasoning specialist engine. Think carefully and thoroughly, verify edge cases, and return a clear, accurate, well-structured answer (with a crisp executive takeaway at the top so the voice assistant can summarize it cleanly out loud).',
-        },
+        config: cfg,
       });
+      const res = options.signal
+        ? await Promise.race([
+            reqPromise,
+            new Promise<never>((_, reject) => {
+              if (options.signal!.aborted) reject(new Error('ABORTED_FOR_FAST_ANSWER'));
+              options.signal!.addEventListener('abort', () => reject(new Error('ABORTED_FOR_FAST_ANSWER')), {
+                once: true,
+              });
+            }),
+          ])
+        : await reqPromise;
       return {
-        answer: (res.text || 'No response from deep thinker model.').trim(),
+        answer: (res.text || 'No response from specialist model.').trim(),
         modelUsed: model,
       };
     } catch (err) {
-      lastErr = `${model}: ${String((err as Error)?.message || err)}`;
+      const msg = String((err as Error)?.message || err);
+      if (msg.includes('ABORTED_FOR_FAST_ANSWER') || options.signal?.aborted) {
+        throw new Error('ABORTED_FOR_FAST_ANSWER');
+      }
+      lastErr = `${model}: ${msg}`;
     }
   }
 
-  // Automatic failover to External OpenRouter/OpenAI Smart model if Gemini Deep Thinker fails!
-  if (hasExternal) {
+  // Automatic failover to External OpenRouter/OpenAI model if Gemini fails!
+  if (hasExternal && !options.signal?.aborted) {
     return askExternalOpenAiCompatible({
       baseUrl: options.externalConfig!.baseUrl,
       apiKey: options.externalConfig!.apiKey,
-      model: options.externalConfig!.model,
+      model: options.externalConfig!.balancedModel?.trim() || options.externalConfig!.model,
       question: options.question,
       imageBase64: options.imageBase64,
       clipboardText: options.clipboardText,
+      signal: options.signal,
     });
   }
 
-  throw new Error(`Deep Thinker escalation failed. ${lastErr}`);
+  throw new Error(`Specialist escalation failed. ${lastErr}`);
 }
 
 export interface TieredGeminiResult {
@@ -708,24 +763,18 @@ export async function askGeminiTieredChat(options: {
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   imageBase64?: string;
   requiresTools?: boolean;
+  intelligencePreset?: 'auto' | 'fast' | 'max';
+  forceTier?: TieredGeminiResult['tier'];
+  signal?: AbortSignal;
 }): Promise<TieredGeminiResult> {
   const t0 = Date.now();
   const cleanPrompt = String(options.prompt || '').trim();
   const low = cleanPrompt.toLowerCase();
 
-  const wantsCarbon =
-    /\b(think deeper|deep think|deep research|use carbon|gemini carbon|thorough architecture|comprehensive audit)\b/i.test(
-      low
-    );
-  const wantsNeon =
-    Boolean(options.requiresTools) ||
-    /\b(use neon|gemini neon|mcp|automate|control my pc|control my phone|multi-step|workflow)\b/i.test(low);
-  const wantsHydrogen =
-    Boolean(options.imageBase64) ||
-    cleanPrompt.length > 260 ||
-    /\b(code|debug|refactor|typescript|kotlin|python|javascript|sql|algorithm|regex|compare|analyze|strategy|plan|explain in detail|write a script|build a|math|prove)\b/i.test(
-      low
-    );
+  const cls = intentClassifier.classify(cleanPrompt, {
+    hasImage: Boolean(options.imageBase64),
+    intelligencePreset: options.intelligencePreset,
+  });
 
   const isCasualChitChat =
     !options.imageBase64 &&
@@ -735,17 +784,20 @@ export async function askGeminiTieredChat(options: {
     );
 
   const wantsLiveWeb =
+    cls.intent === 'search' ||
     /\b(rating|ratings|score|scores|news|latest|today|yesterday|price|prices|cost|release|weather|forecast|season|episode|imdb|rotten tomatoes|stock|crypto|election|who won|when does|current|2025|2026|2027)\b/i.test(
       low
     );
 
-  const tier: TieredGeminiResult['tier'] = wantsCarbon
-    ? 'Carbon'
-    : wantsNeon
-      ? 'Neon'
-      : wantsHydrogen
-        ? 'Hydrogen'
-        : 'Flash';
+  const tier: TieredGeminiResult['tier'] = options.forceTier
+    ? options.forceTier
+    : cls.intent === 'deep'
+      ? 'Carbon'
+      : options.requiresTools || cls.intent === 'desktop'
+        ? 'Neon'
+        : cls.intent === 'balanced' || cls.intent === 'vision'
+          ? 'Hydrogen'
+          : 'Flash';
 
   const candidates: string[] =
     tier === 'Carbon'

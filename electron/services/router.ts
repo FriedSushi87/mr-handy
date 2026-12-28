@@ -2,6 +2,7 @@ import { clipboard, desktopCapturer, screen } from 'electron';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ExternalMcpToolDef } from './mcpHub';
+import { intentClassifier } from './intentClassifier';
 import { CommandPackToggles } from './settingsStore';
 import { uiaWorker } from './uiaEngine';
 
@@ -723,14 +724,23 @@ export async function fetchExternalModels(
         });
 
         const priceTag = isFree
-          ? 'FREE'
+          ? '[Free]'
           : promptPerM !== null
-            ? `$${promptPerM < 0.01 ? promptPerM.toFixed(3) : promptPerM.toFixed(2)}/M`
+            ? promptPerM <= 0.4
+              ? `[$ $${promptPerM < 0.01 ? promptPerM.toFixed(3) : promptPerM.toFixed(2)}/M]`
+              : promptPerM <= 2.5
+                ? `[$$ $${promptPerM.toFixed(2)}/M]`
+                : `[$$$ $${promptPerM.toFixed(2)}/M]`
             : '';
+        const supportsImageOut =
+          modStr.includes('->image') ||
+          /(?:flux|dall-e|imagen|image-preview|gpt-image)/i.test(id);
         const caps = [
-          supportsVision ? '👁' : '',
-          supportsTools ? '🔧' : '',
-          supportsReasoning ? '🧠' : '',
+          '[Stream]',
+          supportsTools ? '[Tools]' : '',
+          supportsVision ? '[Vision]' : '',
+          supportsReasoning ? '[Think]' : '',
+          supportsImageOut ? '[Image]' : '',
           contextK >= 64 ? `${contextK}k` : '',
         ]
           .filter(Boolean)
@@ -970,60 +980,58 @@ export async function aiRecommendExternalModels(options: {
 }
 
 /**
- * Role-Based 6-Slot Model Router for External APIs (OpenRouter / OpenAI / Custom):
- * Achieves full parity with Gemini's multi-model routing (Fast Chat, Smart Reasoning,
- * Desktop/MCP Agent, Vision, Web Search, and Image Gen).
+ * Role-Based 7-Slot Model Router for External APIs (OpenRouter / OpenAI / Custom):
+ * Achieves full 3-tier + specialist parity with Gemini (Fast = Flash-Lite, Balanced = Hydrogen,
+ * Smart/Deep = Carbon, Desktop/MCP = Neon, Vision, Web Search, and Image Gen).
  */
-export type ExternalModelRole = 'Fast' | 'Smart' | 'Vision' | 'Desktop' | 'Search' | 'Image';
+export type ExternalModelRole = 'Fast' | 'Balanced' | 'Smart' | 'Vision' | 'Desktop' | 'Search' | 'Image';
 
 export function selectExternalModelForPrompt(options: {
   prompt: string;
   fastModel?: string;
+  balancedModel?: string;
   smartModel?: string;
   desktopModel?: string;
   visionModel?: string;
   searchModel?: string;
   imageModel?: string;
   autoRoute?: boolean;
+  intelligencePreset?: 'auto' | 'fast' | 'max';
   includeScreen?: boolean;
   forceRole?: ExternalModelRole;
 }): { model: string; tier: ExternalModelRole } {
   const smart = (options.smartModel || 'anthropic/claude-sonnet-4').trim();
+  const balanced = (options.balancedModel || '').trim() || smart;
   const fast = (options.fastModel || 'openrouter/free').trim();
-  const desktop = (options.desktopModel || '').trim() || smart;
-  const vision = (options.visionModel || '').trim() || smart;
-  const search = (options.searchModel || '').trim() || fast || smart;
+  const desktop = (options.desktopModel || '').trim() || balanced || smart;
+  const vision = (options.visionModel || '').trim() || balanced || smart;
+  const search = (options.searchModel || '').trim() || fast || balanced;
   const image = (options.imageModel || '').trim() || smart;
 
   if (options.forceRole === 'Desktop') return { model: desktop, tier: 'Desktop' };
   if (options.forceRole === 'Vision') return { model: vision, tier: 'Vision' };
   if (options.forceRole === 'Search') return { model: search, tier: 'Search' };
   if (options.forceRole === 'Image') return { model: image, tier: 'Image' };
-  if (options.forceRole === 'Fast') return { model: fast || smart, tier: 'Fast' };
+  if (options.forceRole === 'Fast') return { model: fast || balanced, tier: 'Fast' };
+  if (options.forceRole === 'Balanced') return { model: balanced, tier: 'Balanced' };
   if (options.forceRole === 'Smart') return { model: smart, tier: 'Smart' };
 
   if (options.autoRoute === false) {
     return { model: smart, tier: 'Smart' };
   }
 
-  const p = String(options.prompt || '').trim();
-  const lower = p.toLowerCase();
+  const cls = intentClassifier.classify(options.prompt, {
+    includeScreen: options.includeScreen,
+    intelligencePreset: options.intelligencePreset,
+  });
 
-  if (options.includeScreen || /\b(look at my screen|what'?s on my screen|read my screen|screenshot|see my screen)\b/i.test(lower)) {
-    return { model: vision, tier: 'Vision' };
-  }
-  if (/\b(click|press|type into|automate|control my pc|fill out|navigate to .* and|mcp)\b/i.test(lower)) {
-    return { model: desktop, tier: 'Desktop' };
-  }
-  if (options.searchModel?.trim() && /\b(latest|news|today|current|price|score|release date|search the web|look up|deals?)\b/i.test(lower)) {
-    return { model: search, tier: 'Search' };
-  }
-  const needsSmart =
-    p.length > 240 ||
-    /\b(code|debug|refactor|architect|typescript|python|javascript|sql|regex|algorithm|prove|math|calculus|deep think|analyze|detailed|in detail|compare|pros and cons|strategy|plan|write an essay|write a script|review my|build a|create an app|use sonnet|use smart|best model)\b/i.test(
-      lower
-    );
-  return needsSmart ? { model: smart, tier: 'Smart' } : { model: fast || smart, tier: 'Fast' };
+  if (cls.intent === 'vision') return { model: vision, tier: 'Vision' };
+  if (cls.intent === 'desktop') return { model: desktop, tier: 'Desktop' };
+  if (cls.intent === 'image' && options.imageModel?.trim()) return { model: image, tier: 'Image' };
+  if (cls.intent === 'search' && options.searchModel?.trim()) return { model: search, tier: 'Search' };
+  if (cls.intent === 'deep') return { model: smart, tier: 'Smart' };
+  if (cls.intent === 'balanced') return { model: balanced, tier: 'Balanced' };
+  return { model: fast || balanced, tier: 'Fast' };
 }
 
 /**
@@ -1135,6 +1143,7 @@ export async function queryExternalMainAgent(options: {
   history?: Array<{ role: 'user' | 'assistant'; text: string }>;
   extraMcpTools?: ExternalMcpToolDef[];
   enabledPacks?: CommandPackToggles;
+  signal?: AbortSignal;
   onToken?: (delta: string, fullText: string) => void;
   toolExecutor?: (call: ExternalToolCall) => Promise<Record<string, unknown>>;
 }): Promise<{ text: string; model: string }> {
@@ -1372,7 +1381,7 @@ export async function queryExternalMainAgent(options: {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45_000),
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');

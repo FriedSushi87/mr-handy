@@ -331,6 +331,7 @@ private fun ConversationTab(
   val clipboard = LocalClipboardManager.current
   val input by app.chatDraft.collectAsState()
   val streamingReply by app.streamingReply.collectAsState()
+  val slowThinkingModel by app.slowThinkingModel.collectAsState()
   val speakingMsgId by app.speakingMessageId.collectAsState()
   var onboardingFeedback by remember { mutableStateOf("") }
   val listState = rememberLazyListState()
@@ -521,6 +522,48 @@ private fun ConversationTab(
               Spacer(Modifier.height(3.dp))
               MarkdownText(partial, color = Color.White, fontSize = 13.5.sp, lineHeight = 19.sp)
             }
+          }
+        }
+      }
+    }
+
+    // ⚡ Answer Now (Faster) bar while Deep / Balanced model is thinking
+    slowThinkingModel?.let { activeModelLabel ->
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF172554),
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(top = 4.dp, bottom = 2.dp)
+          .border(1.dp, Color(0x6638BDF8), RoundedCornerShape(12.dp))
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            "$activeModelLabel thinking…",
+            color = Color(0xFFBAE6FD),
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+          )
+          Spacer(Modifier.width(8.dp))
+          Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = Color(0xFF0284C7),
+            modifier = Modifier.clickable { app.answerNowFaster() }
+          ) {
+            Text(
+              "⚡ Answer Now",
+              color = Color.White,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+            )
           }
         }
       }
@@ -1165,11 +1208,13 @@ private fun ConfigurationTab(
   val profile by app.profile.collectAsState()
 
   var providerMode by remember(cfg) { mutableStateOf(cfg.providerMode) }
+  var intelligencePreset by remember(cfg) { mutableStateOf(cfg.intelligencePreset) }
   var geminiModel by remember(cfg) { mutableStateOf(cfg.geminiModel) }
   var geminiThinkingLevel by remember(cfg) { mutableStateOf(cfg.geminiThinkingLevel) }
   var geminiKeyInput by remember { mutableStateOf("") }
   var orUrl by remember(cfg) { mutableStateOf(cfg.openRouterBaseUrl) }
   var orFast by remember(cfg) { mutableStateOf(cfg.openRouterFastModel) }
+  var orBalanced by remember(cfg) { mutableStateOf(cfg.openRouterBalancedModel) }
   var orSmart by remember(cfg) { mutableStateOf(cfg.openRouterSmartModel) }
   var orDesktop by remember(cfg) { mutableStateOf(cfg.openRouterDesktopModel) }
   var orVision by remember(cfg) { mutableStateOf(cfg.openRouterVisionModel) }
@@ -1209,9 +1254,11 @@ private fun ConfigurationTab(
 
   fun persistQuick(
     pMode: ProviderMode = providerMode,
+    intelPreset: String = intelligencePreset,
     gModel: String = geminiModel,
     gThink: String = geminiThinkingLevel,
     fast: String = orFast,
+    balanced: String = orBalanced,
     smart: String = orSmart,
     desktop: String = orDesktop,
     vision: String = orVision,
@@ -1232,10 +1279,12 @@ private fun ConfigurationTab(
     app.quickSaveConfig(
       cfg.copy(
         providerMode = pMode,
+        intelligencePreset = intelPreset,
         geminiModel = gModel,
         geminiThinkingLevel = gThink,
         openRouterBaseUrl = orUrl.trim(),
         openRouterFastModel = fast.trim(),
+        openRouterBalancedModel = balanced.trim(),
         openRouterSmartModel = smart.trim(),
         openRouterDesktopModel = desktop.trim(),
         openRouterVisionModel = vision.trim(),
@@ -1448,6 +1497,24 @@ private fun ConfigurationTab(
           )
         }
       }
+      Spacer(Modifier.height(6.dp))
+      Text("Intelligence Preset (Simple Mode):", fontSize = 11.sp, color = Color(0xFF94A3B8))
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        listOf(
+          "auto" to "Auto Smart (Recommended)",
+          "fast" to "Fastest & Budget",
+          "max" to "Max Quality"
+        ).forEach { (presetId, presetLabel) ->
+          FilterChip(
+            selected = intelligencePreset == presetId,
+            onClick = {
+              intelligencePreset = presetId
+              persistQuick(intelPreset = presetId)
+            },
+            label = { Text(presetLabel, fontSize = 11.sp) }
+          )
+        }
+      }
       Spacer(Modifier.height(8.dp))
       val activePresetLabel = geminiPresets.firstOrNull { it.first == geminiModel }?.second ?: geminiModel
       Box(modifier = Modifier.fillMaxWidth()) {
@@ -1541,44 +1608,63 @@ private fun ConfigurationTab(
       Spacer(Modifier.height(4.dp))
 
       val liveFastOptions = remember(liveModels) {
-        liveModels.take(35).map { it.id to "${it.name} (${it.id})" }
+        liveModels.take(45).map {
+          val suffix = if (it.badgeLabel.isNotBlank()) " — ${it.badgeLabel}" else ""
+          it.id to "${it.name}$suffix"
+        }
       }
       val liveVisionOptions = remember(liveModels) {
-        liveModels.filter { it.supportsVision }.take(30).map { it.id to "${it.name} (${it.id})" }
+        liveModels.filter { it.supportsVision }.take(35).map {
+          val suffix = if (it.badgeLabel.isNotBlank()) " — ${it.badgeLabel}" else ""
+          it.id to "${it.name}$suffix"
+        }
       }
       val liveImageOptions = remember(liveModels) {
-        liveModels.filter { it.supportsImage }.take(25).map { it.id to "${it.name} (${it.id})" }
+        liveModels.filter { it.supportsImage }.take(25).map {
+          val suffix = if (it.badgeLabel.isNotBlank()) " — ${it.badgeLabel}" else ""
+          it.id to "${it.name}$suffix"
+        }
       }
 
-      RoleModelDropdownField(
-        roleLabel = "Fast Model (Everyday Chat)",
-        currentValue = orFast,
-        presets = fastPresets,
-        liveOptions = liveFastOptions,
-        onSelect = { next ->
-          orFast = next
-          persistQuick(fast = next)
-        }
-      )
-      Spacer(Modifier.height(6.dp))
-      RoleModelDropdownField(
-        roleLabel = "Smart Model (Reasoning & Code)",
-        currentValue = orSmart,
-        presets = smartPresets,
-        liveOptions = liveFastOptions,
-        onSelect = { next ->
-          orSmart = next
-          persistQuick(smart = next)
-        }
-      )
-      Spacer(Modifier.height(8.dp))
-
-      val customOverrideCount = listOf(orDesktop, orVision, orSearch, orImage).count { it.isNotBlank() }
+      val customSlotCount = listOf(orBalanced, orDesktop, orVision, orSearch, orImage).count { it.isNotBlank() }
       CollapsibleSubsection(
-        title = "Advanced Role Overrides (Desktop, Vision, Search, Image)",
-        badge = if (customOverrideCount == 0) "Auto-fallback" else "$customOverrideCount custom",
+        title = "Advanced: Customize Model Slots (7 Roles)",
+        badge = if (customSlotCount == 0) "Simple Auto" else "${customSlotCount + 2} configured",
         initiallyExpanded = false
       ) {
+        RoleModelDropdownField(
+          roleLabel = "Fast Model (Everyday Chat)",
+          currentValue = orFast,
+          presets = fastPresets,
+          liveOptions = liveFastOptions,
+          onSelect = { next ->
+            orFast = next
+            persistQuick(fast = next)
+          }
+        )
+        Spacer(Modifier.height(6.dp))
+        RoleModelDropdownField(
+          roleLabel = "Balanced / Medium (Stats, Research & Everyday Code)",
+          currentValue = orBalanced,
+          presets = listOf("" to "Auto (Smart Fallback)") + smartPresets.take(4) + fastPresets.take(3),
+          liveOptions = liveFastOptions,
+          onSelect = { next ->
+            orBalanced = next
+            persistQuick(balanced = next)
+          }
+        )
+        Spacer(Modifier.height(6.dp))
+        RoleModelDropdownField(
+          roleLabel = "Smart / Deep Model (Hard Reasoning & Audits)",
+          currentValue = orSmart,
+          presets = smartPresets,
+          liveOptions = liveFastOptions,
+          onSelect = { next ->
+            orSmart = next
+            persistQuick(smart = next)
+          }
+        )
+        Spacer(Modifier.height(6.dp))
         RoleModelDropdownField(
           roleLabel = "Desktop / MCP Agent Model",
           currentValue = orDesktop,
@@ -2124,10 +2210,12 @@ private fun ConfigurationTab(
         app.updateConfiguration(
           updated = cfg.copy(
             providerMode = providerMode,
+            intelligencePreset = intelligencePreset,
             geminiModel = geminiModel,
             geminiThinkingLevel = geminiThinkingLevel,
             openRouterBaseUrl = orUrl,
             openRouterFastModel = orFast,
+            openRouterBalancedModel = orBalanced,
             openRouterSmartModel = orSmart,
             openRouterDesktopModel = orDesktop,
             openRouterVisionModel = orVision,

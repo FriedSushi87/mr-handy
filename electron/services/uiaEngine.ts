@@ -72,6 +72,8 @@ class UiaWin32Worker {
   private pending = new Map<number, PendingCmd>();
   private nextReqId = 1;
   private elementCache = new Map<string, UiaElementInfo>();
+  private lastScanCache: { hwnd: string; ts: number; result: UiaScanResult } | null = null;
+  private prewarmInFlight = false;
   private somCounter = 0;
 
   private buildScript(): string {
@@ -863,7 +865,35 @@ while ($true) {
     };
   }
 
-  async scanForegroundUIA(max = 85): Promise<UiaScanResult> {
+  invalidateScanCache(): void {
+    this.lastScanCache = null;
+  }
+
+  /**
+   * Speculative read-only UIA pre-scan triggered when the user begins speaking/holding PTT,
+   * so Step 0 of any subsequent UI action has an instant (<5ms) warm UIA tree in RAM!
+   */
+  prewarmActiveWindowUia(): void {
+    if (this.prewarmInFlight) return;
+    this.prewarmInFlight = true;
+    void this.scanForegroundUIA(85, true)
+      .catch(() => {})
+      .finally(() => {
+        this.prewarmInFlight = false;
+      });
+  }
+
+  async scanForegroundUIA(max = 85, allowCache = false): Promise<UiaScanResult> {
+    if (allowCache && this.lastScanCache && Date.now() - this.lastScanCache.ts < 2500) {
+      try {
+        const fg = await this.getForegroundWindow();
+        if (fg.ok && fg.hwnd && fg.hwnd === this.lastScanCache.hwnd) {
+          return this.lastScanCache.result;
+        }
+      } catch {
+        // fall through to fresh scan
+      }
+    }
     const res = await this.send({ cmd: 'scan', max }, 9000);
     const hwnd = String(res.hwnd || '0');
     const title = String(res.title || '');
@@ -902,7 +932,7 @@ while ($true) {
           }
         : undefined;
 
-    return {
+    const scanResult: UiaScanResult = {
       ok: Boolean(res.ok),
       hwnd,
       title,
@@ -910,6 +940,10 @@ while ($true) {
       elements,
       error: res.error ? String(res.error) : undefined,
     };
+    if (scanResult.ok && hwnd && hwnd !== '0') {
+      this.lastScanCache = { hwnd, ts: Date.now(), result: scanResult };
+    }
+    return scanResult;
   }
 
   getCachedElement(id: string): UiaElementInfo | undefined {
@@ -1006,6 +1040,7 @@ while ($true) {
   }
 
   async clickAt(x: number, y: number, opts?: { right?: boolean; double?: boolean }): Promise<boolean> {
+    this.invalidateScanCache();
     const res = await this.send({
       cmd: 'click',
       x: Math.round(x),
@@ -1017,6 +1052,7 @@ while ($true) {
   }
 
   async sendKeys(sendKeysExpr: string): Promise<boolean> {
+    this.invalidateScanCache();
     const res = await this.send({ cmd: 'keys', keys: sendKeysExpr });
     return Boolean(res.ok);
   }
@@ -1099,6 +1135,7 @@ while ($true) {
   stop(): void {
     this.readyPromise = null;
     this.elementCache.clear();
+    this.lastScanCache = null;
     this.rejectAllPending('UIA worker stopped');
     const p = this.proc;
     this.proc = null;
@@ -1261,6 +1298,19 @@ export async function waitUntilScreenStable(maxWaitMs = 1100): Promise<void> {
       return;
     }
   }
+}
+
+/**
+ * Label-Aware Click Safety Guardrail: detects high-stakes UI button labels so
+ * clicking Delete / Send / Buy / Place Order / Submit / Uninstall always asks first!
+ */
+const SENSITIVE_UI_LABEL_RE =
+  /\b(delete|remove permanently|erase|format|uninstall|send message|send email|^send$|buy now|purchase|place order|confirm order|pay now|checkout|submit order|transfer funds|confirm payment|wipe|reset to factory)\b/i;
+
+export function isSensitiveUiLabel(label: string): boolean {
+  const clean = String(label || '').trim();
+  if (!clean) return false;
+  return SENSITIVE_UI_LABEL_RE.test(clean);
 }
 
 export function shutdownUiaWorker(): void {

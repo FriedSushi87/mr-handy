@@ -44,6 +44,7 @@ export interface SharedEcosystemConfig {
   externalProvider: 'none' | 'openrouter' | 'openai' | 'custom';
   externalBaseUrl: string;
   externalFastModel: string;
+  externalBalancedModel?: string;
   externalModel: string;
   externalDesktopModel?: string;
   externalVisionModel?: string;

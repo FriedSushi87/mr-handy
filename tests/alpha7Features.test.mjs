@@ -53,6 +53,10 @@ test('6-role External Provider Parity routes Fast, Smart, Vision, Desktop, Searc
   });
   assert.deepEqual(selectExternalModelForPrompt({ ...base, prompt: 'Refactor this TypeScript algorithm' }), {
     model: 'anthropic/claude-sonnet-4',
+    tier: 'Balanced',
+  });
+  assert.deepEqual(selectExternalModelForPrompt({ ...base, prompt: 'Think deeper and prove this theorem' }), {
+    model: 'anthropic/claude-sonnet-4',
     tier: 'Smart',
   });
   assert.deepEqual(selectExternalModelForPrompt({ ...base, prompt: 'Look at my screen please', includeScreen: true }), {

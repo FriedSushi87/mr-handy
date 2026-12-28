@@ -9,6 +9,7 @@ import {
 } from './desktopAgent';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './mediaAndSearch';
 import { McpHubManager } from './mcpHub';
+import { intentClassifier } from './intentClassifier';
 import { MemoryCategory, MemoryStore } from './memoryStore';
 import { ScreenOverlayManager } from './overlayManager';
 import { QuickActionKind, runQuickSystemAction, tryInstantFastPath } from './quickActions';
@@ -23,6 +24,13 @@ import {
 import { locateScreenAnnotations } from './screenAnnotator';
 import { DEFAULT_PERSONA, SettingsStore } from './settingsStore';
 import { formatDurationHuman, TimerManager } from './timerManager';
+import {
+  escapeForSendKeys,
+  hotkeyToSendKeys,
+  isSensitiveUiLabel,
+  pasteTextViaClipboard,
+  uiaWorker,
+} from './uiaEngine';
 
 export type OrbState =
   | 'idle'
@@ -71,7 +79,9 @@ function buildSystemInstruction(
 Operating Guidelines:
 ${brevityRule}
 - VERBAL NOD BEFORE SLOW TOOLS: Whenever you are about to call a slower tool (\`ask_deep_thinker\`, \`web_search\`, \`generate_image\`, \`handoff_to_antigravity\`, \`annotate_screen\`, or \`ask_local_qwen\`), ALWAYS speak a brief 1-second polite British acknowledgment right away (e.g., "One moment, consulting the heavy thinker...", "Searching the web now, sir...", "Highlighting that on your screen now!", or "Painting that up for you right away!") so the user knows you heard them and are actively working.
-- DEEP REASONING ESCALATION (\`ask_deep_thinker\`): Automatically escalate to \`ask_deep_thinker\` (Gemini 4 Carbon / Neon) for genuinely complex coding architecture, advanced math, tricky debugging, deep comparisons, legal/technical strategy, OR whenever the user says ANY variation of: "think deeper", "think harder", "use your smarter model", "use a higher model", "give me a deep dive", "really think about this", "take your time on this", "escalate this", "use Carbon", or "use Neon". After \`ask_deep_thinker\` returns, summarize the key takeaway aloud cleanly while noting the full breakdown is in the chat panel.
+- ANALYTICAL & DEEP ESCALATION (\`ask_deep_thinker\`): Automatically escalate to \`ask_deep_thinker\` for stats, charts, research, comparisons, coding, math, or debugging (defaults to fast, affordable Gemini 4 Hydrogen; automatically uses Gemini 4 Carbon ONLY for genuinely hard architecture/proofs OR when the user explicitly says "think deeper", "use Carbon", or "deep dive"). After it returns, summarize the key takeaway aloud cleanly while noting the full breakdown is in the chat panel.
+- FAST 1-STEP UI CONTROLS (\`quick_click_text\`, \`quick_type\`, \`quick_hotkey\`, \`quick_scroll\`): For simple 1-step UI actions ("click Settings", "scroll down", "press Enter", "type hello"), call these direct tools straight from Live (~1s) instead of spinning up the heavy multi-step desktop agent!
+- PROACTIVE MCP SETUP: If the user asks you to control an MCP-capable app (Spotify, PhotoCraft, VectorCraft, ArtCraft, Blender, Figma, Canva, GIMP, Photoshop, FFmpeg, Home Assistant, GitHub, Obsidian) that is NOT yet connected to MCP, offer to set up its fast MCP/CLI connection for them rather than clicking blindly around the UI!
 - AUTOMATIC SCREEN VISION: Whenever the user asks about something visible on their screen ("look at this", "what's that error", "check my screen", "read this", "what am I looking at"), IMMEDIATELY call \`look_at_screen\` first.
 - GLOWING SCREEN CO-PILOT (\`annotate_screen\` / \`clear_screen_annotations\`): Whenever the user asks you to POINT TO, HIGHLIGHT, CIRCLE, or SHOW WHERE something is on their screen ("where is the settings button?", "highlight where I should click", "show me on screen how to..."), call \`annotate_screen\` to draw glowing rings/boxes directly on top of their monitor! Call \`clear_screen_annotations\` if they ask to hide or clear the highlights.
 - CLIPBOARD VISION: Whenever the user asks about text/code/errors they just copied ("check my clipboard", "fix what I copied"), IMMEDIATELY call \`read_clipboard\`.
@@ -178,6 +188,61 @@ const TOOL_DECLARATIONS = [
     parameters: {
       type: 'OBJECT',
       properties: {},
+    },
+  },
+  {
+    name: 'quick_click_text',
+    description:
+      'Instantly clicks a visible button, tab, menu item, or link by its label in the active Windows app (~0.5s, skips heavy Neon escalation!). High-stakes buttons (Delete, Send, Buy, Submit) automatically ask confirmation.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        text: { type: 'STRING', description: 'Exact or partial visible label of the button/control to click' },
+        doubleClick: { type: 'BOOLEAN' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'quick_type',
+    description:
+      'Instantly types or pastes text into the currently focused input box in Windows (optional pressEnter).',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        text: { type: 'STRING' },
+        pressEnter: { type: 'BOOLEAN' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'quick_hotkey',
+    description:
+      'Instantly sends a keyboard shortcut to the active Windows app (e.g. "Ctrl+L", "Ctrl+S", "Enter", "Alt+Left", "Ctrl+Tab").',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        keys: { type: 'STRING', description: 'Hotkey string like Ctrl+L, Enter, Escape, Ctrl+W' },
+      },
+      required: ['keys'],
+    },
+  },
+  {
+    name: 'quick_scroll',
+    description:
+      'Instantly scrolls the active Windows page/app up or down.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        direction: { type: 'STRING', enum: ['down', 'up', 'top', 'bottom'] },
+        pages: { type: 'NUMBER', description: 'How many steps to scroll (1-4, default 1)' },
+      },
+      required: ['direction'],
     },
   },
   {
@@ -647,11 +712,29 @@ export class GeminiLiveManager extends EventEmitter {
   private timerManager: TimerManager;
   private mcpHub: McpHubManager;
   private pendingApprovals = new Map<string, PendingApproval>();
+  private activeDeepThinkAbort: AbortController | null = null;
+
+  /**
+   * "⚡ Answer Now" button handler: cancels an in-flight slow Deep Thinker (Carbon) call
+   * so ask_deep_thinker immediately falls back to the next faster model (3.8 Flash / Hydrogen)!
+   */
+  answerDeepThinkerNow(): boolean {
+    if (!this.activeDeepThinkAbort) return false;
+    try {
+      this.activeDeepThinkAbort.abort();
+      return true;
+    } catch {
+      return false;
+    }
+  }
   private currentUserTranscript = '';
   private currentModelTranscript = '';
+  private lastAssistantChatText = '';
+  private lastAssistantChatAt = 0;
   private suppressCurrentTurnAudio = false;
   private activeLongTasks = 0;
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private manualActivityOpen = false;
 
   constructor(
     settingsStore: SettingsStore,
@@ -681,6 +764,7 @@ export class GeminiLiveManager extends EventEmitter {
     if (this.keepaliveTimer) return;
     this.keepaliveTimer = setInterval(() => {
       if (this.session && this.connected && this.activeLongTasks > 0) {
+        if (this.manualVadMode && !this.manualActivityOpen) return;
         try {
           this.session.sendRealtimeInput({
             audio: { data: SILENT_KEEPALIVE_B64, mimeType: 'audio/pcm;rate=16000' },
@@ -723,6 +807,7 @@ export class GeminiLiveManager extends EventEmitter {
     const settings = this.settingsStore.getRaw();
     const isPtt = settings.voiceInputMode !== 'handsfree';
     this.manualVadMode = isPtt;
+    this.manualActivityOpen = false;
     this.emit('state', 'connecting' as OrbState);
 
     const genaiMod = await (Function('return import("@google/genai")')() as Promise<{
@@ -896,6 +981,7 @@ export class GeminiLiveManager extends EventEmitter {
           }
           if (myGen !== this.connectionGen) return;
           this.connected = false;
+          this.manualActivityOpen = false;
           this.session = null;
           this.emit('state', 'idle' as OrbState);
           const isIdleTimeout = ev?.code === 1008;
@@ -949,8 +1035,10 @@ export class GeminiLiveManager extends EventEmitter {
 
     if (this.session) {
       try {
-        if (this.manualVadMode) this.session.sendRealtimeInput({ activityEnd: {} });
-        else this.session.sendRealtimeInput({ audioStreamEnd: true });
+        if (this.manualVadMode && this.manualActivityOpen) {
+          this.manualActivityOpen = false;
+          this.session.sendRealtimeInput({ activityEnd: {} });
+        }
       } catch {
         // ignore
       }
@@ -962,6 +1050,7 @@ export class GeminiLiveManager extends EventEmitter {
     }
     this.session = null;
     this.connected = false;
+    this.manualActivityOpen = false;
     this.emit('state', 'idle' as OrbState);
     this.emit('disconnected', { code: 1000, reason: 'User disconnected', isIdleTimeout: false });
   }
@@ -975,20 +1064,27 @@ export class GeminiLiveManager extends EventEmitter {
   sendActivityStart(): void {
     this.suppressCurrentTurnAudio = false;
     if (!this.session || !this.connected || !this.manualVadMode) return;
+    if (this.manualActivityOpen) return;
+    this.manualActivityOpen = true;
     this.session.sendRealtimeInput({ activityStart: {} });
   }
 
   sendActivityEnd(): void {
     if (!this.session || !this.connected) return;
     if (this.manualVadMode) {
+      if (!this.manualActivityOpen) return;
+      this.manualActivityOpen = false;
       this.session.sendRealtimeInput({ activityEnd: {} });
-    } else {
-      this.session.sendRealtimeInput({ audioStreamEnd: true });
     }
+    // In AUTO Hands-Free mode (automaticActivityDetection enabled), trailing silence already
+    // triggers server VAD cleanly; sending audioStreamEnd while the mic stays open can trigger
+    // Gemini Live WebSocket code 1007 ("Request contains an invalid argument") after barge-in.
   }
 
   sendAudioChunk(base64Pcm16k: string): void {
-    if (!this.session || !this.connected) return;
+    if (!this.session || !this.connected || !base64Pcm16k) return;
+    // In manual VAD (PTT) mode, never send stray audio outside an open activityStart..activityEnd window
+    if (this.manualVadMode && !this.manualActivityOpen) return;
     // Compute exact PCM16k duration (16000 samples/sec * 2 bytes = 32000 bytes/sec)
     const estBytes = Math.floor((base64Pcm16k.length * 3) / 4);
     this.emit('metric', { type: 'audio-in-sec', amount: Math.max(0.01, estBytes / 32000) });
@@ -1005,7 +1101,7 @@ export class GeminiLiveManager extends EventEmitter {
   }
 
   sendVideoFrame(base64Jpeg: string): void {
-    if (!this.session || !this.connected) return;
+    if (!this.session || !this.connected || !base64Jpeg) return;
     this.session.sendRealtimeInput({
       video: {
         data: base64Jpeg,
@@ -1017,14 +1113,20 @@ export class GeminiLiveManager extends EventEmitter {
   sendText(text: string, options?: { silent?: boolean }): void {
     this.suppressCurrentTurnAudio = false;
     if (!this.session || !this.connected) return;
+    const cleanText = String(text || '').trim();
+    if (!cleanText) return;
     if (!options?.silent) {
-      this.emit('chat', { role: 'user', text, source: 'Voice / Text' });
+      this.emit('chat', { role: 'user', text: cleanText, source: 'Voice / Text' });
     }
     this.emit('state', 'thinking' as OrbState);
     const effectiveText = isDesktopAgentRunning()
-      ? `[PC CONTROL TASK IS CURRENTLY RUNNING — call steer_desktop_agent to redirect or stop_desktop_agent to abort if requested] ${text}`
-      : text;
+      ? `[PC CONTROL TASK IS CURRENTLY RUNNING — call steer_desktop_agent to redirect or stop_desktop_agent to abort if requested] ${cleanText}`
+      : cleanText;
     if (this.manualVadMode) {
+      if (this.manualActivityOpen) {
+        this.manualActivityOpen = false;
+        this.session.sendRealtimeInput({ activityEnd: {} });
+      }
       this.session.sendRealtimeInput({ activityStart: {} });
       this.session.sendRealtimeInput({ text: effectiveText });
       this.session.sendRealtimeInput({ activityEnd: {} });
@@ -1133,11 +1235,19 @@ export class GeminiLiveManager extends EventEmitter {
         }
         const finalModel = sanitizeTranscriptText(this.currentModelTranscript).trim();
         if (finalModel) {
-          this.emit('chat', {
-            role: 'assistant',
-            text: finalModel,
-            source: 'Mr. Handy (Gemini Live)',
-          });
+          const normModel = finalModel.toLowerCase().replace(/\s+/g, ' ');
+          const nowMs = Date.now();
+          const isDuplicate =
+            normModel === this.lastAssistantChatText && nowMs - this.lastAssistantChatAt < 10_000;
+          if (!isDuplicate) {
+            this.lastAssistantChatText = normModel;
+            this.lastAssistantChatAt = nowMs;
+            this.emit('chat', {
+              role: 'assistant',
+              text: finalModel,
+              source: 'Mr. Handy (Gemini Live)',
+            });
+          }
           this.currentModelTranscript = '';
         }
         this.emit('state', 'listening' as OrbState);
@@ -1183,17 +1293,22 @@ export class GeminiLiveManager extends EventEmitter {
     try {
       if (name === 'ask_deep_thinker') {
         this.startKeepalive();
+        const deepAbort = new AbortController();
+        this.activeDeepThinkAbort = deepAbort;
         try {
           const question = String(args.question || '').trim();
           const chosenModel =
-            args.modelOverride === 'gemini-4-neon' || args.modelOverride === 'gemini-4-carbon'
+            args.modelOverride === 'gemini-4-neon' ||
+            args.modelOverride === 'gemini-4-carbon' ||
+            args.modelOverride === 'gemini-4-hydrogen'
               ? args.modelOverride
               : settings.deepThinkerModel || 'auto';
 
           this.emit('state', 'thinking' as OrbState);
+          this.emit('deep-think-active', { active: true, question, model: chosenModel });
           this.emit(
             'status',
-            `Deep Thinking (${chosenModel === 'external' ? settings.externalModel || 'External' : chosenModel === 'gemini-4-neon' ? 'Neon' : 'Carbon / Auto'})…`
+            `Thinking (${chosenModel === 'external' ? settings.externalBalancedModel || settings.externalModel || 'External' : chosenModel === 'gemini-4-carbon' ? 'Carbon' : chosenModel === 'gemini-4-neon' ? 'Neon' : 'Hydrogen / Auto'})…`
           );
 
           let imageBase64: string | undefined;
@@ -1207,25 +1322,54 @@ export class GeminiLiveManager extends EventEmitter {
             if (clip.text) clipboardText = clip.text;
           }
 
-          const deepRes = await askDeepThinker({
-            apiKey,
-            question,
-            model: chosenModel,
-            imageBase64,
-            clipboardText,
-            externalConfig: {
-              provider: settings.externalProvider,
-              baseUrl: settings.externalBaseUrl,
-              apiKey: this.settingsStore.getExternalApiKey(),
-              model: settings.externalModel,
-            },
-          });
+          let deepRes;
+          try {
+            deepRes = await askDeepThinker({
+              apiKey,
+              question,
+              model: chosenModel,
+              intelligencePreset: settings.intelligencePreset,
+              signal: deepAbort.signal,
+              imageBase64,
+              clipboardText,
+              externalConfig: {
+                provider: settings.externalProvider,
+                baseUrl: settings.externalBaseUrl,
+                apiKey: this.settingsStore.getExternalApiKey(),
+                balancedModel: settings.externalBalancedModel,
+                model: settings.externalModel,
+              },
+            });
+          } catch (err) {
+            if (String((err as Error)?.message || err).includes('ABORTED_FOR_FAST_ANSWER') || deepAbort.signal.aborted) {
+              intentClassifier.recordCorrection(question, 'balanced');
+              this.emit('status', 'Switching to fast answer (3.8 Flash / Hydrogen)…');
+              deepRes = await askDeepThinker({
+                apiKey,
+                question,
+                model: chosenModel,
+                intelligencePreset: 'fast',
+                forceFaster: true,
+                imageBase64,
+                clipboardText,
+                externalConfig: {
+                  provider: settings.externalProvider,
+                  baseUrl: settings.externalBaseUrl,
+                  apiKey: this.settingsStore.getExternalApiKey(),
+                  balancedModel: settings.externalBalancedModel,
+                  model: settings.externalModel,
+                },
+              });
+            } else {
+              throw err;
+            }
+          }
           this.emit('metric', { type: 'deep-think', amount: 1 });
 
           this.emit('chat', {
             role: 'assistant',
             text: deepRes.answer,
-            source: `Deep Thinker • ${deepRes.modelUsed}`,
+            source: `Specialist • ${deepRes.modelUsed}`,
           });
 
           resultPayload = {
@@ -1235,8 +1379,64 @@ export class GeminiLiveManager extends EventEmitter {
             note: 'The full answer has been posted to the user’s chat history. Give a crisp, clear spoken summary of the key answer.',
           };
         } finally {
+          if (this.activeDeepThinkAbort === deepAbort) this.activeDeepThinkAbort = null;
+          this.emit('deep-think-active', { active: false });
           this.stopKeepalive();
         }
+      } else if (name === 'quick_click_text') {
+        const labelQuery = String(args.text || '').trim();
+        const found = await uiaWorker.findByText(labelQuery);
+        if (!found.ok || !found.matched) {
+          resultPayload = {
+            ok: false,
+            error: found.error || `Could not find "${labelQuery}" in the active window. Try look_at_screen or handoff_to_antigravity.`,
+          };
+        } else {
+          const matchedLabel = found.matched.name || labelQuery;
+          let allowed = true;
+          if (isSensitiveUiLabel(matchedLabel) || isSensitiveUiLabel(labelQuery)) {
+            const dec = await this.requestUserApproval(
+              `Confirm clicking sensitive button "${matchedLabel}" in ${found.title || 'active window'}?`,
+              'fast'
+            );
+            allowed = dec !== 'cancel';
+          }
+          if (!allowed) {
+            resultPayload = { ok: false, cancelledByUser: true, note: `User declined clicking "${matchedLabel}".` };
+          } else {
+            await uiaWorker.clickAt(found.matched.cx, found.matched.cy, { double: Boolean(args.doubleClick) });
+            resultPayload = {
+              ok: true,
+              clicked: matchedLabel,
+              window: found.title,
+            };
+          }
+        }
+      } else if (name === 'quick_type') {
+        const txt = String(args.text || '');
+        if (txt.length > 4) {
+          await pasteTextViaClipboard(txt, Boolean(args.pressEnter));
+        } else {
+          await uiaWorker.sendKeys(escapeForSendKeys(txt) + (args.pressEnter ? '{ENTER}' : ''));
+        }
+        resultPayload = { ok: true, typedChars: txt.length, pressedEnter: Boolean(args.pressEnter) };
+      } else if (name === 'quick_hotkey') {
+        const expr = hotkeyToSendKeys(String(args.keys || ''));
+        if (!expr) {
+          resultPayload = { ok: false, error: 'Empty hotkey string.' };
+        } else {
+          await uiaWorker.sendKeys(expr);
+          resultPayload = { ok: true, sent: String(args.keys) };
+        }
+      } else if (name === 'quick_scroll') {
+        const dir = String(args.direction || 'down').toLowerCase();
+        const steps = Math.max(1, Math.min(4, Number(args.pages) || 1));
+        const key =
+          dir === 'up' ? '{PGUP}' : dir === 'top' ? '^{HOME}' : dir === 'bottom' ? '^{END}' : '{PGDN}';
+        for (let i = 0; i < (dir === 'top' || dir === 'bottom' ? 1 : steps); i++) {
+          await uiaWorker.sendKeys(key);
+        }
+        resultPayload = { ok: true, scrolled: dir, steps };
       } else if (name === 'look_at_screen') {
         this.emit('state', 'looking' as OrbState);
         this.emit('status', 'Inspecting your screen…');
@@ -1417,109 +1617,135 @@ export class GeminiLiveManager extends EventEmitter {
             });
             resultPayload = { ok: false, cancelledByUser: true, note: 'User declined the PC action.' };
           } else {
-            this.emit('status', 'Operating your PC directly (Esc×2 or move mouse to stop)…');
-            this.emit('pc-active', true);
-            try {
-              const direct = await runDirectDesktopAgent({
-                apiKey,
-                task,
-                complexity,
-                preferredModel: this.settingsStore.getRaw().desktopAgentModel,
-                mouseGrabAbort: this.settingsStore.getRaw().mouseGrabAbort !== false,
-                onProgress: (stepMsg) => {
-                  this.emit('status', stepMsg);
-                  this.emit('chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
-                },
+            const mcpStatuses = this.mcpHub.listStatus();
+            const connectedPresetIds = new Set(
+              mcpStatuses.filter((s) => s.connected && s.presetId).map((s) => s.presetId as string)
+            );
+            const connectedNames = mcpStatuses.filter((s) => s.connected).map((s) => s.name);
+            const skipOffer = /\b(just click|click anyway|without mcp|skip mcp|use mouse)\b/i.test(task);
+            const unconnectedPreset = !skipOffer
+              ? intentClassifier.detectUnconnectedMcpApp(task, connectedPresetIds, connectedNames)
+              : null;
+
+            if (unconnectedPreset) {
+              this.emit('mcp-setup-offer', {
+                presetId: unconnectedPreset.id,
+                appName: unconnectedPreset.name,
+                tagline: unconnectedPreset.tagline,
+                setupSteps: unconnectedPreset.setupSteps,
+                originalTask: task,
               });
-              this.emit('metric', { type: 'pc-task', amount: 1 });
-              this.emit('chat', {
-                role: 'assistant',
-                text: direct.summary,
-                source: direct.tierUsed,
-                imageDataUrl: direct.lastScreenshotDataUrl,
-              });
-              announceIfDisconnected = direct.summary;
               resultPayload = {
-                ok: direct.status === 'completed',
-                status: direct.status,
-                tierUsed: direct.tierUsed,
-                stepsExecuted: direct.stepsExecuted,
-                summary: direct.summary,
+                ok: true,
+                mcpSetupOffered: true,
+                appName: unconnectedPreset.name,
+                note: `I posted a 1-click "Set Up ${unconnectedPreset.name} MCP" card in chat. Politely ask the user if they would like you to set up direct MCP/CLI control for ${unconnectedPreset.name} right now (much faster and more reliable than clicking around!), or if they'd rather you click through the UI instead.`,
               };
-            } catch (directErr) {
-              const errMsg = String((directErr as Error)?.message || directErr);
-              const missingMcp = /windows-mcp\.exe was not found|not detected/i.test(errMsg);
-              const extKey = this.settingsStore.getExternalApiKey();
-              const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
-              if (!missingMcp && hasExt) {
-                try {
-                  this.emit('status', 'Gemini PC control failed — failing over to External Smart model…');
-                  const extDirect = await runExternalDesktopAgent({
-                    baseUrl: settings.externalBaseUrl,
-                    apiKey: extKey,
-                    model: settings.externalModel || 'anthropic/claude-sonnet-4',
-                    task,
-                    mouseGrabAbort: this.settingsStore.getRaw().mouseGrabAbort !== false,
-                    onProgress: (stepMsg) => {
-                      this.emit('status', stepMsg);
-                      this.emit('chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
-                    },
-                  });
-                  this.emit('metric', { type: 'pc-task', amount: 1 });
-                  this.emit('chat', {
-                    role: 'assistant',
-                    text: extDirect.summary,
-                    source: extDirect.tierUsed,
-                    imageDataUrl: extDirect.lastScreenshotDataUrl,
-                  });
-                  announceIfDisconnected = extDirect.summary;
-                  resultPayload = {
-                    ok: extDirect.status === 'completed',
-                    status: extDirect.status,
-                    tierUsed: extDirect.tierUsed,
-                    stepsExecuted: extDirect.stepsExecuted,
-                    summary: extDirect.summary,
-                  };
-                } catch (extErr) {
-                  this.emit('chat', {
-                    role: 'system',
-                    text: `Direct PC Control error (Gemini & External): ${errMsg} | ${String((extErr as Error)?.message || extErr)}`,
-                    source: 'Desktop Control Error',
-                  });
-                  resultPayload = { ok: false, error: errMsg };
-                }
-              } else if (missingMcp) {
-                const fallback = await handoffToAntigravity({
+            } else {
+              this.emit('status', 'Operating your PC directly (Esc×2 or move mouse to stop)…');
+              this.emit('pc-active', true);
+              try {
+                const direct = await runDirectDesktopAgent({
+                  apiKey,
                   task,
                   complexity,
-                  command: settings.antigravityCommand,
+                  preferredModel: this.settingsStore.getRaw().desktopAgentModel,
+                  mouseGrabAbort: this.settingsStore.getRaw().mouseGrabAbort !== false,
+                  onProgress: (stepMsg) => {
+                    this.emit('status', stepMsg);
+                    this.emit('chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+                  },
                 });
+                this.emit('metric', { type: 'pc-task', amount: 1 });
                 this.emit('chat', {
                   role: 'assistant',
-                  text: `${fallback.summary}\n(Direct Windows-MCP note: ${errMsg})`,
-                  source: `PC Control (${fallback.tierUsed})`,
+                  text: direct.summary,
+                  source: direct.tierUsed,
+                  imageDataUrl: direct.lastScreenshotDataUrl,
                 });
-                announceIfDisconnected = fallback.summary;
+                announceIfDisconnected = direct.summary;
                 resultPayload = {
-                  ok: fallback.status === 'completed',
-                  status: fallback.status,
-                  tierUsed: fallback.tierUsed,
-                  summary: fallback.summary,
+                  ok: direct.status === 'completed',
+                  status: direct.status,
+                  tierUsed: direct.tierUsed,
+                  stepsExecuted: direct.stepsExecuted,
+                  summary: direct.summary,
                 };
-              } else {
-                this.emit('chat', {
-                  role: 'system',
-                  text: `Direct PC Control error: ${errMsg}`,
-                  source: 'Desktop Control Error',
-                });
-                resultPayload = {
-                  ok: false,
-                  error: errMsg,
-                  note: 'Windows-MCP IS installed, but the desktop agent model returned an API error. Report the exact error clearly instead of saying Windows-MCP is missing.',
-                };
+              } catch (directErr) {
+                const errMsg = String((directErr as Error)?.message || directErr);
+                const missingMcp = /windows-mcp\.exe was not found|not detected/i.test(errMsg);
+                const extKey = this.settingsStore.getExternalApiKey();
+                const hasExt = Boolean(extKey && settings.externalProvider !== 'none');
+                if (!missingMcp && hasExt) {
+                  try {
+                    this.emit('status', 'Gemini PC control failed — failing over to External Smart model…');
+                    const extDirect = await runExternalDesktopAgent({
+                      baseUrl: settings.externalBaseUrl,
+                      apiKey: extKey,
+                      model: settings.externalModel || 'anthropic/claude-sonnet-4',
+                      task,
+                      mouseGrabAbort: this.settingsStore.getRaw().mouseGrabAbort !== false,
+                      onProgress: (stepMsg) => {
+                        this.emit('status', stepMsg);
+                        this.emit('chat', { role: 'system', text: stepMsg, source: 'Desktop Control' });
+                      },
+                    });
+                    this.emit('metric', { type: 'pc-task', amount: 1 });
+                    this.emit('chat', {
+                      role: 'assistant',
+                      text: extDirect.summary,
+                      source: extDirect.tierUsed,
+                      imageDataUrl: extDirect.lastScreenshotDataUrl,
+                    });
+                    announceIfDisconnected = extDirect.summary;
+                    resultPayload = {
+                      ok: extDirect.status === 'completed',
+                      status: extDirect.status,
+                      tierUsed: extDirect.tierUsed,
+                      stepsExecuted: extDirect.stepsExecuted,
+                      summary: extDirect.summary,
+                    };
+                  } catch (extErr) {
+                    this.emit('chat', {
+                      role: 'system',
+                      text: `Direct PC Control error (Gemini & External): ${errMsg} | ${String((extErr as Error)?.message || extErr)}`,
+                      source: 'Desktop Control Error',
+                    });
+                    resultPayload = { ok: false, error: errMsg };
+                  }
+                } else if (missingMcp) {
+                  const fallback = await handoffToAntigravity({
+                    task,
+                    complexity,
+                    command: settings.antigravityCommand,
+                  });
+                  this.emit('chat', {
+                    role: 'assistant',
+                    text: `${fallback.summary}\n(Direct Windows-MCP note: ${errMsg})`,
+                    source: `PC Control (${fallback.tierUsed})`,
+                  });
+                  announceIfDisconnected = fallback.summary;
+                  resultPayload = {
+                    ok: fallback.status === 'completed',
+                    status: fallback.status,
+                    tierUsed: fallback.tierUsed,
+                    summary: fallback.summary,
+                  };
+                } else {
+                  this.emit('chat', {
+                    role: 'system',
+                    text: `Direct PC Control error: ${errMsg}`,
+                    source: 'Desktop Control Error',
+                  });
+                  resultPayload = {
+                    ok: false,
+                    error: errMsg,
+                    note: 'Windows-MCP IS installed, but the desktop agent model returned an API error. Report the exact error clearly instead of saying Windows-MCP is missing.',
+                  };
+                }
+              } finally {
+                this.emit('pc-active', false);
               }
-            } finally {
-              this.emit('pc-active', false);
             }
           }
         } finally {
@@ -1716,6 +1942,9 @@ export class GeminiLiveManager extends EventEmitter {
           ok: quickRes.ok,
           message: quickRes.message,
           vitals: quickRes.vitals,
+          ...(action === 'play_music' && quickRes.ok
+            ? { note: 'Playback has started. Do NOT repeat your earlier confirmation.' }
+            : {}),
         };
       } else if (
         name === 'show_recipe' ||

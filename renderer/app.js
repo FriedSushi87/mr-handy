@@ -66,6 +66,9 @@
   const agentPrompt = document.getElementById('agent-prompt');
   const pcActiveBar = document.getElementById('pc-active-bar');
   const btnStopPc = document.getElementById('btn-stop-pc');
+  const deepThinkBar = document.getElementById('deep-think-bar');
+  const deepThinkBarText = document.getElementById('deep-think-bar-text');
+  const btnAnswerNow = document.getElementById('btn-answer-now');
   const chatForm = document.getElementById('chat-form');
   const chatInput = document.getElementById('chat-input');
 
@@ -260,6 +263,9 @@
   const inputSaveDir = document.getElementById('input-save-dir');
   const btnBrowseFolder = document.getElementById('btn-browse-folder');
   const selectMonitorMode = document.getElementById('select-monitor-mode');
+  const selectIntelligencePreset = document.getElementById('select-intelligence-preset');
+  const inputExtBalancedModel = document.getElementById('input-ext-balanced-model');
+  const mcpManualAccordion = document.getElementById('mcp-manual-accordion');
   const selectDeepModel = document.getElementById('select-deep-model');
   const selectDesktopModel = document.getElementById('select-desktop-model');
   const selectImgTier = document.getElementById('select-img-tier');
@@ -786,8 +792,11 @@
     }
     const controls = orbStage?.querySelector('.orb-controls');
     const quickMenu = document.getElementById('orb-quick-menu');
+    const controlsVisible = Boolean(
+      orbStage?.classList.contains('orb-near') || orbStage?.classList.contains('controls-pinned')
+    );
     if (hitRect(quickMenu, 6)) return true;
-    if (hitRect(controls, 6)) return true;
+    if (controlsVisible && hitRect(controls, 6)) return true;
     if (hitRect(orbBadge, 4)) return true;
     if (hitRect(orbStatusPill, 3)) return true;
     if (hitRect(orbTimerChip, 3)) return true;
@@ -797,16 +806,31 @@
 
   window.addEventListener('mousemove', (e) => {
     if (currentView !== 'orb') return;
-    // Track mouse cursor subtly with Mr. Handy's 3 optical eyes!
-    if (orbWrapper && typeof orb.setLookTarget === 'function') {
+    // Proximity-triggered orb controls: only show bar when cursor is within ~72px (~0.75 inch) of Mr. Handy
+    // or directly hovering the visible controls bar!
+    if (orbWrapper) {
       const r = orbWrapper.getBoundingClientRect();
-      const nx = (e.clientX - (r.left + r.width / 2)) / Math.max(60, r.width * 0.75);
-      const ny = (e.clientY - (r.top + r.height / 2)) / Math.max(60, r.height * 0.75);
-      orb.setLookTarget(nx, ny);
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const dist = Math.hypot(e.clientX - cx, e.clientY - cy);
+      const controls = orbStage?.querySelector('.orb-controls');
+      const cr = controls ? controls.getBoundingClientRect() : null;
+      const wasNear = orbStage?.classList.contains('orb-near');
+      const overControls =
+        Boolean(wasNear && cr && e.clientX >= cr.left - 8 && e.clientX <= cr.right + 8 && e.clientY >= cr.top - 10 && e.clientY <= cr.bottom + 8);
+      const nearOrb = dist <= Math.max(72, Math.max(r.width, r.height) * 0.56) || overControls;
+      orbStage?.classList.toggle('orb-near', nearOrb);
+
+      if (typeof orb.setLookTarget === 'function') {
+        const nx = (e.clientX - cx) / Math.max(60, r.width * 0.75);
+        const ny = (e.clientY - cy) / Math.max(60, r.height * 0.75);
+        orb.setLookTarget(nx, ny);
+      }
     }
     setOrbClickThrough(!isPointOverVisibleOrbUi(e.clientX, e.clientY));
   });
   document.addEventListener('mouseleave', () => {
+    orbStage?.classList.remove('orb-near');
     if (typeof orb.setLookTarget === 'function') orb.setLookTarget(0, 0);
     if (currentView === 'orb' && !orbWindowDragging) setOrbClickThrough(true);
   });
@@ -1806,6 +1830,10 @@
 
   async function startPttHold() {
     pttDesired = true;
+    // Speculative UIA pre-scan the instant PTT starts so Step 0 has a warm UIA tree in RAM!
+    if (typeof aura.prewarmUia === 'function') {
+      void aura.prewarmUia().catch(() => {});
+    }
     audio.interrupt();
     audio.setPttMode(true);
 
@@ -2155,6 +2183,42 @@
       orb.setState('thinking');
       showStatus(`External (${settings.externalModel || 'API'}) thinking…`, 0);
       let liveStreamEl = null;
+      let streamedAnySentence = false;
+      const streamTtsQueue = [];
+      let streamTtsBusy = false;
+      let streamTtsAborted = false;
+      const drainStreamTts = () => {
+        if (streamTtsBusy || streamTtsAborted) return;
+        const nextSentence = streamTtsQueue.shift();
+        if (!nextSentence) {
+          return;
+        }
+        streamTtsBusy = true;
+        orb.setState('speaking');
+        setSpeakingButtons(true);
+        speakOfflineWithUi(nextSentence, () => {
+          streamTtsBusy = false;
+          if (streamTtsQueue.length > 0 && !streamTtsAborted) {
+            drainStreamTts();
+          } else if (!streamTtsAborted) {
+            orb.setState(offlineAutoActive ? 'listening' : 'idle');
+            if (!offlineAutoActive) {
+              orbStatusPill.classList.add('hidden');
+              syncOrbExtraHeight();
+            }
+          }
+        });
+      };
+      const unsubStreamTts =
+        shouldSpeak && typeof aura.onStreamTtsSentence === 'function'
+          ? aura.onStreamTtsSentence((payload) => {
+              const s = String(payload?.sentence || '').trim();
+              if (!s || streamTtsAborted) return;
+              streamedAnySentence = true;
+              streamTtsQueue.push(s);
+              drainStreamTts();
+            })
+          : () => {};
       const unsubStream = typeof aura.onStreamDelta === 'function'
         ? aura.onStreamDelta((ev) => {
             if (!ev || !ev.fullText) return;
@@ -2179,6 +2243,7 @@
           history: chatHistory.slice(0, -1).slice(-8),
         });
         unsubStream();
+        unsubStreamTts();
         if (liveStreamEl) {
           liveStreamEl.remove();
           liveStreamEl = null;
@@ -2190,7 +2255,7 @@
           imageDataUrl: res.imageDataUrl,
           links: res.links,
         });
-        if (shouldSpeak) {
+        if (shouldSpeak && !streamedAnySentence) {
           orb.setState('speaking');
           setSpeakingButtons(true);
           showStatus(`Speaking (${res.source || 'External'})`, 0);
@@ -2204,7 +2269,7 @@
               resolve();
             });
           });
-        } else {
+        } else if (!shouldSpeak) {
           orb.setState(offlineAutoActive ? 'listening' : 'idle');
           showStatus(`${res.source || 'External'} ✓`, 2500);
         }
@@ -2216,7 +2281,9 @@
           await sleepWakeSession();
         }
       } catch (err) {
+        streamTtsAborted = true;
         unsubStream();
+        unsubStreamTts();
         if (liveStreamEl) {
           liveStreamEl.remove();
           liveStreamEl = null;
@@ -2558,7 +2625,12 @@
         btnSmarter.className = 'btn-ghost tiny';
         btnSmarter.textContent = '⚡ Retry Smarter';
         btnSmarter.title = 'Re-run this worker on Gemini 4 Carbon';
-        btnSmarter.addEventListener('click', () => void aura.retryAgentSmarter(a.id));
+        btnSmarter.addEventListener('click', () => {
+          if (typeof aura.recordRouterFeedback === 'function') {
+            void aura.recordRouterFeedback(a.prompt || a.title || '', 'deep');
+          }
+          void aura.retryAgentSmarter(a.id);
+        });
         actions.appendChild(btnSmarter);
       }
 
@@ -3706,6 +3778,7 @@
     };
     const arr = Array.isArray(fetched) ? fetched : [];
     fill('dl-ext-fast', [...CURATED_ROLE_MODELS.fast, ...arr.filter((m) => m.isFree || (m.promptPerM !== null && m.promptPerM <= 1)).slice(0, 40)]);
+    fill('dl-ext-balanced', [...CURATED_ROLE_MODELS.smart.slice(0, 6), ...CURATED_ROLE_MODELS.fast.slice(0, 6), ...arr.slice(0, 50)]);
     fill('dl-ext-smart', [...CURATED_ROLE_MODELS.smart, ...arr.slice(0, 50)]);
     fill('dl-ext-desktop', [...CURATED_ROLE_MODELS.desktop, ...arr.filter((m) => m.supportsTools && m.supportsVision).slice(0, 35)]);
     fill('dl-ext-vision', [...CURATED_ROLE_MODELS.vision, ...arr.filter((m) => m.supportsVision).slice(0, 35)]);
@@ -4017,7 +4090,9 @@
     }
     selectExtProvider.value = settings.externalProvider || 'none';
     inputExtUrl.value = settings.externalBaseUrl || 'https://openrouter.ai/api/v1';
+    if (selectIntelligencePreset) selectIntelligencePreset.value = settings.intelligencePreset || 'auto';
     if (inputExtFastModel) inputExtFastModel.value = settings.externalFastModel || 'openrouter/free';
+    if (inputExtBalancedModel) inputExtBalancedModel.value = settings.externalBalancedModel || '';
     inputExtModel.value = settings.externalModel || 'anthropic/claude-sonnet-4';
     if (inputExtDesktopModel) inputExtDesktopModel.value = settings.externalDesktopModel || '';
     if (inputExtVisionModel) inputExtVisionModel.value = settings.externalVisionModel || '';
@@ -4197,8 +4272,44 @@
       }
     }
     showMcpSetupGuide(preset.name, preset.setupSteps || '');
+    if (mcpManualAccordion) mcpManualAccordion.open = true;
     renderMcpPresetGallery();
     inputMcpName?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  async function runGuidedMcpSetup(presetId) {
+    if (typeof aura.setupMcpGuided !== 'function') return;
+    if (mcpFeedback) {
+      mcpFeedback.className = 'feedback-line';
+      mcpFeedback.textContent = 'Setting up MCP connection…';
+    }
+    try {
+      const res = await aura.setupMcpGuided(presetId);
+      if (!res?.ok) {
+        if (mcpFeedback) {
+          mcpFeedback.className = 'feedback-line err';
+          mcpFeedback.textContent = res?.error || 'Could not set up MCP preset.';
+        }
+        return;
+      }
+      if (res.preset && res.needsSecret) {
+        applyMcpPresetToForm(res.preset);
+      } else {
+        await refreshMcpServersUi(true);
+      }
+      if (res.agentStarted) {
+        await setView('panel');
+      }
+      if (mcpFeedback) {
+        mcpFeedback.className = 'feedback-line ok';
+        mcpFeedback.textContent = res.message || 'MCP setup updated!';
+      }
+    } catch (err) {
+      if (mcpFeedback) {
+        mcpFeedback.className = 'feedback-line err';
+        mcpFeedback.textContent = String(err?.message || err);
+      }
+    }
   }
 
   function renderMcpPresetGallery() {
@@ -4210,9 +4321,10 @@
     );
     mcpPresetGallery.innerHTML = '';
     for (const preset of filtered) {
-      const card = document.createElement('button');
-      card.type = 'button';
+      const card = document.createElement('div');
       card.className = 'mcp-preset-card' + (selectedMcpPreset?.id === preset.id ? ' selected' : '');
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
 
       const head = document.createElement('div');
       head.className = 'mcp-preset-head';
@@ -4236,7 +4348,20 @@
       desc.className = 'mcp-preset-desc';
       desc.textContent = preset.tagline;
 
-      card.append(head, desc);
+      const foot = document.createElement('div');
+      foot.style.cssText = 'display:flex;gap:5px;margin-top:4px;';
+      const btnGuided = document.createElement('button');
+      btnGuided.type = 'button';
+      btnGuided.className = 'btn-accent tiny';
+      btnGuided.style.fontSize = '10px';
+      btnGuided.textContent = addedPresetIds.has(preset.id) ? 'Reconnect' : '✨ Set Up For Me';
+      btnGuided.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        void runGuidedMcpSetup(preset.id);
+      });
+      foot.appendChild(btnGuided);
+
+      card.append(head, desc, foot);
       card.addEventListener('click', () => applyMcpPresetToForm(preset));
       mcpPresetGallery.appendChild(card);
     }
@@ -4932,7 +5057,9 @@
       wakeWordSensitivity: (Number(rangeWakeSens?.value) || 84) / 100,
       externalProvider: selectExtProvider.value,
       externalBaseUrl: inputExtUrl.value.trim() || 'https://openrouter.ai/api/v1',
+      intelligencePreset: selectIntelligencePreset ? selectIntelligencePreset.value : 'auto',
       externalFastModel: inputExtFastModel ? inputExtFastModel.value.trim() || 'openrouter/free' : 'openrouter/free',
+      externalBalancedModel: inputExtBalancedModel ? inputExtBalancedModel.value.trim() : '',
       externalModel: inputExtModel.value.trim() || 'anthropic/claude-sonnet-4',
       externalDesktopModel: inputExtDesktopModel ? inputExtDesktopModel.value.trim() : '',
       externalVisionModel: inputExtVisionModel ? inputExtVisionModel.value.trim() : '',
@@ -5789,6 +5916,81 @@
 
   if (typeof aura.onSkillProposal === 'function') {
     aura.onSkillProposal((proposal) => showSkillProposalInChat(proposal));
+  }
+
+  // ⚡ Answer Now (Faster) — cancel slow Deep Thinker & immediately fall back to Hydrogen / Flash
+  btnAnswerNow?.addEventListener('click', async () => {
+    if (typeof aura.answerNow !== 'function') return;
+    btnAnswerNow.disabled = true;
+    btnAnswerNow.textContent = 'Switching…';
+    try {
+      await aura.answerNow();
+    } finally {
+      btnAnswerNow.disabled = false;
+      btnAnswerNow.textContent = '⚡ Answer Now (Faster)';
+    }
+  });
+
+  if (typeof aura.onDeepThinkActive === 'function') {
+    aura.onDeepThinkActive((info) => {
+      if (!deepThinkBar) return;
+      if (info && info.active) {
+        if (deepThinkBarText) {
+          deepThinkBarText.textContent = `Deep Thinker (${info.model || 'Carbon'}) working…`;
+        }
+        deepThinkBar.classList.remove('hidden');
+      } else {
+        deepThinkBar.classList.add('hidden');
+      }
+    });
+  }
+
+  // Proactive MCP Setup Offer in chat when user asks to control an unconnected MCP-capable app
+  function showMcpSetupOfferInChat(offer) {
+    if (!offer || !chatFeed) return;
+    if (chatEmptyHint) chatEmptyHint.classList.add('hidden');
+    const card = document.createElement('div');
+    card.className = 'chat-msg system';
+    card.style.borderColor = 'rgba(56, 189, 248, 0.55)';
+    const hdr = document.createElement('div');
+    hdr.className = 'chat-meta';
+    hdr.textContent = `✨ Faster Direct Control Available — ${offer.appName}`;
+    const body = document.createElement('div');
+    body.className = 'chat-body';
+    body.textContent = `${offer.tagline || `Connect ${offer.appName} via MCP for fast, reliable direct control instead of clicking through the UI.`} Would you like me to set up the ${offer.appName} MCP connection for you?`;
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;';
+    const setupBtn = document.createElement('button');
+    setupBtn.type = 'button';
+    setupBtn.className = 'btn-accent tiny';
+    setupBtn.textContent = `✨ Set Up ${offer.appName} MCP`;
+    setupBtn.addEventListener('click', async () => {
+      await openWizard('connections');
+      await runGuidedMcpSetup(offer.presetId);
+    });
+    const clickBtn = document.createElement('button');
+    clickBtn.type = 'button';
+    clickBtn.className = 'btn-ghost tiny';
+    clickBtn.textContent = 'Click UI Anyway';
+    clickBtn.addEventListener('click', async () => {
+      card.remove();
+      if (offer.originalTask) {
+        await handleUserPrompt(`just click the UI directly: ${offer.originalTask}`, { fromTyped: true });
+      }
+    });
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'btn-ghost tiny';
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', () => card.remove());
+    btnRow.append(setupBtn, clickBtn, dismissBtn);
+    card.append(hdr, body, btnRow);
+    chatFeed.appendChild(card);
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+  }
+
+  if (typeof aura.onMcpSetupOffer === 'function') {
+    aura.onMcpSetupOffer((offer) => showMcpSetupOfferInChat(offer));
   }
 
   btnSkillResearch?.addEventListener('click', async () => {

@@ -152,6 +152,7 @@ class CompanionBridgeClient(private val prefs: SecurePrefs) {
       externalProvider = obj.optString("externalProvider", "none"),
       externalBaseUrl = obj.optString("externalBaseUrl", "https://openrouter.ai/api/v1"),
       externalFastModel = obj.optString("externalFastModel", "openrouter/free"),
+      externalBalancedModel = obj.optString("externalBalancedModel", ""),
       externalModel = obj.optString("externalModel", "anthropic/claude-sonnet-4"),
       externalDesktopModel = obj.optString("externalDesktopModel", ""),
       externalVisionModel = obj.optString("externalVisionModel", ""),

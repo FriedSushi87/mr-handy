@@ -88,9 +88,14 @@ try {
   $rec.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(420)
 
   $script:isPaused = $false
+  $script:isRecognizing = $false
   $confT = [double]${confThreshold}
   $dictT = [double]${dictConfThreshold}
   $wRe = '${wakeRegex.replace(/'/g, "''")}'
+
+  $null = Register-ObjectEvent -InputObject $rec -EventName RecognizeCompleted -Action {
+    $script:isRecognizing = $false
+  }
 
   $null = Register-ObjectEvent -InputObject $rec -EventName SpeechRecognized -Action {
     if ($script:isPaused) { return }
@@ -108,6 +113,7 @@ try {
   }
 
   $rec.SetInputToDefaultAudioDevice()
+  $script:isRecognizing = $true
   $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
 
   [Console]::Out.WriteLine("WAKE_READY")
@@ -120,12 +126,22 @@ try {
     if ($cmd -eq "PAUSE" -and -not $script:isPaused) {
       $script:isPaused = $true
       try { $rec.RecognizeAsyncCancel() } catch {}
-      try { $rec.SetInputToNull() } catch {}
+      for ($w = 0; $w -lt 15 -and $script:isRecognizing; $w++) {
+        Start-Sleep -Milliseconds 30
+      }
+      if (-not $script:isRecognizing) {
+        try { $rec.SetInputToNull() } catch {}
+      }
     } elseif ($cmd -eq "RESUME" -and $script:isPaused) {
       $script:isPaused = $false
       try {
-        $rec.SetInputToDefaultAudioDevice()
-        $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+        if ($script:isRecognizing) {
+          # Recognizer was still active from a rapid pause/resume; keep listening cleanly without crashing SetInputToDefaultAudioDevice!
+        } else {
+          $rec.SetInputToDefaultAudioDevice()
+          $script:isRecognizing = $true
+          $rec.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+        }
       } catch {
         [Console]::Out.WriteLine("WAKE_ERR:" + $_.Exception.Message)
         [Console]::Out.Flush()

@@ -5,7 +5,11 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import com.mrhandy.companion.ai.AiProviderRouter
+import com.mrhandy.companion.ai.ClassifiedIntent
 import com.mrhandy.companion.ai.ExternalModelChoice
+import com.mrhandy.companion.ai.IntentClassifier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import com.mrhandy.companion.automation.DeviceExecutor
 import com.mrhandy.companion.automation.HandyAccessibilityService
 import com.mrhandy.companion.automation.HandyNotificationService
@@ -78,6 +82,13 @@ class MrHandyApp : Application() {
 
   private val _streamingReply = MutableStateFlow<Pair<String, String>?>(null)
   val streamingReply: StateFlow<Pair<String, String>?> = _streamingReply
+
+  private val _slowThinkingModel = MutableStateFlow<String?>(null)
+  val slowThinkingModel: StateFlow<String?> = _slowThinkingModel
+
+  private var activePromptJob: Job? = null
+  private var activePromptText: String = ""
+  private var activePromptSpeak: Boolean = true
 
   private val _speakingMessageId = MutableStateFlow<String?>(null)
   val speakingMessageId: StateFlow<String?> = _speakingMessageId
@@ -323,20 +334,46 @@ class MrHandyApp : Application() {
     if (clean.isEmpty()) return
 
     appendMessageAndPersist(ChatMessage(role = "user", text = clean, source = _target.value.label))
-    _butlerState.value = ButlerState.THINKING
-    _statusLine.value = "Thinking…"
+    activePromptText = clean
+    activePromptSpeak = speakReply
+    launchPromptExecution(clean, speakReply, forceFaster = false)
+  }
 
-    appScope.launch {
+  fun answerNowFaster() {
+    val prompt = activePromptText.trim()
+    if (prompt.isEmpty()) return
+    activePromptJob?.cancel()
+    activePromptJob = null
+    _slowThinkingModel.value = null
+    _streamingReply.value = null
+    IntentClassifier.recordCorrection(prompt, ClassifiedIntent.FAST)
+    _statusLine.value = "Switching to faster model…"
+    launchPromptExecution(prompt, activePromptSpeak, forceFaster = true)
+  }
+
+  private fun launchPromptExecution(clean: String, speakReply: Boolean, forceFaster: Boolean) {
+    activePromptJob?.cancel()
+    _butlerState.value = ButlerState.THINKING
+    _statusLine.value = if (forceFaster) "Answering faster…" else "Thinking…"
+    _slowThinkingModel.value = null
+
+    activePromptJob = appScope.launch {
       _streamingReply.value = null
       try {
         val result = router.processPrompt(
           prompt = clean,
           target = _target.value,
           history = _messages.value,
+          forceFaster = forceFaster,
+          onSlowModelStarted = { modelLabel ->
+            _slowThinkingModel.value = modelLabel
+            _statusLine.value = "$modelLabel working…"
+          },
           onStreamText = { partial, src ->
             _streamingReply.value = src to partial
           }
         )
+        _slowThinkingModel.value = null
         _streamingReply.value = null
         appendMessageAndPersist(ChatMessage(role = "assistant", text = result.text, source = result.source))
         _statusLine.value = result.source
@@ -362,7 +399,11 @@ class MrHandyApp : Application() {
         } else {
           _butlerState.value = ButlerState.IDLE
         }
+      } catch (_: CancellationException) {
+        _slowThinkingModel.value = null
+        _streamingReply.value = null
       } catch (e: Exception) {
+        _slowThinkingModel.value = null
         _streamingReply.value = null
         _butlerState.value = ButlerState.ERROR
         val err = e.message ?: "Request failed"
@@ -559,6 +600,7 @@ class MrHandyApp : Application() {
       cur.copy(
         openRouterBaseUrl = keys.externalBaseUrl.ifBlank { cur.openRouterBaseUrl },
         openRouterFastModel = keys.externalFastModel.ifBlank { cur.openRouterFastModel },
+        openRouterBalancedModel = keys.externalBalancedModel.ifBlank { cur.openRouterBalancedModel },
         openRouterSmartModel = keys.externalModel.ifBlank { cur.openRouterSmartModel },
         openRouterDesktopModel = keys.externalDesktopModel.ifBlank { cur.openRouterDesktopModel },
         openRouterVisionModel = keys.externalVisionModel.ifBlank { cur.openRouterVisionModel },

@@ -192,7 +192,7 @@ body[data-avatar-size='large'] #orb-canvas {
   transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
-.orb-stage:hover .orb-controls,
+.orb-stage.orb-near .orb-controls,
 .orb-stage.controls-pinned .orb-controls {
   opacity: 1;
   transform: translateY(0);

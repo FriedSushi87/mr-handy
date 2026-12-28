@@ -29,7 +29,12 @@ data class ExternalModelChoice(
   val id: String,
   val name: String,
   val supportsVision: Boolean = false,
-  val supportsImage: Boolean = false
+  val supportsImage: Boolean = false,
+  val supportsTools: Boolean = false,
+  val supportsThinking: Boolean = false,
+  val supportsStreaming: Boolean = true,
+  val isFree: Boolean = false,
+  val badgeLabel: String = ""
 )
 
 /**
@@ -74,6 +79,8 @@ class AiProviderRouter(
     prompt: String,
     target: ExecutionTarget,
     history: List<ChatMessage>,
+    forceFaster: Boolean = false,
+    onSlowModelStarted: (modelLabel: String) -> Unit = {},
     onStreamText: (partialText: String, sourceLabel: String) -> Unit = { _, _ -> }
   ): AiTurnResult {
     val clean = prompt.trim()
@@ -118,10 +125,10 @@ class AiProviderRouter(
           val res = bridge.chatViaWindows(clean, provider = "local-qwen", history = history)
           if (res.ok) return AiTurnResult(res.text, res.source)
         }
-        if (gemKey.isNotBlank()) callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, onStreamText)
+        if (gemKey.isNotBlank()) callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, forceFaster, onSlowModelStarted, onStreamText)
         else if (orKey.isNotBlank()) {
-          val (role, model) = selectOpenRouterRoleAndModel(clean, cfg)
-          callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onStreamText)
+          val (role, model) = selectOpenRouterRoleAndModel(clean, cfg, forceFaster)
+          callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onSlowModelStarted, onStreamText)
         }
         else AiTurnResult("Home PC Local Qwen4 isn't reachable and no direct Gemini/OpenRouter key is saved yet. Add a key or pair your Home PC in Configuration.", "Setup Needed")
       }
@@ -129,23 +136,23 @@ class AiProviderRouter(
         if (orKey.isBlank()) {
           AiTurnResult("Paste your OpenRouter API key in Configuration (encrypted in Android Keystore) to use OpenRouter directly.", "Setup Needed")
         } else {
-          val (role, model) = selectOpenRouterRoleAndModel(clean, cfg)
-          callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onStreamText)
+          val (role, model) = selectOpenRouterRoleAndModel(clean, cfg, forceFaster)
+          callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onSlowModelStarted, onStreamText)
         }
       }
       ProviderMode.GEMINI_DIRECT -> {
         if (gemKey.isBlank()) {
           AiTurnResult("Paste your Gemini API key in Configuration (encrypted in Android Keystore) to use Gemini directly.", "Setup Needed")
         } else {
-          callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, onStreamText)
+          callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, forceFaster, onSlowModelStarted, onStreamText)
         }
       }
       ProviderMode.AUTO -> {
         when {
-          gemKey.isNotBlank() -> callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, onStreamText)
+          gemKey.isNotBlank() -> callGeminiWithTools(gemKey, cfg, systemPrompt, clean, history, forceFaster, onSlowModelStarted, onStreamText)
           orKey.isNotBlank() -> {
-            val (role, model) = selectOpenRouterRoleAndModel(clean, cfg)
-            callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onStreamText)
+            val (role, model) = selectOpenRouterRoleAndModel(clean, cfg, forceFaster)
+            callOpenRouterWithTools(cfg, orKey, role, model, systemPrompt, clean, history, onSlowModelStarted, onStreamText)
           }
           hasBridge -> {
             val res = bridge.chatViaWindows(clean, provider = "auto", history = history)
@@ -161,7 +168,7 @@ class AiProviderRouter(
     }
   }
 
-  private fun tryLocalFastPath(clean: String, lower: String, packs: CommandPackToggles = CommandPackToggles()): AiTurnResult? {
+  private suspend fun tryLocalFastPath(clean: String, lower: String, packs: CommandPackToggles = CommandPackToggles()): AiTurnResult? {
     // Battery / Device health
     if (packs.appsWindows && Regex("\\b(battery|storage|ram|device health|phone status)\\b").containsMatchIn(lower) && clean.length < 48) {
       val h = executor.getDeviceHealth()
@@ -297,6 +304,31 @@ class AiProviderRouter(
       val query = m.groupValues[1].trim()
       val prefApp = m.groupValues[2].trim().ifBlank { prefs.loadProfile().musicService }
       if (query !in setOf("music", "song", "track", "my music", "something", "the next song", "next song", "the previous song", "it again")) {
+        val wantsSpotify = prefApp.isBlank() || prefApp.contains("spotify", ignoreCase = true)
+        val cfgBridge = prefs.loadConfig()
+        val hasPairedPc = (cfgBridge.bridgeUrl.isNotBlank() || cfgBridge.bridgeLanUrl.isNotBlank()) &&
+          prefs.getBridgeToken().isNotBlank()
+
+        // Bonus fast-path: if Home PC is paired and user wants Spotify on This Phone, nudge Spotify awake
+        // and try Home PC's native spotify_cli.exe --device <smartphone> via Spotify Connect first!
+        if (wantsSpotify && hasPairedPc) {
+          try {
+            executor.launchApp("spotify")
+            Thread.sleep(650L)
+            val (bridgeOk, bridgeMsg) = bridge.sendPcAction(
+              action = "play_music",
+              value = "spotify|$query on smartphone",
+              kind = "quick_action"
+            )
+            if (bridgeOk && bridgeMsg.contains("Playing", ignoreCase = true)) {
+              onToolActivity("Spotify Connect (\"$query\")", "Phone via PC", "ok", bridgeMsg)
+              return AiTurnResult("Right away, sir — $bridgeMsg", "Spotify Connect Bridge ($0)")
+            }
+          } catch (_: Exception) {
+            // Fall back seamlessly to local Android Spotify playback
+          }
+        }
+
         val (ok, msg) = executor.playMedia(query, prefApp) { traceStatus, traceDetail ->
           onToolActivity("Spotify Trace (\"$query\")", "Phone", traceStatus, traceDetail)
         }
@@ -417,19 +449,31 @@ class AiProviderRouter(
       ).containsMatchIn(low)
     }
 
-    fun selectOpenRouterRoleAndModel(prompt: String, cfg: CompanionConfig): Pair<String, String> {
+    fun selectOpenRouterRoleAndModel(
+      prompt: String,
+      cfg: CompanionConfig,
+      forceFaster: Boolean = false
+    ): Pair<String, String> {
       val fast = cfg.openRouterFastModel.trim().ifBlank { "openrouter/free" }
       val smart = cfg.openRouterSmartModel.trim().ifBlank { "anthropic/claude-sonnet-4" }
-      val desktop = cfg.openRouterDesktopModel.trim().ifBlank { smart }
-      val vision = cfg.openRouterVisionModel.trim().ifBlank { smart }
+      val balanced = cfg.openRouterBalancedModel.trim().ifBlank { smart }
+      val desktop = cfg.openRouterDesktopModel.trim().ifBlank { balanced }
+      val vision = cfg.openRouterVisionModel.trim().ifBlank { balanced }
       val search = cfg.openRouterSearchModel.trim().ifBlank { fast }
-      val low = prompt.lowercase()
-      return when {
-        Regex("\\b(look at my screen|what'?s on my screen|screenshot|see my screen)\\b").containsMatchIn(low) -> "Vision" to vision
-        Regex("\\b(tap|click|swipe|scroll|automate|control my pc|my pc|home pc|windows|mcp)\\b").containsMatchIn(low) -> "Desktop" to desktop
-        cfg.openRouterSearchModel.isNotBlank() && Regex("\\b(latest|news|today|current|price|deal|deals|score|rating|ratings|release|search)\\b").containsMatchIn(low) -> "Search" to search
-        prompt.length > 220 || Regex("\\b(code|debug|architect|analyze|compare|write a|deep|refactor|math|prove)\\b").containsMatchIn(low) -> "Smart" to smart
-        else -> "Fast" to fast
+
+      if (forceFaster) {
+        return "Fast" to fast
+      }
+
+      val classified = IntentClassifier.classify(prompt, cfg.intelligencePreset)
+      return when (classified.intent) {
+        ClassifiedIntent.VISION -> "Vision" to vision
+        ClassifiedIntent.DESKTOP -> "Desktop" to desktop
+        ClassifiedIntent.IMAGE -> if (cfg.openRouterImageModel.isNotBlank()) "Image" to cfg.openRouterImageModel.trim() else "Balanced" to balanced
+        ClassifiedIntent.SEARCH -> if (cfg.openRouterSearchModel.isNotBlank()) "Search" to search else "Fast" to fast
+        ClassifiedIntent.DEEP -> "Smart" to smart
+        ClassifiedIntent.BALANCED -> "Balanced" to balanced
+        ClassifiedIntent.FAST -> "Fast" to fast
       }
     }
   }
@@ -737,8 +781,15 @@ class AiProviderRouter(
     return "Captured screenshot, but no vision model key succeeded."
   }
 
-  private fun selectGeminiTierAndModels(prompt: String, configuredDefault: String): Pair<String, List<String>> {
-    val low = prompt.lowercase()
+  private fun selectGeminiTierAndModels(
+    prompt: String,
+    configuredDefault: String,
+    intelligencePreset: String = "auto",
+    forceFaster: Boolean = false
+  ): Pair<String, List<String>> {
+    if (forceFaster) {
+      return "Flash" to listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
+    }
     val cleanedDefault = configuredDefault.trim().let {
       if (it.isBlank() || it.equals("gemini-2.5-flash", ignoreCase = true)) "gemini-3.5-flash-lite" else it
     }
@@ -753,19 +804,12 @@ class AiProviderRouter(
       return label to listOf(cleanedDefault, "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
     }
 
-    val isCasualChitChat = prompt.length <= 80 && Regex(
-      "^(hi|hey|hello|good (morning|afternoon|evening|night)|how are you|what'?s up|sup|thanks|thank you|cool|nice|ok|okay|lol|haha|bye|goodbye|who are you|tell me a joke)\\b"
-    ).containsMatchIn(low)
-
-    val wantsCarbon = Regex("\\b(think deeper|deep think|deep research|use carbon|gemini carbon|comprehensive audit)\\b").containsMatchIn(low)
-    val wantsNeon = Regex("\\b(use neon|gemini neon|mcp|automate|click|tap|swipe|scroll|type|read screen|look at my screen|what'?s on my screen|open .* and|control my|workflow|file|folder)\\b").containsMatchIn(low)
-    val wantsHydrogen = prompt.length > 240 || Regex("\\b(code|debug|refactor|kotlin|python|typescript|sql|algorithm|compare|analyze|strategy|plan|explain in detail|write a script|math|prove)\\b").containsMatchIn(low)
-
-    return when {
-      wantsCarbon -> "Carbon" to listOf("gemini-4-carbon", "gemini-4-neon", "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
-      wantsNeon -> "Neon" to listOf("gemini-4-neon", "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
-      wantsHydrogen -> "Hydrogen" to listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
-      isCasualChitChat -> "Flash-Lite" to listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
+    val classified = IntentClassifier.classify(prompt, intelligencePreset)
+    return when (classified.intent) {
+      ClassifiedIntent.DEEP -> "Carbon" to listOf("gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
+      ClassifiedIntent.DESKTOP, ClassifiedIntent.VISION -> "Neon" to listOf("gemini-4-neon", "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
+      ClassifiedIntent.BALANCED -> "Hydrogen" to listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite").distinct()
+      ClassifiedIntent.FAST -> "Flash-Lite" to listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
       else -> "Flash" to listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
     }
   }
@@ -851,10 +895,15 @@ class AiProviderRouter(
     systemPrompt: String,
     prompt: String,
     history: List<ChatMessage>,
+    forceFaster: Boolean,
+    onSlowModelStarted: (String) -> Unit,
     onStreamText: (String, String) -> Unit
   ): AiTurnResult = withContext(Dispatchers.IO) {
     val t0 = System.currentTimeMillis()
-    val (tier, candidates) = selectGeminiTierAndModels(prompt, cfg.geminiModel)
+    val (tier, candidates) = selectGeminiTierAndModels(prompt, cfg.geminiModel, cfg.intelligencePreset, forceFaster)
+    if (!forceFaster && tier in setOf("Carbon", "Hydrogen", "Neon")) {
+      onSlowModelStarted("Gemini $tier")
+    }
 
     val contents = JSONArray()
     for (m in history.takeLast(6)) {
@@ -1020,9 +1069,13 @@ class AiProviderRouter(
     systemPrompt: String,
     prompt: String,
     history: List<ChatMessage>,
+    onSlowModelStarted: (String) -> Unit,
     onStreamText: (String, String) -> Unit
   ): AiTurnResult = withContext(Dispatchers.IO) {
     val t0 = System.currentTimeMillis()
+    if (role in setOf("Smart", "Balanced", "Desktop")) {
+      onSlowModelStarted("OpenRouter $role")
+    }
     val cleanUrl = cfg.openRouterBaseUrl.trim().trimEnd('/').ifBlank { "https://openrouter.ai/api/v1" }
     val messages = JSONArray().put(JSONObject().put("role", "system").put("content", systemPrompt))
     for (m in history.takeLast(6)) {
@@ -1195,7 +1248,41 @@ class AiProviderRouter(
           val hasImageOut = modality.contains("->image") || outputMods.contains("image") ||
             idLower.contains("flux") || idLower.contains("dall-e") || idLower.contains("imagen") ||
             idLower.contains("image-preview") || idLower.contains("gpt-image")
-          out.add(ExternalModelChoice(id = id, name = name, supportsVision = hasVision, supportsImage = hasImageOut))
+          val supParams = obj.optJSONArray("supported_parameters")?.toString().orEmpty().lowercase()
+          val hasTools = supParams.contains("tools") ||
+            idLower.contains("claude") || idLower.contains("gpt-4") || idLower.contains("gpt-5") ||
+            idLower.contains("gemini") || idLower.contains("qwen") || idLower.contains("deepseek")
+          val hasThink = supParams.contains("reasoning") ||
+            Regex("(o1|o3|o4|r1|thinking|reasoner|carbon|sonnet-4|opus)").containsMatchIn(idLower)
+          val pricing = obj.optJSONObject("pricing")
+          val promptPrice = pricing?.optString("prompt", "")?.toDoubleOrNull()
+          val isFree = idLower.endsWith(":free") || idLower == "openrouter/free" || (promptPrice != null && promptPrice == 0.0)
+          val priceTag = when {
+            isFree -> "Free"
+            promptPrice != null -> String.format(java.util.Locale.US, "\$%.2f/M", promptPrice * 1_000_000.0)
+            else -> ""
+          }
+          val caps = buildList {
+            add("Stream")
+            if (hasTools) add("Tools")
+            if (hasVision) add("Vision")
+            if (hasThink) add("Think")
+            if (hasImageOut) add("Image")
+          }.joinToString(" • ")
+          val badge = if (priceTag.isNotBlank()) "[$priceTag] $caps" else caps
+          out.add(
+            ExternalModelChoice(
+              id = id,
+              name = name,
+              supportsVision = hasVision,
+              supportsImage = hasImageOut,
+              supportsTools = hasTools,
+              supportsThinking = hasThink,
+              supportsStreaming = true,
+              isFree = isFree,
+              badgeLabel = badge
+            )
+          )
         }
         Triple(true, out.distinctBy { it.id }, "Loaded ${out.size} live models from provider.")
       }

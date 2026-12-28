@@ -765,6 +765,7 @@ export class CompanionBridgeServer extends EventEmitter {
       externalProvider: s.externalProvider,
       externalBaseUrl: s.externalBaseUrl,
       externalFastModel: s.externalFastModel,
+      externalBalancedModel: s.externalBalancedModel || '',
       externalModel: s.externalModel,
       externalDesktopModel: s.externalDesktopModel || '',
       externalVisionModel: s.externalVisionModel || '',
@@ -818,6 +819,7 @@ export class CompanionBridgeServer extends EventEmitter {
     externalProvider: string;
     externalBaseUrl: string;
     externalFastModel: string;
+    externalBalancedModel: string;
     externalModel: string;
     externalDesktopModel: string;
     externalVisionModel: string;
@@ -831,6 +833,7 @@ export class CompanionBridgeServer extends EventEmitter {
       externalProvider: s.externalProvider || 'none',
       externalBaseUrl: s.externalBaseUrl || 'https://openrouter.ai/api/v1',
       externalFastModel: s.externalFastModel || 'openrouter/free',
+      externalBalancedModel: s.externalBalancedModel || '',
       externalModel: s.externalModel || 'anthropic/claude-sonnet-4',
       externalDesktopModel: s.externalDesktopModel || '',
       externalVisionModel: s.externalVisionModel || '',
@@ -1770,12 +1773,14 @@ export class CompanionBridgeServer extends EventEmitter {
       const routed = selectExternalModelForPrompt({
         prompt,
         fastModel: s.externalFastModel,
+        balancedModel: s.externalBalancedModel,
         smartModel: s.externalModel,
         desktopModel: s.externalDesktopModel,
         visionModel: s.externalVisionModel,
         searchModel: s.externalSearchModel,
         imageModel: s.externalImageModel,
         autoRoute: s.externalAutoRoute !== false,
+        intelligencePreset: s.intelligencePreset,
         includeScreen: Boolean(req.imageBase64),
       });
       const reply = await queryExternalMainAgent({

@@ -356,56 +356,300 @@ $result
   }
 }
 
+export type SpotifyMcpRunner = (query: string) => Promise<{ ok: boolean; message: string } | null>;
+let spotifyMcpRunner: SpotifyMcpRunner | null = null;
+
+export function setSpotifyMcpRunner(runner: SpotifyMcpRunner | null): void {
+  spotifyMcpRunner = runner;
+}
+
+export function findNativeSpotifyCli(): string | null {
+  if (process.platform !== 'win32') return null;
+  const candidates = [
+    path.join(process.env.APPDATA || '', 'Spotify', 'spotify_cli.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Spotify', 'spotify_cli.exe'),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+export interface SpotifyCliSearchResult {
+  uri: string;
+  label: string;
+  kind: 'artist' | 'track' | 'album' | 'playlist';
+}
+
+export function pickBestSpotifyCliSearchUri(
+  query: string,
+  data: {
+    artists?: Array<{ uri?: string; name?: string }>;
+    tracks?: Array<{ uri?: string; name?: string; artists?: string[] }>;
+    albums?: Array<{ uri?: string; name?: string; artists?: string[] }>;
+    playlists?: Array<{ uri?: string; name?: string }>;
+    categories_order?: string[];
+  }
+): SpotifyCliSearchResult | null {
+  const cleanLow = query.trim().toLowerCase();
+  const artists = Array.isArray(data?.artists) ? data.artists : [];
+  const tracks = Array.isArray(data?.tracks) ? data.tracks : [];
+  const albums = Array.isArray(data?.albums) ? data.albums : [];
+  const playlists = Array.isArray(data?.playlists) ? data.playlists : [];
+
+  // 1. Exact artist name match wins immediately (e.g. "Ott", "Audioslave", "Nickelback")
+  const exactArtist = artists.find((a) => a?.uri && String(a.name || '').trim().toLowerCase() === cleanLow);
+  if (exactArtist?.uri) {
+    return { uri: exactArtist.uri, label: exactArtist.name || query, kind: 'artist' };
+  }
+
+  // 2. Exact track title match (e.g. "Last Resort", "Bohemian Rhapsody")
+  const exactTrack = tracks.find((t) => t?.uri && String(t.name || '').trim().toLowerCase() === cleanLow);
+  if (exactTrack?.uri) {
+    const by = exactTrack.artists?.[0] ? ` by ${exactTrack.artists[0]}` : '';
+    return { uri: exactTrack.uri, label: `${exactTrack.name}${by}`, kind: 'track' };
+  }
+
+  // 3. Respect Spotify's own top category ranking (artists / tracks / albums / playlists)
+  const order = Array.isArray(data?.categories_order) && data.categories_order.length
+    ? data.categories_order
+    : ['artists', 'tracks', 'albums', 'playlists'];
+
+  for (const cat of order) {
+    if (cat === 'artists' && artists[0]?.uri) {
+      return { uri: artists[0].uri, label: artists[0].name || query, kind: 'artist' };
+    }
+    if (cat === 'tracks' && tracks[0]?.uri) {
+      const by = tracks[0].artists?.[0] ? ` by ${tracks[0].artists[0]}` : '';
+      return { uri: tracks[0].uri, label: `${tracks[0].name || query}${by}`, kind: 'track' };
+    }
+    if (cat === 'albums' && albums[0]?.uri) {
+      return { uri: albums[0].uri, label: albums[0].name || query, kind: 'album' };
+    }
+    if (cat === 'playlists' && playlists[0]?.uri) {
+      return { uri: playlists[0].uri, label: playlists[0].name || query, kind: 'playlist' };
+    }
+  }
+  return null;
+}
+
+export function matchSpotifyConnectDevice(
+  requestedDevice: string,
+  devices: Array<{ device_id?: string; name?: string; device_type?: string; is_self?: boolean; is_active?: boolean }>
+): { device_id: string; name: string } | null {
+  const reqLow = requestedDevice.trim().toLowerCase();
+  if (!reqLow) return null;
+  if (reqLow === 'smartphone' || reqLow === 'phone' || reqLow === 'android' || reqLow === 'mobile') {
+    const phone = devices.find(
+      (d) => d.device_id && String(d.device_type || '').toLowerCase() === 'smartphone'
+    );
+    return phone?.device_id ? { device_id: phone.device_id, name: phone.name || 'Phone' } : null;
+  }
+  const exact = devices.find((d) => d.device_id && String(d.name || '').toLowerCase() === reqLow);
+  if (exact?.device_id) return { device_id: exact.device_id, name: exact.name || requestedDevice };
+  const partial = devices.find((d) => d.device_id && String(d.name || '').toLowerCase().includes(reqLow));
+  if (partial?.device_id) return { device_id: partial.device_id, name: partial.name || requestedDevice };
+  return null;
+}
+
+async function playViaNativeSpotifyCli(rawQuery: string): Promise<{ ok: boolean; message: string } | null> {
+  const cliPath = findNativeSpotifyCli();
+  if (!cliPath) return null;
+
+  // Support optional Spotify Connect target: "play Ott on Kitchen Alexa", "play Ott on smartphone"
+  let query = rawQuery.trim();
+  let requestedDevice = '';
+  const devMatch = query.match(/^(.+?)\s+on\s+(?:my\s+|the\s+)?(.{2,40})$/i);
+  if (devMatch && !/^(spotify|youtube|youtube music|apple music|amazon music)$/i.test(devMatch[2].trim())) {
+    query = devMatch[1].trim();
+    requestedDevice = devMatch[2].trim();
+  }
+
+  const runCli = async (args: string[], timeout = 6500): Promise<string> => {
+    const { stdout } = await execFileAsync(cliPath, args, { windowsHide: true, timeout });
+    return String(stdout || '').trim();
+  };
+
+  // Ensure Spotify desktop daemon is alive so spotify_cli can communicate with it
+  const running = await isSpotifyRunning();
+  if (!running) {
+    const spExe = path.join(path.dirname(cliPath), 'Spotify.exe');
+    if (fs.existsSync(spExe)) {
+      spawn('explorer.exe', [spExe], { windowsHide: true, stdio: 'ignore', detached: true }).unref();
+      await new Promise((r) => setTimeout(r, 2600));
+    }
+  }
+
+  try {
+    // 1. Resolve target Spotify Connect device (named speaker / smartphone OR active device OR local PC is_self)
+    let deviceArg: string[] = [];
+    let deviceLabel = '';
+    const isPhoneTarget = /^(smartphone|phone|android|mobile)$/i.test(requestedDevice);
+    try {
+      const devJson = JSON.parse(await runCli(['devices', 'list', '--format', 'json'], 4500)) as {
+        active_device_id?: string;
+        devices?: Array<{ device_id?: string; name?: string; device_type?: string; is_self?: boolean; is_active?: boolean }>;
+      };
+      const devices = Array.isArray(devJson.devices) ? devJson.devices : [];
+      if (requestedDevice) {
+        const found = matchSpotifyConnectDevice(requestedDevice, devices);
+        if (found) {
+          deviceArg = ['--device', found.device_id];
+          deviceLabel = ` on ${found.name}`;
+        } else if (isPhoneTarget) {
+          // Strict guard: never accidentally blast audio on PC speakers when Android asked for smartphone playback!
+          return { ok: false, message: 'No awake smartphone found in Spotify Connect devices.' };
+        }
+      } else if (!devJson.active_device_id) {
+        const selfDev = devices.find((d) => d.is_self && d.device_id) || devices[0];
+        if (selfDev?.device_id) {
+          deviceArg = ['--device', selfDev.device_id];
+          deviceLabel = selfDev.name ? ` (${selfDev.name})` : '';
+        }
+      }
+    } catch {
+      if (isPhoneTarget) {
+        return { ok: false, message: 'Could not query Spotify Connect devices.' };
+      }
+    }
+
+    // 2. Resolve exact Spotify URI via official Spotify catalog search
+    const isLikedSongs = /^(?:my\s+)?liked\s+songs?$/i.test(query);
+    let targetUri = '';
+    let resolvedLabel = query;
+    if (isLikedSongs) {
+      targetUri = 'spotify:collection:tracks';
+      resolvedLabel = 'Liked Songs';
+    } else {
+      const searchRaw = await runCli(['search', query, '--limit', '5', '--format', 'json'], 6000);
+      const searchData = JSON.parse(searchRaw || '{}');
+      const picked = pickBestSpotifyCliSearchUri(query, searchData);
+      if (!picked?.uri) return null;
+      targetUri = picked.uri;
+      resolvedLabel = picked.label;
+    }
+
+    // 3. Start playback natively via Spotify CLI!
+    await runCli(['play', targetUri, ...deviceArg], 6500);
+    return {
+      ok: true,
+      message: `Playing "${resolvedLabel}" on Spotify${deviceLabel}!`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Picks the best Spotify Artist/Track URI from Wikidata wbsearchentities + wbgetentities,
+ * strongly preferring exact label matches (so "ott" picks Ott, NOT Ott Lepland!) and music descriptions.
+ */
+export function pickBestWikidataSpotifyUri(
+  query: string,
+  searchItems: Array<{ id?: string; label?: string; description?: string }>,
+  entities: Record<
+    string,
+    {
+      claims?: {
+        P1902?: Array<{ mainsnak?: { datavalue?: { value?: string } } }>;
+        P2207?: Array<{ mainsnak?: { datavalue?: { value?: string } } }>;
+      };
+    }
+  >
+): { uri: string; resolvedName?: string } {
+  const cleanLow = query.trim().toLowerCase();
+  const candidates: Array<{ uri: string; name?: string; score: number }> = [];
+
+  for (const item of searchItems || []) {
+    const id = item?.id;
+    if (!id) continue;
+    const claims = entities?.[id]?.claims;
+    const trackId = claims?.P2207?.[0]?.mainsnak?.datavalue?.value;
+    const artistId = claims?.P1902?.[0]?.mainsnak?.datavalue?.value;
+    if (!trackId && !artistId) continue;
+
+    const label = String(item.label || '').trim();
+    const labelLow = label.toLowerCase();
+    const descLow = String(item.description || '').toLowerCase();
+    let score = 0;
+
+    if (labelLow === cleanLow) score += 20;
+    else if (labelLow.startsWith(`${cleanLow} `)) score += 4;
+    else if (labelLow.includes(cleanLow)) score += 2;
+
+    if (/\b(musician|band|electronic|producer|dj|singer|rapper|composer|record producer|music group|song|track|single)\b/i.test(descLow)) {
+      score += 6;
+    }
+    if (artistId && !/\b(song|track|album)\b/i.test(cleanLow)) score += 3;
+    if (trackId && /\b(song|track)\b/i.test(cleanLow)) score += 5;
+
+    candidates.push({
+      uri: trackId && !artistId ? `spotify:track:${trackId}` : artistId ? `spotify:artist:${artistId}` : `spotify:track:${trackId}`,
+      name: label || undefined,
+      score,
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const top = candidates[0];
+  return top ? { uri: top.uri, resolvedName: top.name } : { uri: '' };
+}
+
 /**
  * Fast (<1.5s, $0) multi-platform music launcher:
  * Supports youtube, youtube_music, spotify, apple_music, amazon_music.
  */
 async function resolveSpotifyUri(query: string): Promise<{ uri: string; resolvedName?: string }> {
   const cleanQ = query.trim();
-  // 1. Try Wikidata P1902 (Spotify Artist ID) / P2207 (Spotify Track ID) — fast (<250ms), $0, no API key!
-  const lookupWikidata = async (term: string): Promise<string> => {
+  const lookupWikidata = async (term: string): Promise<{ uri: string; resolvedName?: string }> => {
     try {
       const sRes = await fetch(
         `https://www.wikidata.org/w/api.php?action=wbsearchentities&language=en&format=json&limit=15&search=${encodeURIComponent(term)}`,
-        { headers: { 'User-Agent': 'MrHandy/0.7' }, signal: AbortSignal.timeout(3000) }
+        { headers: { 'User-Agent': 'MrHandy/0.9' }, signal: AbortSignal.timeout(2600) }
       );
-      if (!sRes.ok) return '';
-      const sData = (await sRes.json()) as { search?: Array<{ id?: string }> };
-      const ids = (sData.search || []).map((x) => x.id).filter(Boolean) as string[];
-      if (!ids.length) return '';
+      if (!sRes.ok) return { uri: '' };
+      const sData = (await sRes.json()) as {
+        search?: Array<{ id?: string; label?: string; description?: string }>;
+      };
+      const items = (sData.search || []).filter((x) => Boolean(x?.id));
+      if (!items.length) return { uri: '' };
+      const ids = items.map((x) => x.id as string);
       const eRes = await fetch(
         `https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=claims&ids=${ids.join('|')}`,
-        { headers: { 'User-Agent': 'MrHandy/0.7' }, signal: AbortSignal.timeout(3000) }
+        { headers: { 'User-Agent': 'MrHandy/0.9' }, signal: AbortSignal.timeout(2600) }
       );
-      if (!eRes.ok) return '';
+      if (!eRes.ok) return { uri: '' };
       const eData = (await eRes.json()) as {
         entities?: Record<
           string,
           { claims?: { P1902?: Array<{ mainsnak?: { datavalue?: { value?: string } } }>; P2207?: Array<{ mainsnak?: { datavalue?: { value?: string } } }> } }
         >;
       };
-      for (const id of ids) {
-        const claims = eData.entities?.[id]?.claims;
-        const trackId = claims?.P2207?.[0]?.mainsnak?.datavalue?.value;
-        if (trackId) return `spotify:track:${trackId}`;
-        const artistId = claims?.P1902?.[0]?.mainsnak?.datavalue?.value;
-        if (artistId) return `spotify:artist:${artistId}`;
-      }
+      return pickBestWikidataSpotifyUri(cleanQ, items, eData.entities || {});
     } catch {
-      // fall through
+      return { uri: '' };
     }
-    return '';
   };
 
-  let uri = await lookupWikidata(cleanQ);
-  let resolvedName: string | undefined;
+  let hit = await lookupWikidata(cleanQ);
+  if (!hit.uri || (hit.resolvedName && hit.resolvedName.toLowerCase() !== cleanQ.toLowerCase())) {
+    const musHit = await lookupWikidata(`${cleanQ} musician`);
+    if (musHit.uri && musHit.resolvedName?.toLowerCase() === cleanQ.toLowerCase()) {
+      hit = musHit;
+    } else if (!hit.uri && musHit.uri) {
+      hit = musHit;
+    }
+  }
+  if (!hit.uri) {
+    hit = await lookupWikidata(`${cleanQ} band`);
+  }
 
-  // 2. If direct query missed (e.g. short name or song name), normalize artist via iTunes Search API (<150ms) and retry Wikidata!
-  if (!uri) {
+  // Fallback: normalize artist via iTunes Search API (<150ms) and retry Wikidata!
+  if (!hit.uri) {
     try {
       const itRes = await fetch(
         `https://itunes.apple.com/search?media=music&entity=song&limit=1&term=${encodeURIComponent(cleanQ)}`,
-        { signal: AbortSignal.timeout(2500) }
+        { signal: AbortSignal.timeout(2200) }
       );
       if (itRes.ok) {
         const itData = (await itRes.json()) as {
@@ -413,9 +657,8 @@ async function resolveSpotifyUri(query: string): Promise<{ uri: string; resolved
         };
         const top = itData.results?.[0];
         if (top?.artistName) {
-          resolvedName = top.artistName;
-          uri = await lookupWikidata(`${top.artistName} musician`);
-          if (!uri) uri = await lookupWikidata(top.artistName);
+          hit = await lookupWikidata(`${top.artistName} musician`);
+          if (!hit.uri) hit = await lookupWikidata(top.artistName);
         }
       }
     } catch {
@@ -423,7 +666,7 @@ async function resolveSpotifyUri(query: string): Promise<{ uri: string; resolved
     }
   }
 
-  return { uri: uri || `spotify:search:${encodeURIComponent(cleanQ)}`, resolvedName };
+  return { uri: hit.uri || `spotify:search:${encodeURIComponent(cleanQ)}`, resolvedName: hit.resolvedName };
 }
 
 /**
@@ -483,10 +726,13 @@ for ($try = 0; $try -lt 14; $try++) {
     foreach ($b in $btns) {
       $name = $b.Current.Name
       if (-not $name) { continue }
-      if ($name -match 'Play Queue|Playing View|Play on|Player|Playlist|Previous|Next') { continue }
+      if ($name -match 'Play Queue|Playing View|Play on|Player|Playlist|Previous|Next|Now Playing') { continue }
       $rect = $b.Current.BoundingRectangle
-      if ([double]::IsInfinity($rect.Left) -or $rect.Width -lt 24 -or $rect.Height -lt 24) { continue }
-      if ($rect.Top -le ($winRect.Top + 60) -or $rect.Bottom -ge ($winRect.Bottom - 85)) { continue }
+      if ([double]::IsInfinity($rect.Left) -or $rect.Width -lt 28 -or $rect.Height -lt 28) { continue }
+      # Strictly exclude the top title bar AND the bottom ~175px mini-player bar (100%-150% DPI safe)
+      # so we NEVER click a paused track in the bottom bar (e.g. Papa Roach)!
+      $maxMainY = [Math]::Min($winRect.Bottom - 175, $winRect.Top + ($winRect.Height * 0.72))
+      if ($rect.Top -le ($winRect.Top + 70) -or $rect.Bottom -ge $maxMainY) { continue }
       if ($hint -and $name -match ('^Pause\\s+.*' + [regex]::Escape($hint))) {
         Write-Output ("PLAY_CLICKED:ALREADY_PLAYING:" + $name)
         exit 0
@@ -595,15 +841,33 @@ async function playMusicFast(rawValue: string): Promise<{ ok: boolean; message: 
   }
 
   if (service === 'spotify') {
+    // Priority 1: Spotify Web API MCP whenever connected
+    if (spotifyMcpRunner) {
+      try {
+        const mcpHit = await spotifyMcpRunner(query);
+        if (mcpHit?.ok) return mcpHit;
+      } catch {
+        // fall through to native Spotify CLI
+      }
+    }
+
+    // Priority 2: Official built-in Windows Spotify CLI (%APPDATA%\Spotify\spotify_cli.exe)
+    // Zero tokens, instant exact artist/track search + direct playback + Spotify Connect speakers!
+    const nativeHit = await playViaNativeSpotifyCli(query);
+    if (nativeHit) {
+      if (nativeHit.ok || /\bsmartphone\b/i.test(query)) {
+        return nativeHit;
+      }
+    }
+
     const isLikedSongs = /^(?:my\s+)?liked\s+songs?$/i.test(query);
     const [{ uri: targetUri }, running] = await Promise.all([
       isLikedSongs ? Promise.resolve({ uri: 'spotify:collection:tracks' }) : resolveSpotifyUri(query),
       isSpotifyRunning(),
     ]);
 
-    // Launch/navigate cleanly via the Windows spotify: protocol handler (never pass Chromium flags to Spotify.exe,
-    // which causes Spotify's launcher to exit before rendering!).
-    await shell.openExternal(targetUri);
+    // Launch/navigate detached via explorer.exe so Spotify stays open cleanly
+    spawn('explorer.exe', [targetUri], { windowsHide: true, stdio: 'ignore', detached: true }).unref();
     await new Promise((r) => setTimeout(r, running ? 1400 : 3800));
     const started = await clickSpotifyPlayButton(isLikedSongs ? 'Liked Songs' : query);
 
