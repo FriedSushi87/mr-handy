@@ -1329,7 +1329,13 @@ export class CompanionBridgeServer extends EventEmitter {
           return;
         }
         const gemKey = this.settingsStore.getGeminiApiKey();
-        const resWeb = await searchLiveWeb({ apiKey: gemKey || '', query });
+        const prof = this.memoryStore.getProfile();
+        const resWeb = await searchLiveWeb({
+          apiKey: gemKey || '',
+          query,
+          units: prof.units,
+          defaultLocation: prof.location,
+        });
         sendJson(res, 200, {
           ok: true,
           answer: resWeb.answer,
@@ -1437,7 +1443,13 @@ export class CompanionBridgeServer extends EventEmitter {
         }
         case 'pc_web_search': {
           const gemKey = this.settingsStore.getGeminiApiKey();
-          const resWeb = await searchLiveWeb({ apiKey: gemKey || '', query: String(args.query || '') });
+          const prof = this.memoryStore.getProfile();
+          const resWeb = await searchLiveWeb({
+            apiKey: gemKey || '',
+            query: String(args.query || ''),
+            units: prof.units,
+            defaultLocation: prof.location,
+          });
           return { ok: true, answer: resWeb.answer, sources: resWeb.sources };
         }
         default:

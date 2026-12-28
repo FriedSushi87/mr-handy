@@ -4180,6 +4180,8 @@
     if (inputLmFastModel) inputLmFastModel.value = settings.lmStudioFastModel || '';
     inputLmModel.value = settings.lmStudioModel;
     selectAgApproval.value = settings.antigravityApproval;
+    const selectAgEscalate = document.getElementById('select-ag-escalate');
+    if (selectAgEscalate) selectAgEscalate.value = settings.autoEscalateAntigravity || 'ask';
     inputGeminiKey.value = '';
     inputGeminiKey.placeholder = settings.hasGeminiApiKey
       ? `Saved (${settings.geminiApiKeyMasked}) — paste new key to replace`
@@ -4366,7 +4368,9 @@
         await refreshMcpServersUi(true);
       }
       if (res.agentStarted) {
-        await setView('panel');
+        // Collapse straight to the compact floating orb so Mr. Handy's expanded window never blocks the target app!
+        await setView('orb');
+        showStatus(`Guided setup running for ${res.preset?.name || 'MCP'}…`, 5000);
       }
       if (mcpFeedback) {
         mcpFeedback.className = 'feedback-line ok';
@@ -5146,6 +5150,7 @@
       offlineTtsEngine: selectOfflineTtsEngine ? selectOfflineTtsEngine.value : 'auto',
       autoSpeakTypedReplies: checkAutoSpeakTyped ? checkAutoSpeakTyped.checked : true,
       antigravityApproval: selectAgApproval.value,
+      autoEscalateAntigravity: document.getElementById('select-ag-escalate')?.value || 'ask',
     };
     if (inputGeminiKey.value.trim()) {
       patch.geminiApiKey = inputGeminiKey.value.trim();

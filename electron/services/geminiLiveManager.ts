@@ -380,6 +380,50 @@ const TOOL_DECLARATIONS = [
     },
   },
   {
+    name: 'search_memory',
+    description:
+      'Searches Mr. Handy archival & long-term SQLite FTS5 memory (past project notes, hardware setups, troubleshooting history, superseded facts) on demand without bloating the active prompt.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'Keywords or topic to look up in archival memory (e.g. "Spotify", "bike", "Android build", "API setup")',
+        },
+        includeSuperseded: {
+          type: 'BOOLEAN',
+          description: 'Set true if the user explicitly asks about old/previous setups that were later changed.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'dispatch_antigravity_mission',
+    description:
+      'AUTOMATICALLY escalates heavy multi-file software engineering, building an app/feature/website, running build+test+fix loops, or coordinating multi-angle deep research missions to the Antigravity Orchestrator (agy CLI / SDK / background builder crew) WITHOUT requiring the user to say "Antigravity". Runs non-blocking in the background so you can keep chatting with the user and announce when finished. Do NOT use for quick 1-step questions, weather, music, or simple UI clicks.',
+    behavior: 'NON_BLOCKING',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: {
+          type: 'STRING',
+          description: 'Short mission title (3-6 words, e.g. "Build Dashboard Tracker")',
+        },
+        mission: {
+          type: 'STRING',
+          description: 'Full detailed specification of what to research, build, modify, and verify.',
+        },
+        workspaceDir: {
+          type: 'STRING',
+          description: 'Optional local folder path if the user named a repo or project directory.',
+        },
+      },
+      required: ['title', 'mission'],
+    },
+  },
+  {
     name: 'show_recipe',
     description:
       'Displays a clean, copyable recipe pop-up card. Keep your spoken response to 1 brief sentence.',
@@ -698,6 +742,59 @@ function sanitizeTranscriptText(raw: string): string {
     .replace(/\s{2,}/g, ' ');
 }
 
+/**
+ * Recursively converts any MCP JSON Schema node into a strict Gemini Live FunctionDeclaration schema.
+ * Guarantees ARRAY always includes `items`, normalizes union types like ["string","null"], and
+ * omits unsupported JSON Schema keywords so Gemini Live setup never rejects with code 1007.
+ */
+export function sanitizeGeminiMcpSchema(node: unknown, depth = 0): Record<string, unknown> {
+  if (!node || typeof node !== 'object' || depth > 5) {
+    return { type: 'STRING' };
+  }
+  const obj = node as Record<string, unknown>;
+  let rawType: string = 'string';
+  if (typeof obj.type === 'string') {
+    rawType = obj.type;
+  } else if (Array.isArray(obj.type)) {
+    const firstNonNull = obj.type.find((t) => typeof t === 'string' && t.toLowerCase() !== 'null');
+    if (typeof firstNonNull === 'string') rawType = firstNonNull;
+  } else if (obj.properties && typeof obj.properties === 'object') {
+    rawType = 'object';
+  } else if (obj.items) {
+    rawType = 'array';
+  }
+
+  const norm = rawType.toUpperCase();
+  const validTypes = new Set(['STRING', 'NUMBER', 'INTEGER', 'BOOLEAN', 'ARRAY', 'OBJECT']);
+  const type = validTypes.has(norm) ? norm : 'STRING';
+
+  const out: Record<string, unknown> = { type };
+  if (typeof obj.description === 'string' && obj.description.trim()) {
+    out.description = obj.description.trim().slice(0, 200);
+  }
+  if (Array.isArray(obj.enum) && type === 'STRING') {
+    const enumStrs = obj.enum.filter((e): e is string => typeof e === 'string').slice(0, 20);
+    if (enumStrs.length) out.enum = enumStrs;
+  }
+  if (type === 'ARRAY') {
+    out.items = obj.items ? sanitizeGeminiMcpSchema(obj.items, depth + 1) : { type: 'STRING' };
+  } else if (type === 'OBJECT') {
+    const rawProps = (obj.properties as Record<string, unknown>) || {};
+    const cleanProps: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawProps).slice(0, 24)) {
+      cleanProps[k] = sanitizeGeminiMcpSchema(v, depth + 1);
+    }
+    if (Object.keys(cleanProps).length > 0) {
+      out.properties = cleanProps;
+    }
+    if (Array.isArray(obj.required)) {
+      const req = obj.required.filter((r): r is string => typeof r === 'string' && r in cleanProps);
+      if (req.length) out.required = req;
+    }
+  }
+  return out;
+}
+
 export class GeminiLiveManager extends EventEmitter {
   private session: LiveSessionLike | null = null;
   private connected = false;
@@ -904,25 +1001,20 @@ export class GeminiLiveManager extends EventEmitter {
                   },
                 ]
               : []),
-            ...this.mcpHub.listTools().slice(0, 16).map((t) => ({
-              name: t.qualifiedName,
-              description: t.description,
-              behavior: 'NON_BLOCKING',
-              parameters: {
-                type: 'OBJECT',
-                properties: Object.fromEntries(
-                  Object.entries((t.inputSchema?.properties as Record<string, Record<string, unknown>>) || {}).map(
-                    ([k, v]) => [
-                      k,
-                      {
-                        type: String(v?.type || 'string').toUpperCase(),
-                        description: typeof v?.description === 'string' ? v.description.slice(0, 200) : undefined,
-                      },
-                    ]
-                  )
-                ),
-              },
-            })),
+            ...this.mcpHub.listTools().slice(0, 16).map((t) => {
+              const sanitized = sanitizeGeminiMcpSchema({
+                type: 'object',
+                properties: (t.inputSchema?.properties as Record<string, unknown>) || {},
+                required: Array.isArray(t.inputSchema?.required) ? t.inputSchema.required : undefined,
+              });
+              if (!sanitized.properties) sanitized.properties = {};
+              return {
+                name: t.qualifiedName,
+                description: (t.description || t.name).slice(0, 260),
+                behavior: 'NON_BLOCKING',
+                parameters: sanitized,
+              };
+            }),
           ],
         },
       ],
@@ -1536,10 +1628,12 @@ export class GeminiLiveManager extends EventEmitter {
         this.emit('state', 'searching' as OrbState);
         this.emit('status', `Searching web: ${query}`);
 
+        const prof = this.memoryStore.getProfile();
         const searchRes = await searchLiveWeb({
           apiKey,
           query,
-          units: this.memoryStore.getProfile().units,
+          units: prof.units,
+          defaultLocation: prof.location,
         });
         this.emit('metric', { type: 'search', amount: 1 });
 
@@ -1550,11 +1644,18 @@ export class GeminiLiveManager extends EventEmitter {
           links: searchRes.sources,
         });
 
+        const isWeatherAns = searchRes.modelUsed.includes('Instant Weather');
         resultPayload = {
           ok: true,
           query,
           answer: searchRes.answer,
           sources: searchRes.sources,
+          ...(isWeatherAns
+            ? {
+                spokenSummaryGuidance:
+                  'Full 7-day + hourly forecast is already shown in chat. Speak a crisp, outdoor-helpful summary (temp range, sky conditions, wind, and rain chance/timing for the requested day — great for biking/kayaking) without reading every single row aloud.',
+              }
+            : {}),
         };
       } else if (name === 'ask_local_qwen') {
         this.startKeepalive();
@@ -1918,6 +2019,100 @@ export class GeminiLiveManager extends EventEmitter {
           title: card.title,
           boardName: activeBoard?.name || 'Default Board',
         };
+      } else if (name === 'search_memory') {
+        const q = String(args.query || '').trim();
+        const includeSuperseded = Boolean(args.includeSuperseded);
+        const hits = this.memoryStore.searchArchival(q, { includeSuperseded, limit: 8 });
+        resultPayload = {
+          ok: true,
+          query: q,
+          count: hits.length,
+          matches: hits.map((m) => ({
+            title: m.title,
+            category: m.category,
+            details: m.details,
+            tier: m.tier || 'core',
+            active: !m.invalidAt,
+            validSince: m.validAt ? new Date(m.validAt).toISOString().slice(0, 10) : undefined,
+          })),
+        };
+      } else if (name === 'dispatch_antigravity_mission') {
+        const title = String(args.title || 'Antigravity Mission').trim().slice(0, 70);
+        const mission = String(args.mission || '').trim();
+        const workspaceDir = typeof args.workspaceDir === 'string' ? args.workspaceDir.trim() : undefined;
+        const escalationMode = settings.autoEscalateAntigravity || 'ask';
+
+        if (escalationMode === 'manual') {
+          resultPayload = {
+            ok: false,
+            note: 'Auto-escalation to Antigravity is set to Manual Only in Settings. Ask the user if they want to run it as a background agent or enable Auto-Escalate.',
+          };
+        } else {
+          const decision =
+            escalationMode === 'auto'
+              ? 'approve'
+              : await this.requestUserApproval(`Antigravity Mission: ${title}\n${mission.slice(0, 220)}`, 'advanced');
+          if (decision === 'cancel') {
+            this.emit('chat', {
+              role: 'system',
+              text: `Cancelled Antigravity mission: ${title}`,
+              source: 'Antigravity Mission',
+            });
+            resultPayload = { ok: false, cancelledByUser: true };
+          } else {
+            this.emit('chat', {
+              role: 'system',
+              text: `🚀 Dispatched Antigravity Mission "${title}" in the background — you can keep talking while it runs!`,
+              source: 'Antigravity Mission',
+            });
+            // Run completely non-blocking in the background so voice stays 100% responsive!
+            void (async () => {
+              try {
+                const agyRes = await handoffToAntigravity({
+                  task: mission,
+                  complexity: 'advanced',
+                  command: settings.antigravityCommand || 'agy',
+                  workspaceDir,
+                  apiKey,
+                });
+                if (agyRes.status === 'completed') {
+                  this.emit('chat', {
+                    role: 'assistant',
+                    text: agyRes.summary,
+                    source: `Antigravity Mission (${agyRes.tierUsed})`,
+                  });
+                  this.emit('task-completed-offline', {
+                    summary: `Mission "${title}" finished: ${agyRes.summary.slice(0, 180)}`,
+                  });
+                } else {
+                  // No local agy CLI / SDK found -> seamlessly execute via Mr. Handy's persistent Background Builder!
+                  const rec = this.agentManager.create({
+                    title,
+                    prompt: mission,
+                    kind: 'builder',
+                  });
+                  this.emit('chat', {
+                    role: 'system',
+                    text: `Spawned persistent Background Builder "${rec.title}" (tip: install agy CLI or google-antigravity SDK for full multi-file repo editing).`,
+                    source: 'Antigravity Mission',
+                  });
+                }
+              } catch (err) {
+                this.emit('chat', {
+                  role: 'system',
+                  text: `Mission "${title}" error: ${String((err as Error)?.message || err)}`,
+                  source: 'Antigravity Mission',
+                });
+              }
+            })();
+            resultPayload = {
+              ok: true,
+              dispatched: true,
+              title,
+              note: 'Mission is running in the background. Tell the user briefly that your engineering crew is on it and you will announce when finished.',
+            };
+          }
+        }
       } else if (name === 'list_background_agents') {
         const list = this.agentManager.list().slice(0, 12).map((a) => ({
           id: a.id,

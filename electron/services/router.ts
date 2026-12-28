@@ -530,21 +530,23 @@ export async function handoffToAntigravity(options: {
   complexity: 'fast' | 'advanced';
   command: string;
   workspaceDir?: string;
+  apiKey?: string;
 }): Promise<AntigravityHandoffResult> {
   const tierLabel = options.complexity === 'advanced' ? 'Gemini 4 Neon' : 'Gemini 4 Hydrogen';
   const cmd = options.command.trim() || 'agy';
 
+  // Backend 1: Official Antigravity CLI (`agy` or custom command on PATH)
   try {
     await execFileAsync('where.exe', [cmd], { timeout: 3000 });
     const { stdout, stderr } = await execFileAsync(cmd, ['-p', options.task], {
       cwd: options.workspaceDir || process.cwd(),
-      timeout: 180000,
+      timeout: 240000,
       maxBuffer: 4 * 1024 * 1024,
     });
     const combined = (stdout || stderr || '').trim();
     return {
       status: 'completed',
-      summary: combined.slice(0, 1800) || 'Antigravity completed the requested task.',
+      summary: combined.slice(0, 2400) || 'Antigravity completed the requested mission.',
       tierUsed: `${cmd} CLI (${tierLabel})`,
     };
   } catch (err) {
@@ -556,6 +558,41 @@ export async function handoffToAntigravity(options: {
         summary: `Antigravity CLI error: ${msg.slice(0, 400)}`,
         tierUsed: `${cmd} CLI`,
       };
+    }
+  }
+
+  // Backend 2: Official Antigravity Python SDK (`pip install google-antigravity`) if installed locally
+  if (options.apiKey?.trim()) {
+    try {
+      const pyScript = [
+        'import asyncio, os, sys',
+        'from google.antigravity import Agent, LocalAgentConfig, CapabilitiesConfig',
+        'async def main():',
+        '  cfg = LocalAgentConfig(capabilities=CapabilitiesConfig())',
+        '  async with Agent(cfg) as ag:',
+        '    res = await ag.chat(os.environ.get("MR_HANDY_TASK", ""))',
+        '    out = []',
+        '    async for tok in res: out.append(str(tok))',
+        '    print("".join(out)[:2400])',
+        'asyncio.run(main())',
+      ].join('\n');
+      const { stdout } = await execFileAsync('python', ['-c', pyScript], {
+        cwd: options.workspaceDir || process.cwd(),
+        env: { ...process.env, GEMINI_API_KEY: options.apiKey, MR_HANDY_TASK: options.task },
+        timeout: 240000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      });
+      const out = String(stdout || '').trim();
+      if (out) {
+        return {
+          status: 'completed',
+          summary: out.slice(0, 2400),
+          tierUsed: `Antigravity Python SDK (${tierLabel})`,
+        };
+      }
+    } catch {
+      // google-antigravity Python SDK not installed -> fall through cleanly
     }
   }
 

@@ -303,7 +303,10 @@ const WMO_WEATHER_LABELS: Record<number, string> = {
 };
 
 /**
- * Ultra-fast (<350ms, $0) live weather via Open-Meteo Geocoding + Forecast API (no API key required).
+ * Ultra-fast (<350ms, $0) live weather via Open-Meteo Geocoding + 7-Day & Hourly Forecast API (no API key required).
+ * Returns current conditions, next 12h hourly rain/temp breakdown, and full 7-day forecast with exact dates,
+ * highs/lows, wind, and precipitation probability so outdoor questions (biking, kayaking, tomorrow, specific dates)
+ * succeed in 1 single turn with zero DuckDuckGo SEO fallback.
  */
 export async function fetchInstantWeather(location: string, units = '°F / mph'): Promise<WebSearchResult | null> {
   const cleanLoc = location.replace(/[?!.,]+$/g, '').trim();
@@ -328,25 +331,49 @@ export async function fetchInstantWeather(location: string, units = '°F / mph')
 
     const wxUrl =
       `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
-      `&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m` +
-      `&daily=temperature_2m_max,temperature_2m_min&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=1`;
-    const wxRes = await fetch(wxUrl, { signal: AbortSignal.timeout(4000) });
+      `&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,precipitation` +
+      `&hourly=temperature_2m,precipitation_probability,weather_code,wind_speed_10m` +
+      `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max` +
+      `&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=7`;
+    const wxRes = await fetch(wxUrl, { signal: AbortSignal.timeout(4500) });
     if (!wxRes.ok) return null;
     const wx = (await wxRes.json()) as {
       current?: {
+        time?: string;
         temperature_2m?: number;
         apparent_temperature?: number;
         relative_humidity_2m?: number;
         weather_code?: number;
         wind_speed_10m?: number;
+        precipitation?: number;
+      };
+      hourly?: {
+        time?: string[];
+        temperature_2m?: number[];
+        precipitation_probability?: number[];
+        weather_code?: number[];
+        wind_speed_10m?: number[];
       };
       daily?: {
+        time?: string[];
+        weather_code?: number[];
         temperature_2m_max?: number[];
         temperature_2m_min?: number[];
+        precipitation_probability_max?: number[];
+        precipitation_sum?: number[];
+        wind_speed_10m_max?: number[];
       };
     };
     const cur = wx.current;
     if (!cur || typeof cur.temperature_2m !== 'number') return null;
+
+    const fmtTemp = (f: number) => {
+      const rF = Math.round(f);
+      const rC = Math.round(((f - 32) * 5) / 9);
+      return preferMetric ? `${rC}°C` : `${rF}°F`;
+    };
+    const fmtWind = (mph: number) =>
+      preferMetric ? `${Math.round(mph * 1.60934)} km/h` : `${Math.round(mph)} mph`;
 
     const tempF = Math.round(cur.temperature_2m);
     const tempC = Math.round(((cur.temperature_2m - 32) * 5) / 9);
@@ -354,36 +381,81 @@ export async function fetchInstantWeather(location: string, units = '°F / mph')
     const feelsC = Math.round(((feelsF - 32) * 5) / 9);
     const hum = typeof cur.relative_humidity_2m === 'number' ? Math.round(cur.relative_humidity_2m) : null;
     const windMph = typeof cur.wind_speed_10m === 'number' ? Math.round(cur.wind_speed_10m) : null;
-    const windKmh = windMph !== null ? Math.round(windMph * 1.60934) : null;
     const cond = WMO_WEATHER_LABELS[Number(cur.weather_code ?? -1)] || 'Clear';
-    const hiF = wx.daily?.temperature_2m_max?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_max[0]) : null;
-    const loF = wx.daily?.temperature_2m_min?.[0] !== undefined ? Math.round(wx.daily.temperature_2m_min[0]) : null;
-    const hiC = hiF !== null ? Math.round(((hiF - 32) * 5) / 9) : null;
-    const loC = loF !== null ? Math.round(((loF - 32) * 5) / 9) : null;
 
     const placeLabel = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
     const lines = [
-      `**Current Weather — ${placeLabel}**`,
+      `**Weather Forecast — ${placeLabel}**`,
       preferMetric
-        ? `- **Temperature:** ${tempC}°C (${tempF}°F)${feelsC !== tempC ? ` • Feels like ${feelsC}°C` : ''}`
-        : `- **Temperature:** ${tempF}°F (${tempC}°C)${feelsF !== tempF ? ` • Feels like ${feelsF}°F` : ''}`,
-      `- **Conditions:** ${cond}`,
+        ? `- **Now:** ${tempC}°C (${tempF}°F)${feelsC !== tempC ? `, feels like ${feelsC}°C` : ''} • ${cond}`
+        : `- **Now:** ${tempF}°F (${tempC}°C)${feelsF !== tempF ? `, feels like ${feelsF}°F` : ''} • ${cond}`,
     ];
-    if (hum !== null) lines.push(`- **Humidity:** ${hum}%`);
-    if (windMph !== null) {
-      lines.push(preferMetric ? `- **Wind:** ${windKmh} km/h` : `- **Wind:** ${windMph} mph`);
+    const nowExtras: string[] = [];
+    if (hum !== null) nowExtras.push(`Humidity ${hum}%`);
+    if (windMph !== null) nowExtras.push(`Wind ${fmtWind(windMph)}`);
+    if (nowExtras.length) lines.push(`- **Details:** ${nowExtras.join(' • ')}`);
+
+    // 7-Day Daily Forecast with exact date + weekday + rain probability + wind
+    const dTimes = wx.daily?.time || [];
+    if (dTimes.length) {
+      lines.push('', '**7-Day Forecast:**');
+      const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      for (let i = 0; i < Math.min(7, dTimes.length); i++) {
+        const iso = dTimes[i] || '';
+        const parts = iso.split('-').map((n) => Number(n));
+        let dateLbl = iso;
+        if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
+          const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0));
+          const wd = dayNames[dt.getUTCDay()] || '';
+          const mo = monthNames[dt.getUTCMonth()] || '';
+          const tag = i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : wd;
+          dateLbl = `${tag} (${wd} ${mo} ${parts[2]})`;
+        }
+        const hi = wx.daily?.temperature_2m_max?.[i];
+        const lo = wx.daily?.temperature_2m_min?.[i];
+        const pop = wx.daily?.precipitation_probability_max?.[i];
+        const wMax = wx.daily?.wind_speed_10m_max?.[i];
+        const dCond = WMO_WEATHER_LABELS[Number(wx.daily?.weather_code?.[i] ?? -1)] || 'Clear';
+        const hiLo =
+          typeof hi === 'number' && typeof lo === 'number'
+            ? `High ${fmtTemp(hi)} / Low ${fmtTemp(lo)}`
+            : '';
+        const popStr = typeof pop === 'number' ? `${Math.round(pop)}% rain` : '';
+        const windStr = typeof wMax === 'number' ? `Wind up to ${fmtWind(wMax)}` : '';
+        const bits = [hiLo, dCond, popStr, windStr].filter(Boolean).join(' • ');
+        lines.push(`- **${dateLbl}:** ${bits}`);
+      }
     }
-    if (hiF !== null && loF !== null) {
-      lines.push(
-        preferMetric
-          ? `- **Today's Range:** High ${hiC}°C / Low ${loC}°C`
-          : `- **Today's Range:** High ${hiF}°F / Low ${loF}°F`
-      );
+
+    // Compact next-12h hourly outlook (every 2 hours for readability + rain timing)
+    const hTimes = wx.hourly?.time || [];
+    if (hTimes.length && cur.time) {
+      const curPrefix = cur.time.slice(0, 13); // YYYY-MM-DDTHH
+      const startIdx = Math.max(0, hTimes.findIndex((t) => t >= curPrefix));
+      const hourBullets: string[] = [];
+      for (let idx = startIdx; idx < Math.min(hTimes.length, startIdx + 14); idx += 2) {
+        const tStr = hTimes[idx] || '';
+        const hh = Number(tStr.slice(11, 13));
+        const hrLabel = Number.isFinite(hh)
+          ? `${hh % 12 === 0 ? 12 : hh % 12}${hh >= 12 ? 'PM' : 'AM'}`
+          : tStr.slice(11, 16);
+        const tVal = wx.hourly?.temperature_2m?.[idx];
+        const pVal = wx.hourly?.precipitation_probability?.[idx];
+        if (typeof tVal === 'number') {
+          hourBullets.push(
+            `${hrLabel} ${fmtTemp(tVal)}${typeof pVal === 'number' ? ` (${Math.round(pVal)}% rain)` : ''}`
+          );
+        }
+      }
+      if (hourBullets.length) {
+        lines.push('', `**Next 12h:** ${hourBullets.join(' · ')}`);
+      }
     }
 
     return {
       answer: lines.join('\n'),
-      sources: [{ title: 'Open-Meteo Live Weather', url: 'https://open-meteo.com/' }],
+      sources: [{ title: 'Open-Meteo 7-Day Live Forecast', url: 'https://open-meteo.com/' }],
       modelUsed: 'Instant Weather API ($0 • <350ms)',
     };
   } catch {
@@ -391,17 +463,45 @@ export async function fetchInstantWeather(location: string, units = '°F / mph')
   }
 }
 
-function extractWeatherLocation(query: string): string | null {
+export function extractWeatherLocation(query: string, fallbackLocation = ''): string | null {
   const q = query.trim();
-  if (!/\b(weather|temperature|temp|forecast|rain|snow|humid|degrees)\b/i.test(q)) return null;
-  // Match "weather in Tallahassee, FL" / "temperature for New York" / "Tallahassee weather"
-  const m1 = q.match(/\b(?:in|for|at|near)\s+([a-zA-Z0-9\s,.-]{2,48}?)(?:\s+(?:right now|today|tonight|now|currently))?[?!.]*$/i);
-  if (m1 && m1[1]) return m1[1].trim();
-  const m2 = q.match(/^([a-zA-Z\s,.-]{2,40}?)\s+(?:weather|temperature|forecast)\b/i);
-  if (m2 && m2[1] && !/^(what|whats|what's|current|today|local|the|my)$/i.test(m2[1].trim())) {
-    return m2[1].trim();
+  const isWeatherQuery = /\b(weather|temperature|temp|forecast|rain|raining|precipitation|snow|humid|humidity|degrees|windy|storm|sunny|cloudy)\b/i.test(
+    q
+  );
+  if (!isWeatherQuery) return null;
+
+  const stripTemporalTail = (raw: string): string =>
+    raw
+      .replace(
+        /\b(?:right now|today|tonight|tomorrow|this\s+(?:week|weekend|morning|afternoon|evening)|next\s+(?:\d+\s+days?|week|weekend)|on\s+(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?|(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?|\d{4}-\d{2}-\d{2}|hourly|hour\s+by\s+hour|now|currently|please|will it rain|rain chance)\b/gi,
+        ' '
+      )
+      .replace(/[?!.,]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  // Match "weather in Tallahassee, FL tomorrow" / "temperature for New York on Dec 28"
+  const m1 = q.match(/\b(?:in|for|at|near)\s+([a-zA-Z0-9\s,.-]{2,64})/i);
+  if (m1 && m1[1]) {
+    const cleaned = stripTemporalTail(m1[1]);
+    if (cleaned.length >= 2 && !/^(the|my|this|that|next|today|tomorrow|biking|kayaking|outdoor)$/i.test(cleaned)) {
+      return cleaned;
+    }
   }
-  return null;
+  const m2 = q.match(/^([a-zA-Z\s,.-]{2,40}?)\s+(?:weather|temperature|forecast|rain)\b/i);
+  if (m2 && m2[1]) {
+    const cleaned = stripTemporalTail(m2[1]);
+    if (
+      cleaned.length >= 2 &&
+      !/^(what|whats|what's|how|is|is it|will|will it|going to|chance of|any|current|today|tomorrow|local|the|my|check|get|show|tell me|can|does|do|should|it)\b/i.test(
+        cleaned
+      )
+    ) {
+      return cleaned;
+    }
+  }
+  const fb = String(fallbackLocation || '').trim();
+  return fb.length >= 2 ? fb : null;
 }
 
 /**
@@ -412,9 +512,10 @@ export async function searchLiveWeb(options: {
   apiKey: string;
   query: string;
   units?: string;
+  defaultLocation?: string;
 }): Promise<WebSearchResult> {
-  // Fast-path #1: Instant Weather (<350ms, $0)
-  const weatherLoc = extractWeatherLocation(options.query);
+  // Fast-path #1: Instant 7-Day + Hourly Weather (<350ms, $0)
+  const weatherLoc = extractWeatherLocation(options.query, options.defaultLocation || '');
   if (weatherLoc) {
     const instant = await fetchInstantWeather(weatherLoc, options.units);
     if (instant) return instant;

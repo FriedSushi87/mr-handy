@@ -7,6 +7,7 @@ import { McpServerConfig } from './mcpHub';
 
 export type AssistantMode = 'gemini-live' | 'external-api' | 'offline-local';
 export type AntigravityApproval = 'ask' | 'auto';
+export type AntigravityEscalationMode = 'ask' | 'auto' | 'manual';
 export type VoiceInputMode = 'ptt' | 'handsfree';
 export type ThemePreset = 'nebula' | 'emerald' | 'solar' | 'crimson' | 'slate';
 export type DesktopAgentModel = 'gemini-4-neon' | 'gemini-4-hydrogen';
@@ -101,6 +102,7 @@ export interface AuraSettings {
   ollamaBaseUrl: string;
   antigravityCommand: string;
   antigravityApproval: AntigravityApproval;
+  autoEscalateAntigravity: AntigravityEscalationMode;
   mouseGrabAbort: boolean;
   offlineVoiceName: string;
   offlineTtsEngine: OfflineTtsEngine;
@@ -198,6 +200,7 @@ const DEFAULT_SETTINGS: AuraSettings = {
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   antigravityCommand: 'agy',
   antigravityApproval: 'ask',
+  autoEscalateAntigravity: 'ask',
   mouseGrabAbort: true,
   offlineVoiceName: '',
   offlineTtsEngine: 'auto',
@@ -240,6 +243,7 @@ const VALID_EXT_PROV = new Set<ExternalProvider>(['none', 'openrouter', 'openai'
 const VALID_DESKTOP_MODELS = new Set<DesktopAgentModel>(['gemini-4-neon', 'gemini-4-hydrogen']);
 const VALID_DEEP_MODELS = new Set<DeepThinkerModel>(['auto', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-neon', 'external']);
 const VALID_APPROVALS = new Set<AntigravityApproval>(['ask', 'auto']);
+const VALID_ESCALATIONS = new Set<AntigravityEscalationMode>(['ask', 'auto', 'manual']);
 const VALID_TTS_ENGINES = new Set<OfflineTtsEngine>(['auto', 'edge', 'piper', 'sapi']);
 
 function sanitizeUrl(val: unknown, fallback: string): string {
@@ -681,6 +685,12 @@ export class SettingsStore {
       VALID_APPROVALS.has(patch.antigravityApproval as AntigravityApproval)
     ) {
       s.antigravityApproval = patch.antigravityApproval as AntigravityApproval;
+    }
+    if (
+      typeof patch.autoEscalateAntigravity === 'string' &&
+      VALID_ESCALATIONS.has(patch.autoEscalateAntigravity as AntigravityEscalationMode)
+    ) {
+      s.autoEscalateAntigravity = patch.autoEscalateAntigravity as AntigravityEscalationMode;
     }
     if (typeof patch.mouseGrabAbort === 'boolean') s.mouseGrabAbort = patch.mouseGrabAbort;
     if (typeof patch.offlineVoiceName === 'string') s.offlineVoiceName = patch.offlineVoiceName.slice(0, 120);

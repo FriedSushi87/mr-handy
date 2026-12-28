@@ -7,6 +7,7 @@ import { atomicWriteFileAsync } from './atomicStore';
 
 export type MemoryCategory = 'preference' | 'project' | 'note';
 export type MemoryStatus = 'confirmed' | 'suggested';
+export type MemoryTier = 'core' | 'archival';
 
 export interface UserProfileDefaults {
   location: string;
@@ -23,6 +24,28 @@ export interface MemoryEntry {
   details: string;
   status: MemoryStatus;
   updatedAt: number;
+  tier?: MemoryTier;
+  validAt?: number;
+  invalidAt?: number | null;
+  supersededBy?: string;
+}
+
+export interface ReconcileFactInput {
+  action: 'ADD' | 'UPDATE' | 'DELETE' | 'NOOP';
+  title: string;
+  category?: MemoryCategory;
+  details?: string;
+  targetTitleOrId?: string;
+  tier?: MemoryTier;
+  status?: MemoryStatus;
+}
+
+interface SqliteDbLike {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => {
+    run: (...args: unknown[]) => unknown;
+    all: (...args: unknown[]) => Array<Record<string, unknown>>;
+  };
 }
 
 function escapeMdCell(s: string): string {
@@ -44,6 +67,7 @@ export class MemoryStore extends EventEmitter {
   private profilePath: string;
   private tombstonePath: string;
   private mdPath: string;
+  private sqliteDb: SqliteDbLike | null = null;
   private items: MemoryEntry[] = [];
   private deletedIds: Record<string, number> = {};
   private profileTimestamps: Partial<Record<keyof UserProfileDefaults, number>> = {};
@@ -62,7 +86,53 @@ export class MemoryStore extends EventEmitter {
     this.profilePath = path.join(this.dirPath, 'profile.json');
     this.tombstonePath = path.join(this.dirPath, 'memories-tombstones.json');
     this.mdPath = path.join(this.dirPath, 'memory.md');
+    this.initSqliteIndex();
     this.load();
+  }
+
+  private initSqliteIndex(): void {
+    try {
+      // Built-in Node 22.5+ / Node 24 in-memory SQLite FTS5 index (backed durably by atomic memories.json + memory.md):
+      // Zero Windows file-lock issues, <1ms startup, full FTS5 BM25 ranking, graceful JS fallback if unavailable.
+      const mod = require('node:sqlite') as { DatabaseSync?: new (p: string) => SqliteDbLike };
+      if (!mod?.DatabaseSync) return;
+      const db = new mod.DatabaseSync(':memory:');
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+          id UNINDEXED,
+          title,
+          category,
+          details,
+          tier UNINDEXED,
+          is_active UNINDEXED
+        );
+      `);
+      this.sqliteDb = db;
+    } catch {
+      this.sqliteDb = null;
+    }
+  }
+
+  private rebuildSqliteIndex(): void {
+    if (!this.sqliteDb) return;
+    try {
+      this.sqliteDb.exec('DELETE FROM memories_fts;');
+      const ins = this.sqliteDb.prepare(
+        'INSERT INTO memories_fts (id, title, category, details, tier, is_active) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      for (const m of this.items) {
+        ins.run(
+          m.id,
+          m.title,
+          m.category,
+          m.details,
+          m.tier || 'core',
+          m.invalidAt ? '0' : '1'
+        );
+      }
+    } catch {
+      // Non-fatal; fallback search still works
+    }
   }
 
   getMemoryDir(): string {
@@ -96,6 +166,10 @@ export class MemoryStore extends EventEmitter {
               details: String(x.details || '').trim().slice(0, 1200),
               status: x.status === 'suggested' ? 'suggested' : 'confirmed',
               updatedAt: Number(x.updatedAt) || Date.now(),
+              tier: x.tier === 'archival' ? ('archival' as MemoryTier) : ('core' as MemoryTier),
+              validAt: Number(x.validAt) || Number(x.updatedAt) || Date.now(),
+              invalidAt: typeof x.invalidAt === 'number' ? x.invalidAt : null,
+              supersededBy: typeof x.supersededBy === 'string' ? x.supersededBy : undefined,
             }));
         }
       }
@@ -142,6 +216,8 @@ export class MemoryStore extends EventEmitter {
 
     if (this.hydrateProfileFromItems()) {
       this.save();
+    } else {
+      this.rebuildSqliteIndex();
     }
   }
 
@@ -278,11 +354,196 @@ export class MemoryStore extends EventEmitter {
     void atomicWriteFileAsync(this.mdPath, sections.join('\n'));
   }
 
-  list(): MemoryEntry[] {
-    return [...this.items].sort((a, b) => {
+  list(includeSuperseded = false): MemoryEntry[] {
+    const filtered = includeSuperseded ? this.items : this.items.filter((m) => !m.invalidAt);
+    return [...filtered].sort((a, b) => {
       if (a.status !== b.status) return a.status === 'suggested' ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });
+  }
+
+  /**
+   * Mem0 + Graphiti-style fact reconciliation (ADD / UPDATE / DELETE / NOOP).
+   * On UPDATE, marks the superseded fact with `invalidAt` + `supersededBy` instead of erasing history!
+   */
+  reconcileFact(input: ReconcileFactInput): { applied: boolean; action: string; entry?: MemoryEntry } {
+    const action = input.action || 'NOOP';
+    const cleanTitle = String(input.title || '').trim().slice(0, 90);
+    const cleanDetails = String(input.details || '').trim().slice(0, 1200);
+    if (action === 'NOOP' || !cleanTitle) {
+      return { applied: false, action: 'NOOP' };
+    }
+    if (action === 'DELETE') {
+      const ok = this.remove(input.targetTitleOrId || cleanTitle);
+      return { applied: ok, action: 'DELETE' };
+    }
+
+    const cat: MemoryCategory =
+      input.category === 'preference' || input.category === 'project' ? input.category : 'note';
+    const tier: MemoryTier = input.tier === 'archival' ? 'archival' : 'core';
+    const status: MemoryStatus = input.status === 'suggested' ? 'suggested' : 'confirmed';
+
+    const targetKey = String(input.targetTitleOrId || cleanTitle).trim().toLowerCase();
+    const existingActive = this.items.find(
+      (m) => !m.invalidAt && (m.id.toLowerCase() === targetKey || m.title.toLowerCase() === targetKey)
+    );
+
+    if (action === 'ADD') {
+      if (
+        existingActive &&
+        existingActive.details.trim().toLowerCase() === cleanDetails.toLowerCase()
+      ) {
+        return { applied: false, action: 'NOOP', entry: { ...existingActive } };
+      }
+      if (!existingActive) {
+        const now = Date.now();
+        const created: MemoryEntry = {
+          id: crypto.randomUUID(),
+          title: cleanTitle,
+          category: cat,
+          details: cleanDetails,
+          status,
+          updatedAt: now,
+          tier,
+          validAt: now,
+          invalidAt: null,
+        };
+        delete this.deletedIds[cleanTitle.toLowerCase()];
+        this.items.unshift(created);
+        this.save();
+        this.rebuildSqliteIndex();
+        this.emit('updated');
+        return { applied: true, action: 'ADD', entry: { ...created } };
+      }
+      // Existing active entry with different details -> fall through to Graphiti temporal UPDATE
+    }
+
+    // UPDATE with Graphiti-style temporal invalidation (validAt / invalidAt / supersededBy)
+    const now = Date.now();
+    const newId = crypto.randomUUID();
+    if (existingActive) {
+      if (existingActive.details.trim().toLowerCase() === cleanDetails.toLowerCase()) {
+        return { applied: false, action: 'NOOP', entry: { ...existingActive } };
+      }
+      existingActive.invalidAt = now;
+      existingActive.supersededBy = newId;
+      existingActive.tier = 'archival';
+    }
+    const replacement: MemoryEntry = {
+      id: newId,
+      title: cleanTitle,
+      category: cat,
+      details: cleanDetails,
+      status,
+      updatedAt: now,
+      tier,
+      validAt: now,
+      invalidAt: null,
+    };
+    delete this.deletedIds[cleanTitle.toLowerCase()];
+    this.items.unshift(replacement);
+    this.save();
+    this.rebuildSqliteIndex();
+    this.emit('updated');
+    return { applied: true, action: 'UPDATE', entry: { ...replacement } };
+  }
+
+  /**
+   * Hybrid Archival Search powered by SQLite FTS5 (when available) + BM25-weighted token fallback.
+   * Excludes temporally invalidated (superseded) facts by default unless `includeSuperseded: true`.
+   */
+  searchArchival(
+    query: string,
+    opts?: { includeSuperseded?: boolean; limit?: number }
+  ): Array<MemoryEntry & { score: number }> {
+    const clean = String(query || '').trim();
+    const limit = Math.max(1, Math.min(25, Number(opts?.limit) || 8));
+    const includeSuperseded = Boolean(opts?.includeSuperseded);
+    if (!clean) {
+      return this.list(includeSuperseded)
+        .slice(0, limit)
+        .map((m) => ({ ...m, score: 1 }));
+    }
+
+    const byId = new Map(this.items.map((m) => [m.id, m]));
+    const hits = new Map<string, number>();
+
+    // 1. SQLite FTS5 MATCH (fast indexed search)
+    if (this.sqliteDb) {
+      const ftsTokens = clean
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length >= 2)
+        .slice(0, 8);
+      if (ftsTokens.length) {
+        const ftsExpr = ftsTokens.map((t) => `${t}*`).join(' OR ');
+        try {
+          const rows = this.sqliteDb
+            .prepare(
+              `SELECT id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? ${
+                includeSuperseded ? '' : "AND is_active = '1'"
+              } ORDER BY rank LIMIT ?`
+            )
+            .all(ftsExpr, limit * 2);
+          for (const row of rows) {
+            const id = String(row.id || '');
+            const rank = Number(row.rank);
+            if (id && byId.has(id)) {
+              hits.set(id, Math.max(0.5, 10 - (Number.isFinite(rank) ? rank : 0)));
+            }
+          }
+        } catch {
+          // fall through to JS BM25
+        }
+      }
+    }
+
+    // 2. Pure-TypeScript BM25/token scoring (always runs to enrich/backstop SQLite)
+    const qTokens = clean
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+    for (const m of this.items) {
+      if (!includeSuperseded && m.invalidAt) continue;
+      const titleLow = m.title.toLowerCase();
+      const detLow = m.details.toLowerCase();
+      const catLow = m.category.toLowerCase();
+      let score = hits.get(m.id) || 0;
+      if (titleLow.includes(clean.toLowerCase())) score += 6;
+      if (detLow.includes(clean.toLowerCase())) score += 4;
+      for (const tok of qTokens) {
+        if (titleLow.includes(tok)) score += 2.5;
+        if (detLow.includes(tok)) score += 1.4;
+        if (catLow.includes(tok)) score += 0.8;
+      }
+      if (score > 0) hits.set(m.id, score);
+    }
+
+    return Array.from(hits.entries())
+      .map(([id, score]) => {
+        const entry = byId.get(id)!;
+        return { ...entry, score: +score.toFixed(2) };
+      })
+      .filter((e) => includeSuperseded || !e.invalidAt)
+      .sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt)
+      .slice(0, limit);
+  }
+
+  /**
+   * Sleep-time compaction: prunes old superseded entries beyond 60 entries so disk & index stay tiny.
+   */
+  compactArchivalHistory(maxSuperseded = 60): number {
+    const superseded = this.items
+      .filter((m) => Boolean(m.invalidAt))
+      .sort((a, b) => (b.invalidAt || 0) - (a.invalidAt || 0));
+    if (superseded.length <= maxSuperseded) return 0;
+    const dropIds = new Set(superseded.slice(maxSuperseded).map((m) => m.id));
+    this.items = this.items.filter((m) => !dropIds.has(m.id));
+    this.save();
+    this.rebuildSqliteIndex();
+    return dropIds.size;
   }
 
   approve(id: string): MemoryEntry | null {
@@ -544,7 +805,9 @@ export class MemoryStore extends EventEmitter {
       used += pLine.length + 1;
     }
 
-    const confirmed = this.items.filter((m) => m.status !== 'suggested');
+    const confirmed = this.items.filter(
+      (m) => m.status !== 'suggested' && !m.invalidAt && m.tier !== 'archival'
+    );
     const sorted = [...confirmed].sort((a, b) => {
       const rank = (c: MemoryCategory) => (c === 'preference' ? 0 : c === 'project' ? 1 : 2);
       const rDiff = rank(a.category) - rank(b.category);

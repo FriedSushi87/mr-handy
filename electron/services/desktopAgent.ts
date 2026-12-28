@@ -676,7 +676,7 @@ async function executeLocalTurboTool(
 
     let image: { mimeType: string; data: string } | undefined;
     if (toolArgs.capture_after && !activeAbortReason) {
-      await waitUntilScreenStable(750);
+      await waitUntilScreenStable(320);
       try {
         // Refresh UIA cache & stamp Set-of-Mark (SoM) numbered tags onto the settled screenshot!
         await uiaWorker.scanForegroundUIA(45).catch(() => null);
@@ -893,6 +893,7 @@ export async function runDirectDesktopAgent(options: {
     }, 160);
   };
 
+  const recentToolSigs: string[] = [];
   for (let step = 0; step < maxSteps; step++) {
       if (activeAbortReason) {
         return {
@@ -938,7 +939,7 @@ export async function runDirectDesktopAgent(options: {
             contents,
             config: {
               thinkingConfig: {
-                thinkingLevel: 'low',
+                thinkingLevel: model === 'gemini-4-hydrogen' ? 'minimal' : 'low',
               },
               systemInstruction:
                 'You are Mr. Handy’s ultra-fast Skydive-speed Windows desktop control agent (powered by windows-mcp). Prefer 1-step direct commands (PowerShell Start-Process for URLs/subreddits/search pages/Steam URIs, direct shortcuts, FileSystem) over slow multi-step clicking. Take screenshots only when clicking unknown UI. Immediately obey any [LIVE USER STEERING] updates and finish in the fewest steps possible.',
@@ -1008,6 +1009,28 @@ export async function runDirectDesktopAgent(options: {
 
         const toolName = call.name || '';
         const toolArgs = (call.args || {}) as Record<string, unknown>;
+        // Atomic-Agent-style Loop Detector: catch identical 3x repeated actions and force a new strategy!
+        const sig = `${toolName}:${JSON.stringify(toolArgs).slice(0, 180)}`;
+        recentToolSigs.push(sig);
+        if (recentToolSigs.length > 6) recentToolSigs.shift();
+        const isStuckLoop =
+          recentToolSigs.length >= 3 &&
+          recentToolSigs[recentToolSigs.length - 1] === recentToolSigs[recentToolSigs.length - 2] &&
+          recentToolSigs[recentToolSigs.length - 2] === recentToolSigs[recentToolSigs.length - 3];
+        if (isStuckLoop) {
+          options.onProgress?.(`Loop detector paused repeated ${toolName} — pivoting strategy…`);
+          responseParts.push({
+            functionResponse: {
+              name: toolName,
+              response: {
+                ok: false,
+                loopDetected: true,
+                note: `LOOP DETECTOR: You called ${toolName} with identical arguments 3 times in a row. Do NOT repeat it again—try a completely different approach (Snapshot/UIA/Shortcut/PowerShell) or explain what is blocking you to the user.`,
+              },
+            },
+          });
+          continue;
+        }
         stepsExecuted++;
         const traceEntry = `${toolName}(${JSON.stringify(toolArgs).slice(0, 110)})`;
         if (toolName !== 'Wait' && toolName !== 'Screenshot') toolTrace.push(traceEntry);

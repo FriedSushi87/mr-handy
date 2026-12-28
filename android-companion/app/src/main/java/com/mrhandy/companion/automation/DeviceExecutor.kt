@@ -980,7 +980,8 @@ class DeviceExecutor(private val context: Context) {
       val windUnit = if (imperial) "mph" else "kmh"
       val wUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
         "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code" +
-        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=3" +
+        "&hourly=temperature_2m,precipitation_probability,weather_code" +
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max&forecast_days=7" +
         "&temperature_unit=$tempUnit&wind_speed_unit=$windUnit&timezone=auto"
       val wJson = netHttp.newCall(Request.Builder().url(wUrl).get().build()).execute().use { res ->
         JSONObject(res.body?.string().orEmpty().ifBlank { "{}" })
@@ -988,8 +989,49 @@ class DeviceExecutor(private val context: Context) {
       val cur = wJson.optJSONObject("current") ?: JSONObject()
       val daily = wJson.optJSONObject("daily") ?: JSONObject()
       val unitSym = if (imperial) "°F" else "°C"
-      val summary = "$place: ${cur.optDouble("temperature_2m").toInt()}$unitSym (feels like ${cur.optDouble("apparent_temperature").toInt()}$unitSym), " +
-        "humidity ${cur.optInt("relative_humidity_2m")}%, wind ${cur.optDouble("wind_speed_10m").toInt()} $windUnit."
+      fun wmoLabel(code: Int): String = when (code) {
+        0 -> "Clear"
+        1 -> "Mainly clear"
+        2 -> "Partly cloudy"
+        3 -> "Overcast"
+        45, 48 -> "Foggy"
+        51, 53, 55 -> "Drizzle"
+        61, 63, 65 -> "Rain"
+        71, 73, 75 -> "Snow"
+        80, 81, 82 -> "Rain showers"
+        95, 96, 99 -> "Thunderstorm"
+        else -> "Clear"
+      }
+      val nowCond = wmoLabel(cur.optInt("weather_code", 0))
+      val sb = StringBuilder()
+      sb.append("**$place:** Now ${cur.optDouble("temperature_2m").toInt()}$unitSym ")
+      sb.append("(feels like ${cur.optDouble("apparent_temperature").toInt()}$unitSym), $nowCond, ")
+      sb.append("wind ${cur.optDouble("wind_speed_10m").toInt()} $windUnit, humidity ${cur.optInt("relative_humidity_2m")}%.")
+      val dTimes = daily.optJSONArray("time")
+      val dHi = daily.optJSONArray("temperature_2m_max")
+      val dLo = daily.optJSONArray("temperature_2m_min")
+      val dPop = daily.optJSONArray("precipitation_probability_max")
+      val dCode = daily.optJSONArray("weather_code")
+      val dWind = daily.optJSONArray("wind_speed_10m_max")
+      if (dTimes != null && dTimes.length() > 0) {
+        sb.append("\n\n**7-Day Forecast:**")
+        val count = minOf(7, dTimes.length())
+        for (i in 0 until count) {
+          val dt = dTimes.optString(i, "")
+          val tag = when (i) { 0 -> "Today ($dt)"; 1 -> "Tomorrow ($dt)"; else -> dt }
+          val hi = dHi?.optDouble(i)?.toInt()
+          val lo = dLo?.optDouble(i)?.toInt()
+          val pop = dPop?.optInt(i, -1) ?: -1
+          val wMax = dWind?.optDouble(i)?.toInt()
+          val cond = wmoLabel(dCode?.optInt(i, 0) ?: 0)
+          sb.append("\n- **$tag:** ")
+          if (hi != null && lo != null) sb.append("$hi$unitSym / $lo$unitSym • ")
+          sb.append(cond)
+          if (pop >= 0) sb.append(" • $pop% rain")
+          if (wMax != null && wMax > 0) sb.append(" • wind $wMax $windUnit")
+        }
+      }
+      val summary = sb.toString()
       JSONObject()
         .put("ok", true)
         .put("place", place)

@@ -242,23 +242,32 @@ class AiProviderRouter(
       return AiTurnResult(msg, "Instant Phone • 0.0s ($0)")
     }
 
-    // Weather fast-path (<300ms, $0 via Open-Meteo) — only for concise current/daily weather (hourly goes to LLM/weather tool)
-    if (packs.webSearch && Regex("\\b(weather|temperature|forecast)\\b").containsMatchIn(lower) &&
+    // Weather fast-path (<300ms, $0 via Open-Meteo 7-day + rain + wind) — strips dates/rain words cleanly!
+    if (packs.webSearch && Regex("\\b(weather|temperature|forecast|rain|raining|precipitation)\\b").containsMatchIn(lower) &&
       !Regex("\\bhourly|hour by hour|next \\d+ hours\\b").containsMatchIn(lower) &&
-      clean.length < 64
+      clean.length < 88
     ) {
-      val rawCity = Regex("\\b(?:in|for|at)\\s+([a-zA-Z ,.-]{2,40}?)(?:\\s+(?:right now|today|tonight|tomorrow|this week|now))?[?.!]*$", RegexOption.IGNORE_CASE)
+      val rawCity = Regex("\\b(?:in|for|at)\\s+([a-zA-Z ,.-]{2,48})", RegexOption.IGNORE_CASE)
         .find(clean)?.groupValues?.getOrNull(1)
-        ?.replace(Regex("\\b(?:tomorrow|today|tonight|this week|right now|now)\\b", RegexOption.IGNORE_CASE), "")
+        ?.replace(
+          Regex(
+            "\\b(?:tomorrow|today|tonight|this\\s+(?:week|weekend)|next\\s+(?:week|weekend|\\d+\\s+days?)|right now|now|on\\s+(?:the\\s+)?\\d{1,2}(?:st|nd|rd|th)?|(?:mon|tue|tues|wed|thu|thurs|fri|sat|sun)(?:day)?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\s+\\d{1,2}(?:st|nd|rd|th)?|biking|kayaking)\\b",
+            RegexOption.IGNORE_CASE
+          ),
+          " "
+        )
+        ?.replace(Regex("[?!.,]+$"), "")
         ?.replace(Regex("\\s+"), " ")
         ?.trim().orEmpty()
+        .takeIf { it.length >= 2 && it.lowercase() !in setOf("the", "my", "this", "that") }
+        .orEmpty()
       val loc = rawCity.ifBlank { prefs.loadProfile().location }
       if (loc.isNotBlank()) {
         val imperial = !prefs.loadProfile().units.contains("°C")
         val w = executor.fetchWeatherOpenMeteo(loc, imperial)
         if (w.optBoolean("ok")) {
-          onToolActivity("Weather ($loc)", "Phone", "ok", w.optString("summary"))
-          return AiTurnResult(w.optString("summary"), "Instant Open-Meteo • 0.2s ($0)")
+          onToolActivity("Weather 7-Day ($loc)", "Phone", "ok", w.optString("summary").take(140))
+          return AiTurnResult(w.optString("summary"), "Instant Open-Meteo 7-Day • 0.2s ($0)")
         }
       }
     }

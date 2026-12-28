@@ -31,6 +31,7 @@ import { GlobalWindowsPtt } from './services/globalPtt';
 import { askDeepThinker, generateCustomImage, searchLiveWeb } from './services/mediaAndSearch';
 import { detectInstalledMcpApps, MCP_APP_PRESETS, McpHubManager } from './services/mcpHub';
 import { ClassifiedIntent, intentClassifier } from './services/intentClassifier';
+import { BackgroundMemoryReconciler } from './services/memoryReconciler';
 import {
   prewarmOfflineSpeech,
   stopOfflineSpeech,
@@ -108,6 +109,7 @@ let liveManager: GeminiLiveManager;
 let globalPtt: GlobalWindowsPtt;
 let wakeWord: LocalWakeWordEngine;
 let memoryStore: MemoryStore;
+let memoryReconciler: BackgroundMemoryReconciler;
 let warRoom: WarRoomManager;
 let activityLog: ActivityLogStore;
 let timerManager: TimerManager;
@@ -501,6 +503,9 @@ function wireLiveEvents() {
         summary: `${entry.role === 'user' ? 'User: ' : ''}${String(entry.text).slice(0, 220)}`,
         detail: String(entry.text).length > 220 ? String(entry.text) : undefined,
       });
+      if ((entry.role === 'user' || entry.role === 'assistant') && memoryReconciler) {
+        memoryReconciler.recordTurn(entry.role, String(entry.text));
+      }
     }
     sendToRenderer('aura:chat', entry);
   });
@@ -875,8 +880,14 @@ function registerIpc() {
   ipcMain.handle('mcp:list-status', () => mcpHub.listStatus());
   ipcMain.handle('mcp:presets', () => detectInstalledMcpApps());
   ipcMain.handle('mcp:reconnect', async () => {
+    const beforeCount = mcpHub.listTools().length;
     mcpHub.syncServers(settingsStore.getDecryptedMcpServers());
     await mcpHub.connectEnabled();
+    const afterCount = mcpHub.listTools().length;
+    // Refresh active Gemini Live session if MCP tool set changed so Live registers the new tools immediately!
+    if (afterCount !== beforeCount && liveManager.isConnected()) {
+      liveManager.disconnect();
+    }
     return mcpHub.listStatus();
   });
   ipcMain.handle('uia:prewarm', () => {
@@ -1053,6 +1064,9 @@ function registerIpc() {
     }
     const status = mcpHub.listStatus().find((s) => s.presetId === preset.id);
     if (status?.connected) {
+      if (liveManager.isConnected()) {
+        liveManager.disconnect();
+      }
       return {
         ok: true,
         needsSecret: false,
@@ -2604,6 +2618,15 @@ app.whenReady().then(() => {
   overlayManager = new ScreenOverlayManager();
   agentManager = new BackgroundAgentManager(settingsStore);
   memoryStore = new MemoryStore();
+  memoryReconciler = new BackgroundMemoryReconciler(memoryStore, settingsStore);
+  memoryReconciler.on('reconciled', (ev: { action?: string; entry?: { title?: string } }) => {
+    activityLog.record({
+      level: 'info',
+      category: 'system',
+      source: 'Memory Reconciler',
+      summary: `Background memory ${ev.action || 'UPDATED'}: ${ev.entry?.title || ''}`,
+    });
+  });
   warRoom = new WarRoomManager();
   timerManager = new TimerManager();
   mcpHub = new McpHubManager();

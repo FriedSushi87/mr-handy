@@ -99,27 +99,83 @@ export const MCP_APP_PRESETS: McpAppPreset[] = [
     id: 'artcraft-photocraft',
     name: 'ArtCraft PhotoCraft',
     category: 'creative',
-    tagline: 'Open-source Rust Photoshop alternative — ~26 native canvas, layer & filter MCP tools',
+    tagline: 'Open-source Rust Photoshop alternative — 20+ native canvas, layer, batch & render MCP tools',
     transport: 'stdio',
     command: 'photocraft-cli',
-    args: ['mcp', '--bridge', '127.0.0.1:7878'],
+    args: ['mcp'],
     detectBinaries: ['photocraft-cli', 'photocraft'],
+    detectPaths: [
+      'C:\\Program Files\\ArtCraft\\PhotoCraft\\photocraft-cli.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'ArtCraft', 'PhotoCraft', 'photocraft-cli.exe'),
+    ],
     setupSteps:
-      'Open PhotoCraft → Settings → AI Integrations → toggle ON "Allow agent control" and relaunch PhotoCraft. Mr. Handy can then edit layers, apply filters, and export images instantaneously.',
-    keywords: ['photocraft', 'artcraft', 'photo', 'image', 'layer', 'filter', 'crop', 'retouch', 'canvas', 'psd'],
+      'Open PhotoCraft → Edit → Preferences → Integrations (or ArtCraft Launcher → Settings → AI agents) and toggle ON "Allow agent control". Runs directly against your open PhotoCraft window with zero port or token!',
+    keywords: ['photocraft', 'artcraft', 'photo', 'image', 'layer', 'filter', 'crop', 'retouch', 'canvas', 'psd', 'sketch', 'draw'],
   },
   {
     id: 'artcraft-vectorcraft',
     name: 'ArtCraft VectorCraft',
     category: 'creative',
-    tagline: 'Open-source Rust Illustrator alternative — ~33 native SVG, path & vector MCP tools',
+    tagline: 'Open-source Rust Illustrator alternative — native SVG, path & vector MCP tools',
     transport: 'stdio',
     command: 'vectorcraft-cli',
-    args: ['mcp', '--bridge', '127.0.0.1:7879'],
+    args: ['mcp'],
     detectBinaries: ['vectorcraft-cli', 'vectorcraft'],
+    detectPaths: [
+      'C:\\Program Files\\ArtCraft\\VectorCraft\\vectorcraft-cli.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'ArtCraft', 'VectorCraft', 'vectorcraft-cli.exe'),
+    ],
     setupSteps:
-      'Open VectorCraft → Settings → AI Integrations → toggle ON "Allow agent control" and relaunch. Enables instant vector path, logo, and SVG editing by voice.',
+      'Open VectorCraft → Edit → Preferences → Integrations (or ArtCraft Launcher → Settings → AI agents) and toggle ON "Allow agent control". Enables instant vector path, logo, and SVG editing by voice.',
     keywords: ['vectorcraft', 'artcraft', 'vector', 'svg', 'logo', 'illustration', 'path', 'shape'],
+  },
+  {
+    id: 'artcraft-wordcraft',
+    name: 'ArtCraft WordCraft',
+    category: 'productivity',
+    tagline: 'Native ArtCraft document editor — fast MCP document creation & formatting',
+    transport: 'stdio',
+    command: 'wordcraft-cli',
+    args: ['mcp'],
+    detectBinaries: ['wordcraft-cli'],
+    detectPaths: [
+      'C:\\Program Files\\ArtCraft\\WordCraft\\wordcraft-cli.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'ArtCraft', 'WordCraft', 'wordcraft-cli.exe'),
+    ],
+    setupSteps: 'Enable AI agent control in ArtCraft Launcher → Settings → AI agents.',
+    keywords: ['wordcraft', 'artcraft', 'document', 'docx', 'report', 'letter'],
+  },
+  {
+    id: 'artcraft-gridcraft',
+    name: 'ArtCraft GridCraft',
+    category: 'productivity',
+    tagline: 'Native ArtCraft spreadsheet editor — fast MCP tables, formulas & charts',
+    transport: 'stdio',
+    command: 'gridcraft-cli',
+    args: ['mcp'],
+    detectBinaries: ['gridcraft-cli'],
+    detectPaths: [
+      'C:\\Program Files\\ArtCraft\\GridCraft\\gridcraft-cli.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'ArtCraft', 'GridCraft', 'gridcraft-cli.exe'),
+    ],
+    setupSteps: 'Enable AI agent control in ArtCraft Launcher → Settings → AI agents.',
+    keywords: ['gridcraft', 'artcraft', 'spreadsheet', 'excel', 'xlsx', 'csv', 'table'],
+  },
+  {
+    id: 'artcraft-pdfcraft',
+    name: 'ArtCraft PdfCraft',
+    category: 'productivity',
+    tagline: 'Native ArtCraft PDF studio — fast MCP OCR, merging, annotation & PDF editing',
+    transport: 'stdio',
+    command: 'pdfcraft-cli',
+    args: ['mcp'],
+    detectBinaries: ['pdfcraft-cli'],
+    detectPaths: [
+      'C:\\Program Files\\ArtCraft\\PdfCraft\\pdfcraft-cli.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'ArtCraft', 'PdfCraft', 'pdfcraft-cli.exe'),
+    ],
+    setupSteps: 'Enable AI agent control in ArtCraft Launcher → Settings → AI agents.',
+    keywords: ['pdfcraft', 'artcraft', 'pdf', 'ocr', 'merge', 'annotate'],
   },
   {
     id: 'artcraft-studio',
@@ -222,6 +278,32 @@ export const MCP_APP_PRESETS: McpAppPreset[] = [
     setupSteps:
       'Install FFmpeg (winget install Gyan.FFmpeg) — no app settings needed! Say "trim that video to 30 seconds" or "convert this clip to a GIF".',
     keywords: ['ffmpeg', 'video', 'gif', 'trim', 'compress', 'convert', 'mp4', 'audio', 'mp3', 'resize'],
+  },
+  {
+    id: 'agent-desktop',
+    name: 'Vercel Agent Desktop (Rust UIA)',
+    category: 'productivity',
+    tagline: 'Headless native Windows UI Automation via @ref IDs & STALE_REF safety — zero Python or cursor hijacking',
+    transport: 'stdio',
+    command: 'agent-desktop',
+    args: ['mcp'],
+    detectBinaries: ['agent-desktop'],
+    setupSteps:
+      'Install once via: npm install -g agent-desktop (no Python or venv needed!). Gives Mr. Handy ultra-fast headless Windows UIA control without moving your mouse cursor.',
+    keywords: ['desktop', 'window', 'uia', 'accessibility', 'headless', 'click', 'app', 'agent-desktop'],
+  },
+  {
+    id: 'agent-browser',
+    name: 'Vercel Agent Browser (Fast Web)',
+    category: 'productivity',
+    tagline: 'Compact accessibility-tree web automation (@e1/@e2 refs) — ~10x fewer tokens than screenshots',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'agent-browser-mcp'],
+    detectBinaries: ['agent-browser'],
+    setupSteps:
+      'Install CLI via: npm install -g agent-browser. Lets Mr. Handy inspect & interact with live web pages via lightweight accessibility snapshots instead of slow screenshots.',
+    keywords: ['browser', 'web', 'website', 'form', 'scrape', 'agent-browser', 'tab', 'url'],
   },
   {
     id: 'playwright',
@@ -443,10 +525,25 @@ class StdioMcpClient implements McpClientAdapter {
     this.connectPromise = (async () => {
       this.close();
       this.lastError = '';
-      const cmd = String(this.config.command || '').trim();
+      let cmd = String(this.config.command || '').trim();
       if (!cmd) throw new Error('MCP server command is empty.');
+      let spawnArgs = Array.isArray(this.config.args) ? [...this.config.args] : [];
 
-      const spawned = spawn(cmd, Array.isArray(this.config.args) ? this.config.args : [], {
+      // Auto-resolve ArtCraft suite CLIs installed outside Windows PATH (e.g. C:\Program Files\ArtCraft\PhotoCraft\photocraft-cli.exe)
+      // and strip legacy `--bridge 127.0.0.1:7878` so `photocraft-cli.exe mcp` connects straight to the open window!
+      if (/^(photocraft|vectorcraft|wordcraft|gridcraft|pdfcraft)-cli(?:\.exe)?$/i.test(cmd)) {
+        const presetMatch = MCP_APP_PRESETS.find(
+          (p) => p.id === this.config.presetId || p.command.toLowerCase() === cmd.toLowerCase().replace(/\.exe$/i, '')
+        );
+        const foundPath = (presetMatch?.detectPaths || []).find((p) => p && fs.existsSync(p));
+        if (foundPath) cmd = foundPath;
+        const bIdx = spawnArgs.indexOf('--bridge');
+        if (bIdx >= 0 && /^127\.0\.0\.1:787[89]$/.test(String(spawnArgs[bIdx + 1] || ''))) {
+          spawnArgs.splice(bIdx, 2);
+        }
+      }
+
+      const spawned = spawn(cmd, spawnArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: process.platform === 'win32' && /^(npx|uvx|npm|pnpm)$/i.test(cmd),

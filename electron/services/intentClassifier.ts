@@ -294,6 +294,88 @@ class LocalIntentClassifier {
     if (connectedServerNames.some((n) => n.toLowerCase().includes(presetKey))) return null;
     return preset;
   }
+
+  /**
+   * Automatic Scope & Difficulty Escalation Assessor:
+   * Determines whether a request warrants a full multi-agent Antigravity mission
+   * WITHOUT requiring the user to explicitly say "Antigravity".
+   */
+  assessMissionScope(prompt: string): {
+    shouldEscalateToAntigravity: boolean;
+    reason: string;
+    suggestedWorkers: string[];
+  } {
+    const clean = String(prompt || '').trim();
+    const low = clean.toLowerCase();
+    if (!clean || clean.length < 18) {
+      return { shouldEscalateToAntigravity: false, reason: 'Short/simple turn', suggestedWorkers: [] };
+    }
+
+    // Explicit opt-in
+    if (/\b(antigravity|agy|engineering crew|swarm|multi-agent|background mission)\b/i.test(low)) {
+      return {
+        shouldEscalateToAntigravity: true,
+        reason: 'Explicit multi-agent mission requested',
+        suggestedWorkers: ['planner', 'builder', 'verifier'],
+      };
+    }
+
+    let score = 0;
+    const workers = new Set<string>();
+
+    // 1. Multi-file / repository / software build cues
+    if (
+      /\b(build me a|create a (?:web |full |new )?(?:app|website|dashboard|tool|plugin|extension|service)|add a feature|implement|refactor|multi-file|across the repo|codebase|pull request|open a pr|fix the bug in my|run the tests and fix)\b/i.test(
+        low
+      )
+    ) {
+      score += 3;
+      workers.add('architect');
+      workers.add('coder');
+      workers.add('tester');
+    }
+
+    // 2. Parallel multi-source research / deliverable synthesis cues
+    if (
+      /\b(deep dive|comprehensive report|research (?:these|multiple|all|top \d+)|compare \d+|audit my|investigate .* and build|full breakdown .* and create)\b/i.test(
+        low
+      )
+    ) {
+      score += 2.5;
+      workers.add('researcher');
+      workers.add('synthesizer');
+    }
+
+    // 3. Compound multi-stage execution cues ("... and then test/build/deploy ...")
+    if (
+      /\b(and then|after that|also build|and run tests|and verify|in the background while|ping me when)\b/i.test(
+        low
+      ) &&
+      clean.length > 55
+    ) {
+      score += 1.5;
+      workers.add('verifier');
+    }
+
+    // Guardrail: never escalate simple single-app butler actions (weather, spotify, alarms, volume)
+    if (
+      /\b(weather|forecast|spotify|play |pause|volume|mute|alarm|timer|flashlight|brightness|what time)\b/i.test(
+        low
+      ) &&
+      score < 3
+    ) {
+      return { shouldEscalateToAntigravity: false, reason: 'Everyday butler command', suggestedWorkers: [] };
+    }
+
+    const shouldEscalate = score >= 3;
+    return {
+      shouldEscalateToAntigravity: shouldEscalate,
+      reason: shouldEscalate
+        ? `High-scope engineering/research mission detected (score=${score.toFixed(1)})`
+        : `Standard single-worker scope (score=${score.toFixed(1)})`,
+      suggestedWorkers: Array.from(workers),
+    };
+  }
 }
 
 export const intentClassifier = new LocalIntentClassifier();
